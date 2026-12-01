@@ -20,7 +20,6 @@ from typing import Optional
 from autonerves import conf
 from autonerves.output import should_output
 
-from autofit import exc
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +110,6 @@ def warn_if_threads_unpinned(number_of_cores):
     if not conf.instance["general"]["parallel"]["warn_environment_variables"]:
         return
 
-    warnings.warn(exc.SearchWarning(""))
     exports = "\n".join(f"    export {key}=1" for key in _THREAD_VARIABLES)
     logger.warning(
         "The non-linear search is using multiprocessing (number_of_cores>1), but "

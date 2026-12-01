@@ -96,16 +96,19 @@ def test_settings_search_passes_auto_through_to_a_search():
     assert search.number_of_cores == "auto"
 
 
-def test_auto_defers_the_thread_warning(monkeypatch):
+def test_auto_defers_the_thread_warning(monkeypatch, caplog):
     for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS",
                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
         monkeypatch.setenv(key, "4")
 
-    with warnings.catch_warnings(record=True) as caught:
+    with warnings.catch_warnings(record=True) as caught, \
+            caplog.at_level(logging.WARNING, logger="autofit.non_linear.search.runtime"):
         warnings.simplefilter("always")
         af.Emcee(number_of_cores="auto")
 
     assert not [w for w in caught if issubclass(w.category, af.exc.SearchWarning)]
+    assert not [r for r in caplog.records
+                if "The non-linear search is using multiprocessing" in r.getMessage()]
 
 
 def test_grid_search_and_sensitivity_resolve_auto_to_detected_cores():

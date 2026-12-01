@@ -1,4 +1,6 @@
+import logging
 import os
+import warnings
 
 import numpy as np
 import pytest
@@ -33,19 +35,35 @@ def make_result():
     )
 
 
-def test__environment_variable_override():
-    os.environ["OPENBLAS_NUM_THREADS"] = "2"
-    os.environ["MKL_NUM_THREADS"] = "2"
-    os.environ["OMP_NUM_THREADS"] = "2"
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "2"
-    os.environ["NUMEXPR_NUM_THREADS"] = "2"
+_THREAD_KEYS = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+_HINT = "The non-linear search is using multiprocessing"
 
+
+@pytest.fixture(name="unpinned_threads")
+def make_unpinned_threads(monkeypatch):
+    for key in _THREAD_KEYS:
+        monkeypatch.setenv(key, "2")
     conf.instance["general"]["parallel"]["warn_environment_variables"] = True
+    yield
+    conf.instance["general"]["parallel"]["warn_environment_variables"] = False
 
-    with pytest.warns(af.exc.SearchWarning):
+
+def test__environment_variable_override(unpinned_threads, caplog):
+    with caplog.at_level(logging.WARNING, logger="autofit.non_linear.search.runtime"):
         af.mock.MockSearch(number_of_cores=2)
 
-    conf.instance["general"]["parallel"]["warn_environment_variables"] = False
+    assert any(_HINT in r.getMessage() for r in caplog.records)
+
+
+def test__unpinned_threads_raise_no_empty_warning(unpinned_threads):
+    """The hint is logged once; no warning with no text rides beside it."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        af.mock.MockSearch(number_of_cores=2)
+
+    assert not [w for w in caught if not str(w.message).strip()]
+    assert not [w for w in caught if issubclass(w.category, af.exc.SearchWarning)]
 
 class TestResult:
     def test_model(self, result):
