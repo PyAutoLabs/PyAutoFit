@@ -79,7 +79,13 @@ class Instance(Object):
 
 class Value(Object):
     """
-    A float
+    A number: a float, int or bool.
+
+    The value is stored in a float column. ``value_type`` records whether it
+    was an ``int`` or a ``bool`` so that it comes back with its original type
+    (e.g. a mesh ``shape=(16, 16)`` must not reload as ``(16.0, 16.0)``).
+    Rows written before ``value_type`` existed have it ``None`` and load as
+    floats.
     """
 
     __tablename__ = "value"
@@ -94,15 +100,24 @@ class Value(Object):
     )
 
     value = sa.Column(sa.Float)
+    value_type = sa.Column(sa.String)
+
+    _types = {"int": int, "bool": bool}
 
     @classmethod
     def _from_object(cls, source):
         instance = cls()
         instance.value = source
+        if isinstance(source, bool):
+            instance.value_type = "bool"
+        elif isinstance(source, int):
+            instance.value_type = "int"
         return instance
 
     def __call__(self):
-        return self.value
+        if self.value is None or self.value_type is None:
+            return self.value
+        return self._types[self.value_type](self.value)
 
 
 class StringValue(Object):

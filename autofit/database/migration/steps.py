@@ -32,6 +32,9 @@ steps = [
     Step(
         "ALTER TABLE hdu ADD COLUMN is_primary BOOLEAN;",
     ),
+    Step(
+        "ALTER TABLE value ADD COLUMN value_type VARCHAR;",
+    ),
 ]
 
 migrator = Migrator(*steps)
