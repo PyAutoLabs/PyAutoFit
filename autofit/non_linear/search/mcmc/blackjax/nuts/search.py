@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from pathlib import Path
@@ -700,6 +701,24 @@ def _log_likelihood_only(fitness: Fitness):
     return log_l
 
 
+@functools.lru_cache(maxsize=8)
+def _jitted_estimators(*estimators):
+    """
+    One ``jax.jit`` of the given ``blackjax.diagnostics`` estimators, returning their
+    outputs as a tuple.
+
+    Run eagerly, each estimator dispatches dozens of small ``jnp`` ops and the first
+    call in a process compiles every one of them (about 10 s of compile for a 20-step
+    run, against well under 1 s of arithmetic). Under one ``jit`` each array shape
+    compiles once and later fits in the process reuse it. The cache is keyed on the
+    estimator objects the caller looked up at call time, so a test that replaces a
+    ``blackjax.diagnostics`` estimator still gets its replacement.
+    """
+    import jax
+
+    return jax.jit(lambda chains: tuple(estimator(chains) for estimator in estimators))
+
+
 def _ess_per_param_from(positions: np.ndarray) -> np.ndarray:
     """
     Per-parameter effective sample size via BlackJAX's Geyer-style
@@ -717,7 +736,7 @@ def _ess_per_param_from(positions: np.ndarray) -> np.ndarray:
     from blackjax.diagnostics import effective_sample_size
 
     chain_major = split_chain_diagnostics(positions)
-    ess = effective_sample_size(jnp.asarray(chain_major))
+    (ess,) = _jitted_estimators(effective_sample_size)(jnp.asarray(chain_major))
     return np.atleast_1d(np.asarray(ess))
 
 
@@ -736,11 +755,10 @@ def _chain_diagnostics_from(positions: np.ndarray):
 
     chain_major = jnp.asarray(split_chain_diagnostics(positions))
 
-    ess_bulk_per_param = np.atleast_1d(np.asarray(ess_bulk(chain_major)))
-    ess_tail_per_param = np.atleast_1d(np.asarray(ess_tail(chain_major)))
-    rhat_per_param = np.atleast_1d(np.asarray(rhat(chain_major)))
-
-    return ess_bulk_per_param, ess_tail_per_param, rhat_per_param
+    return tuple(
+        np.atleast_1d(np.asarray(value))
+        for value in _jitted_estimators(ess_bulk, ess_tail, rhat)(chain_major)
+    )
 
 
 def _times_from_positions(positions: np.ndarray) -> np.ndarray:
