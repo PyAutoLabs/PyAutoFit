@@ -844,18 +844,23 @@ class Fitness:
     def _is_resampled(self, figure_of_merit):
         """
         Which figures of merit are the resample sentinel: non-finite, or equal to the resample
-        figure of merit as `call` returns it (multiplied by -2 for a chi-squared search).
+        figure of merit as `call` returns it. A chi-squared search sees it multiplied by -2 when the
+        likelihood was NaN, and unmultiplied from the `FitException` and assertion paths, so both
+        are recognised.
 
         A log-posterior search adds the log prior to the sentinel; for the finite sentinels
         (-1e99, -1e30) that sum rounds back to the sentinel itself, and -inf stays -inf.
         """
         figure_of_merit = np.asarray(figure_of_merit, dtype=float)
 
-        sentinel = self.resample_figure_of_merit * (
-            -2.0 if self.convert_to_chi_squared else 1.0
-        )
+        sentinel = self.resample_figure_of_merit
 
-        return ~np.isfinite(figure_of_merit) | (figure_of_merit == sentinel)
+        resampled = ~np.isfinite(figure_of_merit) | (figure_of_merit == sentinel)
+
+        if self.convert_to_chi_squared:
+            resampled = resampled | (figure_of_merit == -2.0 * sentinel)
+
+        return resampled
 
     def _rescue(self, parameters, figure_of_merit):
         """

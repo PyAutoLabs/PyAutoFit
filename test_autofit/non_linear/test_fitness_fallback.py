@@ -179,6 +179,25 @@ def test_chi_squared_sentinel_is_recognised():
     assert values[2] == 2.0e99
 
 
+def test_chi_squared_unmultiplied_sentinel_is_recognised():
+    """
+    The numpy `FitException` path returns the sentinel without the -2 multiply; it is found too.
+    """
+
+    class Raises(FailClosedAnalysis):
+        def log_likelihood_function(self, instance):
+            if instance.centre > self.fail_above:
+                raise af.exc.FitException()
+            return -(instance.centre**2)
+
+    primary = Raises(fail_above=1.0, fallback=FailClosedAnalysis(fail_above=3.5))
+    fitness = _fitness(primary, convert_to_chi_squared=True)
+
+    values = fitness.call_wrap(np.array([[0.5], [2.0]]))
+
+    assert values.tolist() == [0.5, 8.0]
+
+
 def test_pickle_drops_the_compiled_fallback_and_keeps_the_counts():
     fallback = FailClosedAnalysis(fail_above=3.5)
     primary = FailClosedAnalysis(fail_above=1.0, fallback=fallback)
