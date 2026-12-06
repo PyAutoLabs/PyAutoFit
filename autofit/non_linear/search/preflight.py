@@ -337,7 +337,9 @@ def check_runtime_gates(search, analysis, model):
       the one shared ``SearchException``;
     - the x64 check (warn once, raise for ``requires_fp64``) and one ``jax.eval_shape``
       trace of the declared objective kind(s), so a non-traceable likelihood fails
-      here, naming the search, rather than inside the backend.
+      here, naming the search, rather than inside the backend;
+    - a one-line notice when a device-loop search runs an analysis that offers a
+      fallback it cannot use (``notice_device_loop_fallback``).
     """
     from autofit.graphical.declarative.collection import FactorGraphModel
     from autofit.graphical.declarative.factor.analysis import AnalysisFactor
@@ -356,3 +358,31 @@ def check_runtime_gates(search, analysis, model):
 
     check_x64(search, analysis)
     trace_preflight(search, analysis, model)
+
+    notice_device_loop_fallback(search, analysis)
+
+
+def notice_device_loop_fallback(search, analysis):
+    """
+    Say once, at the start of the fit, that a device-loop search will not use the
+    analysis's fallback (``Analysis.fallback_analysis``).
+
+    The fallback re-scores resampled rows on the host, in ``Fitness.call_wrap``. A
+    search whose whole loop runs on the device (``jax_use = "required"``: ``NSS``,
+    ``BlackJAXNUTS``, ``SMC``, the ``MultiStart*`` family) never calls it, so the
+    models the primary likelihood fails closed on stay resampled.
+    """
+    if search.jax_use != cap.JaxUse.REQUIRED:
+        return
+
+    fallback_analysis = getattr(analysis, "fallback_analysis", None)
+
+    if not callable(fallback_analysis) or fallback_analysis() is None:
+        return
+
+    logger.info(
+        f"{type(analysis).__name__} offers a fallback analysis, but "
+        f"{type(search).__name__} runs its whole loop on the device and does not use "
+        "it: models the primary likelihood fails closed on are resampled. Use a "
+        "host-driven search (e.g. Nautilus) for the fallback to re-score them."
+    )

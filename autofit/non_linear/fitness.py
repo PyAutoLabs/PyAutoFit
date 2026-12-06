@@ -24,6 +24,7 @@ from autofit.non_linear.objective import (
     SCALAR,
     VALUE_AND_GRAD,
     check_kind,
+    evaluate_in_chunks,
     jax_objective,
 )
 from autofit.non_linear.paths.abstract import AbstractPaths
@@ -36,6 +37,17 @@ from autofit.non_linear.analysis import Analysis
 #: 99-digit integer. Compared against a threshold rather than ``1e99`` exactly so
 #: a hand-set ``1e100`` in a workspace config reads as "never" too.
 ITERATIONS_NEVER = 1e90
+
+#: The fixed batch widths the fallback analysis re-scores resampled rows in (see
+#: `Fitness.fallback_fitness`). On JAX every distinct batch length is its own compile, so the
+#: flagged rows of a batch are padded up to the next of these widths (and swept in chunks of the
+#: largest) rather than evaluated at whatever count a batch happened to flag: at most four
+#: compiled fallback objectives whatever the search does.
+FALLBACK_WIDTHS = (1, 4, 16, 64)
+
+#: Marks "`Analysis.fallback_analysis` has not been asked yet" on a `Fitness`, as distinct from
+#: `None` ("asked, and the analysis has no fallback").
+_UNRESOLVED = "unresolved"
 
 
 def _warn_deprecated_fitness_kwarg(name: str, instead: str):
@@ -306,6 +318,8 @@ class Fitness:
         self.log_likelihood_history_list = []
 
         self._prepared_for_fork = False
+
+        self._init_fallback_state()
 
         if use_jax_vmap is not None:
             _warn_deprecated_fitness_kwarg(
@@ -673,6 +687,10 @@ class Fitness:
         corresponding log-likelihood are appended to internal history lists
         (`self.parameters_history_list`, `self.log_likelihood_history_list`).
 
+        When the analysis offers a fallback (`Analysis.fallback_analysis`), every row that came
+        back as the resample figure of merit is re-scored through it before anything is booked,
+        so history, quick updates and the search itself see the rescued value (`_rescue`).
+
         Parameters
         ----------
         parameters
@@ -700,6 +718,11 @@ class Fitness:
 
         if self._is_jax and not self.batched:
             figure_of_merit = float(figure_of_merit)
+
+        if self._fallback_analysis() is not None:
+            figure_of_merit = self._rescue(
+                parameters=parameters, figure_of_merit=figure_of_merit
+            )
 
         self._record(parameters=parameters, figure_of_merit=figure_of_merit)
 
@@ -731,9 +754,186 @@ class Fitness:
         figure_of_merit = float(figure_of_merit)
         gradient = np.asarray(gradient, dtype=float)
 
+        if self._fallback_analysis() is not None:
+            self.fallback_counts["evaluated"] += 1
+            if self._is_resampled(figure_of_merit):
+                self.fallback_counts["sent"] += 1
+                fallback_value, fallback_gradient = self.fallback_fitness.objective(
+                    VALUE_AND_GRAD
+                )(parameters)
+                fallback_value = float(fallback_value)
+                if self._is_resampled(fallback_value):
+                    self.fallback_counts["resampled"] += 1
+                else:
+                    self.fallback_counts["rescued"] += 1
+                    figure_of_merit = fallback_value
+                    gradient = np.asarray(fallback_gradient, dtype=float)
+
         self._record(parameters=parameters, figure_of_merit=figure_of_merit)
 
         return figure_of_merit, gradient
+
+    def _init_fallback_state(self):
+        """
+        Set the fallback-analysis attributes to "not asked yet" with zeroed counters.
+
+        Called from `__init__`, and from `__setstate__` for a `Fitness` pickled before the
+        fallback hook existed. The analysis is only asked for its fallback on the first
+        `call_wrap` (`_fallback_analysis`), and the fallback `Fitness` is only built when a row
+        first needs it (`fallback_fitness`), so a run that never sees a resampled row compiles
+        nothing extra.
+        """
+        self._fallback_analysis_cache = _UNRESOLVED
+        self._fallback_fitness = None
+        self._is_fallback = False
+        self.fallback_counts = {"evaluated": 0, "sent": 0, "rescued": 0, "resampled": 0}
+
+    def _fallback_analysis(self):
+        """
+        The analysis's `Analysis.fallback_analysis`, asked once and cached; `None` when it has
+        none, and always `None` on a fallback `Fitness` itself (one level only: a fallback's own
+        fallback is ignored).
+        """
+        if self.__dict__.get("_is_fallback", False):
+            return None
+
+        cache = self.__dict__.get("_fallback_analysis_cache", _UNRESOLVED)
+
+        if isinstance(cache, str) and cache == _UNRESOLVED:
+            fallback_analysis = getattr(self.analysis, "fallback_analysis", None)
+            cache = fallback_analysis() if callable(fallback_analysis) else None
+            self._fallback_analysis_cache = cache
+
+        return cache
+
+    @property
+    def fallback_fitness(self) -> Optional["Fitness"]:
+        """
+        The `Fitness` that re-scores resampled rows through the analysis's fallback, built on
+        first use and cached; `None` when the analysis offers no fallback.
+
+        It is a copy of this `Fitness` with the fallback analysis swapped in and fresh objective
+        caches, so it shares every figure-of-merit convention (log likelihood or posterior,
+        chi-squared, resample value, assertions, ceiling) and compiles its own objectives. Its
+        objectives are called directly, never through its `call_wrap`, so it records no history
+        and drives no quick update: the primary `Fitness` books the rescued value.
+        """
+        fallback_analysis = self._fallback_analysis()
+
+        if fallback_analysis is None:
+            return None
+
+        if self.__dict__.get("_fallback_fitness") is None:
+            import copy
+
+            fallback = copy.copy(self)
+            fallback.analysis = fallback_analysis
+            fallback.__dict__.pop("_grad", None)
+            fallback._objectives = {}
+            fallback._is_fallback = True
+            fallback._fallback_analysis_cache = None
+            fallback._fallback_fitness = None
+            fallback.fallback_counts = {
+                "evaluated": 0, "sent": 0, "rescued": 0, "resampled": 0
+            }
+            fallback._call = fallback.objective(BATCHED if self.batched else SCALAR)
+            self._fallback_fitness = fallback
+
+        return self._fallback_fitness
+
+    def _is_resampled(self, figure_of_merit):
+        """
+        Which figures of merit are the resample sentinel: non-finite, or equal to the resample
+        figure of merit as `call` returns it (multiplied by -2 for a chi-squared search).
+
+        A log-posterior search adds the log prior to the sentinel; for the finite sentinels
+        (-1e99, -1e30) that sum rounds back to the sentinel itself, and -inf stays -inf.
+        """
+        figure_of_merit = np.asarray(figure_of_merit, dtype=float)
+
+        sentinel = self.resample_figure_of_merit * (
+            -2.0 if self.convert_to_chi_squared else 1.0
+        )
+
+        return ~np.isfinite(figure_of_merit) | (figure_of_merit == sentinel)
+
+    def _rescue(self, parameters, figure_of_merit):
+        """
+        Re-score the rows of `figure_of_merit` that came back as the resample sentinel through
+        the fallback `Fitness`, and write back every value the fallback could score.
+
+        Batched: the flagged rows are evaluated together, padded on JAX to the next of
+        `FALLBACK_WIDTHS` (chunks of the largest above it). Scalar: the one row. A row the
+        fallback also resamples keeps its sentinel. When no row is flagged `figure_of_merit` is
+        returned unchanged (same object, same type).
+        """
+        resampled = self._is_resampled(figure_of_merit)
+
+        n_rows = int(resampled.size)
+        n_flagged = int(np.sum(resampled))
+
+        self.fallback_counts["evaluated"] += n_rows
+
+        if n_flagged == 0:
+            return figure_of_merit
+
+        self.fallback_counts["sent"] += n_flagged
+
+        fallback = self.fallback_fitness
+
+        if not self.batched:
+            fallback_value = fallback._call(parameters)
+            if self._is_jax:
+                fallback_value = float(fallback_value)
+            if self._is_resampled(fallback_value):
+                self.fallback_counts["resampled"] += 1
+                return figure_of_merit
+            self.fallback_counts["rescued"] += 1
+            return fallback_value
+
+        rows = np.nonzero(resampled)[0]
+        flagged_parameters = np.asarray(parameters, dtype=float)[rows]
+
+        if self._is_jax:
+            width = next(
+                (w for w in FALLBACK_WIDTHS if w >= n_flagged), FALLBACK_WIDTHS[-1]
+            )
+            fallback_values = evaluate_in_chunks(
+                fallback._call, flagged_parameters, batch_size=width, xp=np
+            )
+        else:
+            fallback_values = fallback._call(flagged_parameters)
+
+        fallback_values = np.asarray(fallback_values, dtype=float)
+
+        valid = ~self._is_resampled(fallback_values)
+
+        self.fallback_counts["rescued"] += int(np.sum(valid))
+        self.fallback_counts["resampled"] += int(np.sum(~valid))
+
+        figure_of_merit = np.array(figure_of_merit, dtype=float)
+        figure_of_merit[rows[valid]] = fallback_values[valid]
+
+        return figure_of_merit
+
+    def log_fallback_counts(self, final: bool = False):
+        """
+        Log how many rows the fallback analysis re-scored, rescued and left resampled.
+
+        Called at every quick update and once when the search finishes; silent when the analysis
+        offers no fallback or no row has needed it yet.
+        """
+        counts = self.__dict__.get("fallback_counts")
+
+        if not counts or counts["sent"] == 0:
+            return
+
+        logger.info(
+            f"Fallback analysis{' (end of search)' if final else ''}: "
+            f"{counts['sent']} of {counts['evaluated']} likelihood evaluations came back "
+            f"resampled from the primary analysis; the fallback rescued {counts['rescued']}, "
+            f"{counts['resampled']} stay resampled."
+        )
 
     def _record(self, parameters, figure_of_merit):
         """
@@ -917,6 +1117,8 @@ class Fitness:
             logger.info(result_info)
             self.paths.output_model_results(result_info=result_info)
 
+            self.log_fallback_counts()
+
             self.quick_update_count = 0
 
             logger.info(f"Quick update complete in {time.time() - start_time} seconds.")
@@ -924,7 +1126,9 @@ class Fitness:
     def shutdown_quick_update(self):
         """Shut down the background quick-update worker and any live
         display surfaces (matplotlib viewer subprocess) that were spawned
-        for this fitness instance."""
+        for this fitness instance. Called once when the search finishes, so it
+        also logs the fallback analysis's final counts (`log_fallback_counts`)."""
+        self.log_fallback_counts(final=True)
         if self._background_quick_update is not None:
             self._background_quick_update.shutdown()
             self._background_quick_update = None
@@ -989,6 +1193,11 @@ class Fitness:
         # The objective cache and `_grad` are rebuilt lazily on first use after unpickle.
         for attr in ("_call", "_objectives", "_jit", "_vmap", "_grad"):
             state.pop(attr, None)
+        # The fallback `Fitness` holds compiled objectives too, and the fallback analysis is
+        # asked for again after unpickling (in each worker, or after a resume).
+        state["_fallback_fitness"] = None
+        if not state.get("_is_fallback", False):
+            state["_fallback_analysis_cache"] = _UNRESOLVED
         return state
 
     def __setstate__(self, state):
@@ -1006,6 +1215,9 @@ class Fitness:
             self._set_traced_assertions()
         # `Fitness` objects pickled before the gradient-mode override existed defer to the analysis.
         self.__dict__.setdefault("gradient_mode", None)
+        # `Fitness` objects pickled before the fallback-analysis hook carry none of its state.
+        if "fallback_counts" not in self.__dict__:
+            self._init_fallback_state()
         # `Fitness` objects pickled before the objective factory (search-extensibility A2)
         # carry `use_jax_vmap` / `use_jax_jit` instead of `batched` / `compile`. Their
         # dispatch is preserved exactly: vmap -> the (jitted) batched objective; jit -> the
