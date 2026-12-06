@@ -236,6 +236,31 @@ class Analysis(ABC):
     def log_likelihood_function(self, instance, shared=None):
         raise NotImplementedError()
 
+    def fallback_analysis(self) -> Optional["Analysis"]:
+        """
+        A second analysis that re-scores the models this analysis's likelihood fails closed on.
+
+        Some likelihoods are fast because they can give up: a cheap primary calculation that
+        returns ``NaN`` when it cannot vouch for its own answer (PyAutoLens's
+        ``CertifiedPointSolver`` flags a solve it cannot certify). ``Fitness`` maps that ``NaN``
+        to the search's resample figure of merit, so the model is never scored with a wrong
+        value, but on its own the search then never samples it either.
+
+        An analysis that returns another analysis here (same model, same data, a slower but
+        more robust likelihood) lets ``Fitness.call_wrap`` re-score exactly those rows through
+        it: every row that came back as the resample figure of merit is evaluated once more by
+        the fallback, and its value replaces the sentinel when it is valid. Rows the fallback
+        also fails on stay resampled. The fallback is only used by host-driven searches (those
+        that call ``Fitness.call_wrap``, e.g. ``Nautilus``, ``Dynesty``, ``Emcee``, ``BFGS``);
+        searches whose whole loop runs on the device (``NSS``, ``BlackJAXNUTS``, ``SMC``, the
+        ``MultiStart*`` family) resample as before.
+
+        Returns
+        -------
+        ``None`` (the default): no fallback, and ``Fitness`` behaves exactly as without the hook.
+        """
+        return None
+
     def shared_state_from(self, instance):
         """
         Optionally compute a per-evaluation object that is shared across the factors
