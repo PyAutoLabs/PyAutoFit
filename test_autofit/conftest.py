@@ -25,6 +25,26 @@ def turn_off_gc(monkeypatch):
     monkeypatch.setattr(abstract_search, "gc", MagicMock())
 
 
+@pytest.fixture(autouse=True)
+def one_detected_core(monkeypatch):
+    """
+    Make the machine report one core, so a search left on ``number_of_cores="auto"`` fits
+    serially instead of forking a worker pool.
+
+    By the time most search tests run, this pytest process has started JAX, and JAX's
+    threads make ``os.fork`` unsafe: a forked worker can inherit a lock held by a thread that
+    no longer exists and block forever, and the parent then waits on the pool forever. One such
+    fork hung a PyAutoFit CI run in ``test_artefact_integrity.py`` (PyAutoLabs/PyAutoFit#1827).
+    Most tests never ask for parallelism; "auto" only made them fork because a GitHub runner
+    has several cores. Tests that request ``number_of_cores > 1`` still fork, and the
+    ``"auto"`` resolution tests patch ``detected_cores`` above this probe with their own
+    fake machine.
+    """
+    import autonerves.environment
+
+    monkeypatch.setattr(autonerves.environment, "detect_cores", lambda: 1)
+
+
 @pytest.fixture(name="remove_ids")
 def make_remove_ids():
     def remove_ids(d):
