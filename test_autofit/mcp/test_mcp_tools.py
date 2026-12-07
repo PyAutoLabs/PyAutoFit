@@ -37,8 +37,11 @@ def output_root(tmp_path_factory):
     noise_map = np.full(fill_value=1.0, shape=data.shape)
     analysis = af.ex.Analysis(data=data, noise_map=noise_map)
 
+    # Serial: this module-scoped fixture runs before the autouse ``one_detected_core`` patch,
+    # so ``number_of_cores="auto"`` would fork a pool from a JAX-threaded pytest process
+    # (PyAutoLabs/PyAutoFit#1828).
     for name in ("fit_0", "fit_1"):
-        search = af.LBFGS(name=name, path_prefix="mcp_fixture")
+        search = af.LBFGS(name=name, path_prefix="mcp_fixture", number_of_cores=1)
         search.fit(model=af.Model(af.ex.Gaussian), analysis=analysis)
 
     return root

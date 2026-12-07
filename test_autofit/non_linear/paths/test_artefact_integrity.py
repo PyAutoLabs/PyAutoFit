@@ -25,6 +25,12 @@ from autofit.tools.util import zip_directory
 
 CONFIG_PATH = Path(__file__).parents[2] / "config"
 
+# The crash and concurrency tests below need real child processes. They start them from a
+# ``forkserver`` (a fresh interpreter with no JAX threads) rather than forking this pytest
+# process, which has usually started JAX by now: a fork of a multi-threaded process can
+# deadlock the child, and one such fork hung CI here (PyAutoLabs/PyAutoFit#1828).
+PROCESS_START_METHOD = "forkserver"
+
 
 def _completed_output(paths, n_files=1):
     """
@@ -92,7 +98,7 @@ def test__zip_directory__killed_mid_zip_leaves_the_previous_zip_whole(tmp_path):
 
     (source / "new.json").write_text("new")
 
-    process = multiprocessing.get_context("fork").Process(
+    process = multiprocessing.get_context(PROCESS_START_METHOD).Process(
         target=_zip_and_die, args=(source, output)
     )
     process.start()
@@ -218,7 +224,7 @@ def test__restore__two_processes_restore_one_zip_concurrently(tmp_path, remove_f
 
     shutil.rmtree(paths.output_path, ignore_errors=True)
 
-    context = multiprocessing.get_context("fork")
+    context = multiprocessing.get_context(PROCESS_START_METHOD)
     barrier = context.Barrier(2)
     queue = context.Queue()
 

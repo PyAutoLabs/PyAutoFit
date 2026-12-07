@@ -65,8 +65,27 @@ def make_sneaky_job(fitness):
     return SneakyJob(identity, 1, fitness)
 
 
-def test_perform_fitness(pool, fitness):
-    results = list(pool.map(fitness, range(2)))
+# `SneakyPool` forks by design: its workers inherit the fitness instead of receiving it pickled.
+# This pytest process has usually started JAX by the time these tests run, and a fork of a
+# JAX-threaded process can deadlock the child (PyAutoFit#1828), so every test that starts a pool
+# builds it, and forks, in a fresh interpreter (`fresh_interpreter`).
+
+
+def _fitness():
+    return Fitness(model=af.Model(af.ex.Gaussian), analysis=Analysis())
+
+
+def _pool(fitness):
+    return SneakyPool(processes=1, paths=af.DirectoryPaths(name="test"), fitness=fitness)
+
+
+def _perform_fitness():
+    fitness = _fitness()
+    return list(_pool(fitness).map(fitness, range(2)))
+
+
+def test_perform_fitness(fresh_interpreter):
+    results = fresh_interpreter(_perform_fitness)
     assert results == [-1, -1]
 
 
@@ -83,8 +102,13 @@ def identity(*args):
     return args
 
 
-def test_sneaky_pool(fitness, pool):
-    results = list(pool.map(identity, [(0, fitness), (1, fitness)]))
+def _sneaky_pool():
+    fitness = _fitness()
+    return list(_pool(fitness).map(identity, [(0, fitness), (1, fitness)]))
+
+
+def test_sneaky_pool(fresh_interpreter):
+    results = fresh_interpreter(_sneaky_pool)
 
     assert len(results) == 2
 
@@ -93,9 +117,13 @@ def test_sneaky_pool(fitness, pool):
         assert isinstance(t[0][1], Fitness)
 
 
-def test_arbitrary_map(pool):
+def _arbitrary_map():
     args_list = [(1,), (1, 2), (1, 2, 3)]
-    results = list(pool.map(identity, args_list))
+    return list(_pool(_fitness()).map(identity, args_list))
+
+
+def test_arbitrary_map(fresh_interpreter):
+    results = fresh_interpreter(_arbitrary_map)
 
     assert results == [([1],), ([1, 2],), ([1, 2, 3],)]
 
@@ -104,16 +132,14 @@ def get_pid(*_):
     return mp.current_process().pid
 
 
-@pytest.fixture(name="pool")
-def make_pool(fitness):
-    return SneakyPool(
-        processes=1, paths=af.DirectoryPaths(name="test"), fitness=fitness
-    )
+def _process_ids():
+    pool = _pool(_fitness())
+    return set(pool.map(get_pid, range(10))), set(pool.map(get_pid, range(10)))
 
 
-def test_process_ids(pool):
-    results = set(pool.map(get_pid, range(10)))
-    assert results == set(pool.map(get_pid, range(10)))
+def test_process_ids(fresh_interpreter):
+    results, repeated = fresh_interpreter(_process_ids)
+    assert results == repeated
 
 
 class MyException(Exception):
@@ -124,17 +150,27 @@ def raise_exception(*_):
     raise MyException()
 
 
-def test_raising_error(pool):
+def _raising_error():
+    pool = _pool(_fitness())
     with pytest.raises(MyException):
         list(pool.map(raise_exception, range(10)))
 
 
+def test_raising_error(fresh_interpreter):
+    fresh_interpreter(_raising_error)
+
+
 @output_path_for_test()
-def test_sneaky_map(search, model, analysis):
+def _sneaky_map():
+    search = af.DynestyStatic(name="", number_of_cores=2, maxcall=2)
 
-    result = search.fit(model, analysis)
+    return search.fit(af.Model(af.ex.Gaussian), Analysis()).instance
 
-    assert isinstance(result.instance, af.ex.Gaussian)
+
+def test_sneaky_map(fresh_interpreter):
+    instance = fresh_interpreter(_sneaky_map)
+
+    assert isinstance(instance, af.ex.Gaussian)
 
 
 @pytest.mark.parametrize(

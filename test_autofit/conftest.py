@@ -45,6 +45,58 @@ def one_detected_core(monkeypatch):
     monkeypatch.setattr(autonerves.environment, "detect_cores", lambda: 1)
 
 
+def _report_call(queue, function):
+    import traceback
+
+    try:
+        conf.instance.push(
+            new_path=str(directory / "config"),
+            output_path=str(directory / "output"),
+        )
+        queue.put((False, function()))
+    except BaseException:
+        queue.put((True, traceback.format_exc()))
+    finally:
+        # A pool the test left running (e.g. one held by a caught exception's traceback)
+        # would otherwise keep this interpreter waiting on its workers at exit.
+        for child in multiprocessing.active_children():
+            child.terminate()
+
+
+def call_in_fresh_interpreter(function, timeout=120):
+    """
+    Return ``function()`` run in a freshly spawned interpreter, re-raising its failure here.
+
+    For tests whose subject must fork (the library's ``SneakyPool`` and ``Process`` job pool
+    are fork-based by design), the fork has to happen somewhere JAX has not started: by the
+    time such a test runs, this pytest process usually has JAX threads, and a forked child can
+    inherit a lock one of them holds and block forever (PyAutoLabs/PyAutoFit#1828). The spawned
+    child imports ``autofit`` without starting JAX, and uses the test config like
+    ``set_config_path``. ``function`` must be module-level, and its return value picklable.
+    """
+    context = multiprocessing.get_context("spawn")
+    queue = context.Queue()
+    process = context.Process(target=_report_call, args=(queue, function))
+    process.start()
+
+    try:
+        failed, value = queue.get(timeout=timeout)
+    finally:
+        process.join(timeout=10)
+        if process.is_alive():
+            process.terminate()
+
+    if failed:
+        raise AssertionError(f"in the fresh interpreter:\n{value}")
+
+    return value
+
+
+@pytest.fixture(name="fresh_interpreter")
+def make_fresh_interpreter():
+    return call_in_fresh_interpreter
+
+
 @pytest.fixture(name="remove_ids")
 def make_remove_ids():
     def remove_ids(d):

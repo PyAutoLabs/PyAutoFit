@@ -2,6 +2,9 @@
 The `Process` job pool behind `GridSearch` and `Sensitivity` never hangs: a job whose result cannot be
 pickled back, or a worker that dies, raises a `JobError` instead of leaving the parent waiting forever
 (the reason `GridSearch` could not default to `number_of_cores="auto"`).
+
+`Process` forks by design, and this pytest process has usually started JAX by the time these tests
+run, so each test forks its workers from a fresh interpreter (`fresh_interpreter`, PyAutoFit#1828).
 """
 import os
 import signal
@@ -53,12 +56,16 @@ class DyingJob(AbstractJob):
         os._exit(1)
 
 
-def test_results_are_returned():
+def _results_are_returned():
     results = list(Process.run_jobs([SquareJob(value) for value in range(5)], 3))
     assert sorted(results) == [0, 1, 4, 9, 16]
 
 
-def test_unpicklable_result_raises_instead_of_hanging():
+def test_results_are_returned(fresh_interpreter):
+    fresh_interpreter(_results_are_returned)
+
+
+def _unpicklable_result_raises_instead_of_hanging():
     results = []
     with pytest.raises(AssertionError, match="cannot be pickled"):
         for result in Process.run_jobs([UnpicklableResultJob(), SquareJob(2)], 2):
@@ -69,7 +76,11 @@ def test_unpicklable_result_raises_instead_of_hanging():
     assert "cannot be pickled" in str(errors[0])
 
 
-def test_exception_result_counts_once():
+def test_unpicklable_result_raises_instead_of_hanging(fresh_interpreter):
+    fresh_interpreter(_unpicklable_result_raises_instead_of_hanging)
+
+
+def _exception_result_counts_once():
     results = Process.run_jobs([RaisingJob(), SquareJob(3), SquareJob(4)], 2)
     received = []
     with pytest.raises(AssertionError, match="job failed"):
@@ -79,6 +90,14 @@ def test_exception_result_counts_once():
     assert sorted(r for r in received if not isinstance(r, Exception)) == [9, 16]
 
 
-def test_dead_worker_raises_instead_of_hanging():
+def test_exception_result_counts_once(fresh_interpreter):
+    fresh_interpreter(_exception_result_counts_once)
+
+
+def _dead_worker_raises_instead_of_hanging():
     with pytest.raises(JobError, match="returned no result"):
         list(Process.run_jobs([DyingJob(), SquareJob(2)], 2))
+
+
+def test_dead_worker_raises_instead_of_hanging(fresh_interpreter):
+    fresh_interpreter(_dead_worker_raises_instead_of_hanging)
