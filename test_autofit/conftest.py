@@ -79,9 +79,10 @@ def _stop(process):
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
+            # The child hung before ``os.setsid`` (e.g. importing the test module), so it
+            # leads no group yet; the kill below still stops it.
             pass
-    else:
-        process.kill()
+    process.kill()
     process.join(timeout=10)
 
 
