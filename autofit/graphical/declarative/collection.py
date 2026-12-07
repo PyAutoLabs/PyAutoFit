@@ -399,6 +399,66 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         """
         self._model_factors.append(model_factor)
 
+    def fallback_analysis(self) -> Optional["FactorGraphModel"]:
+        """
+        A copy of this graph whose factors use their analyses' fallbacks, so a whole-graph
+        fit rescues the rows a factor's likelihood fails closed on (``Analysis.fallback_analysis``).
+
+        Every factor whose analysis offers a fallback (e.g. a PyAutoLens ``AnalysisPoint``
+        with the certified point solver) is replaced by a new ``AnalysisFactor`` on that
+        fallback, with the same prior model, optimiser and name; a nested graph is replaced
+        by its own ``fallback_analysis()``. Factors without a fallback, and hierarchical
+        factors, are the same objects in the copy. The factor order is unchanged, so the
+        copy maps a ``global_prior_model`` instance onto its factors exactly as this graph
+        does, and it keeps the state the graph gained in ``modify_before_fit`` (the factors'
+        modified analyses and any adopted backend).
+
+        The summed likelihood a whole-graph fit compiles cannot tell which factor flagged a
+        row, so ``Fitness.call_wrap`` re-scores a flagged row through the whole copy: every
+        factor that has a fallback is evaluated on it, and the others on their usual
+        analysis. The copy is a second compiled objective, built only when a row first needs
+        it.
+
+        This graph, its factor list and its factors (including the ``FactorCallable`` each
+        evaluates) are never changed.
+
+        Returns
+        -------
+        The copy, or ``None`` when no factor offers a fallback, in which case the fit behaves
+        exactly as without the hook.
+        """
+        import copy
+
+        changed = False
+        model_factors = []
+
+        for factor in self._model_factors:
+            replacement = factor
+
+            if isinstance(factor, FactorGraphModel):
+                fallback = factor.fallback_analysis()
+                if fallback is not None:
+                    replacement = fallback
+            elif isinstance(factor, AnalysisFactor):
+                fallback = factor.analysis.fallback_analysis()
+                if fallback is not None:
+                    replacement = AnalysisFactor(
+                        prior_model=factor.prior_model,
+                        analysis=fallback,
+                        optimiser=factor.optimiser,
+                        name=factor.name,
+                    )
+
+            changed = changed or replacement is not factor
+            model_factors.append(replacement)
+
+        if not changed:
+            return None
+
+        graph = copy.copy(self)
+        graph._model_factors = model_factors
+        return graph
+
     def log_likelihood_function(self, instance: ModelInstance) -> float:
         """
         Compute the combined likelihood of each factor from a collection of instances

@@ -255,6 +255,10 @@ class Analysis(ABC):
         searches whose whole loop runs on the device (``NSS``, ``BlackJAXNUTS``, ``SMC``, the
         ``MultiStart*`` family) resample as before.
 
+        A ``FactorGraphModel`` fitted as one analysis offers a fallback when any of its factors
+        does (``FactorGraphModel.fallback_analysis``): a copy of the graph with those factors on
+        their fallbacks, which re-scores a flagged row through every factor at once.
+
         Returns
         -------
         ``None`` (the default): no fallback, and ``Fitness`` behaves exactly as without the hook.
