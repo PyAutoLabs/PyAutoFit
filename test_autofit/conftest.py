@@ -1,8 +1,11 @@
 import multiprocessing
 import os
 import shutil
+import signal
 import sys
+import time
 from pathlib import Path
+from queue import Empty
 from unittest.mock import MagicMock
 
 import pytest
@@ -48,6 +51,11 @@ def one_detected_core(monkeypatch):
 def _report_call(queue, function):
     import traceback
 
+    if hasattr(os, "setsid"):
+        # Lead a process group of its own, so a hung child can be stopped together with any
+        # pool workers it forked (see ``_stop``).
+        os.setsid()
+
     try:
         conf.instance.push(
             new_path=str(directory / "config"),
@@ -61,6 +69,20 @@ def _report_call(queue, function):
         # would otherwise keep this interpreter waiting on its workers at exit.
         for child in multiprocessing.active_children():
             child.terminate()
+
+
+def _stop(process):
+    """
+    Kill a hung fresh interpreter and any pool workers it forked, which share its process group.
+    """
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        process.kill()
+    process.join(timeout=10)
 
 
 def call_in_fresh_interpreter(function, timeout=120):
@@ -79,12 +101,36 @@ def call_in_fresh_interpreter(function, timeout=120):
     process = context.Process(target=_report_call, args=(queue, function))
     process.start()
 
+    deadline = time.monotonic() + timeout
+    hung = False
     try:
-        failed, value = queue.get(timeout=timeout)
+        while True:
+            try:
+                failed, value = queue.get(timeout=0.5)
+                break
+            except Empty:
+                pass
+
+            if not process.is_alive():
+                # The result can still be in the pipe when a child exits normally.
+                try:
+                    failed, value = queue.get(timeout=1)
+                    break
+                except Empty:
+                    raise AssertionError(
+                        "the fresh interpreter exited with code "
+                        f"{process.exitcode} before returning a result"
+                    )
+
+            if time.monotonic() > deadline:
+                hung = True
+                raise AssertionError(
+                    f"the fresh interpreter returned no result within {timeout} s"
+                )
     finally:
-        process.join(timeout=10)
+        process.join(timeout=0 if hung else 10)
         if process.is_alive():
-            process.terminate()
+            _stop(process)
 
     if failed:
         raise AssertionError(f"in the fresh interpreter:\n{value}")
