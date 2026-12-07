@@ -1,8 +1,11 @@
 import multiprocessing
 import os
 import shutil
+import signal
 import sys
+import time
 from pathlib import Path
+from queue import Empty
 from unittest.mock import MagicMock
 
 import pytest
@@ -43,6 +46,102 @@ def one_detected_core(monkeypatch):
     import autonerves.environment
 
     monkeypatch.setattr(autonerves.environment, "detect_cores", lambda: 1)
+
+
+def _report_call(queue, function):
+    import traceback
+
+    if hasattr(os, "setsid"):
+        # Lead a process group of its own, so a hung child can be stopped together with any
+        # pool workers it forked (see ``_stop``).
+        os.setsid()
+
+    try:
+        conf.instance.push(
+            new_path=str(directory / "config"),
+            output_path=str(directory / "output"),
+        )
+        queue.put((False, function()))
+    except BaseException:
+        queue.put((True, traceback.format_exc()))
+    finally:
+        # A pool the test left running (e.g. one held by a caught exception's traceback)
+        # would otherwise keep this interpreter waiting on its workers at exit.
+        for child in multiprocessing.active_children():
+            child.terminate()
+
+
+def _stop(process):
+    """
+    Kill a hung fresh interpreter and any pool workers it forked, which share its process group.
+    """
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            # The child hung before ``os.setsid`` (e.g. importing the test module), so it
+            # leads no group yet; the kill below still stops it.
+            pass
+    process.kill()
+    process.join(timeout=10)
+
+
+def call_in_fresh_interpreter(function, timeout=120):
+    """
+    Return ``function()`` run in a freshly spawned interpreter, re-raising its failure here.
+
+    For tests whose subject must fork (the library's ``SneakyPool`` and ``Process`` job pool
+    are fork-based by design), the fork has to happen somewhere JAX has not started: by the
+    time such a test runs, this pytest process usually has JAX threads, and a forked child can
+    inherit a lock one of them holds and block forever (PyAutoLabs/PyAutoFit#1828). The spawned
+    child imports ``autofit`` without starting JAX, and uses the test config like
+    ``set_config_path``. ``function`` must be module-level, and its return value picklable.
+    """
+    context = multiprocessing.get_context("spawn")
+    queue = context.Queue()
+    process = context.Process(target=_report_call, args=(queue, function))
+    process.start()
+
+    deadline = time.monotonic() + timeout
+    hung = False
+    try:
+        while True:
+            try:
+                failed, value = queue.get(timeout=0.5)
+                break
+            except Empty:
+                pass
+
+            if not process.is_alive():
+                # The result can still be in the pipe when a child exits normally.
+                try:
+                    failed, value = queue.get(timeout=1)
+                    break
+                except Empty:
+                    raise AssertionError(
+                        "the fresh interpreter exited with code "
+                        f"{process.exitcode} before returning a result"
+                    )
+
+            if time.monotonic() > deadline:
+                hung = True
+                raise AssertionError(
+                    f"the fresh interpreter returned no result within {timeout} s"
+                )
+    finally:
+        process.join(timeout=0 if hung else 10)
+        if process.is_alive():
+            _stop(process)
+
+    if failed:
+        raise AssertionError(f"in the fresh interpreter:\n{value}")
+
+    return value
+
+
+@pytest.fixture(name="fresh_interpreter")
+def make_fresh_interpreter():
+    return call_in_fresh_interpreter
 
 
 @pytest.fixture(name="remove_ids")

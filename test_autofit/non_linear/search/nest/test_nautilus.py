@@ -341,7 +341,7 @@ def test__multi_core_passes_serial_sampler_pool(monkeypatch):
 
 
 @requires_nautilus
-def test__likelihood_pool_does_not_pickle_fitness():
+def test__likelihood_pool_does_not_pickle_fitness(fresh_interpreter):
     """
     `_LikelihoodWorkerPool.map` must ignore the function nautilus maps with and
     dispatch `nautilus.pool.likelihood_worker`, which reads the likelihood from
@@ -354,32 +354,39 @@ def test__likelihood_pool_does_not_pickle_fitness():
     """
     import multiprocessing
 
-    from nautilus.pool import initialize_worker
-
-    from autofit.non_linear.search.nest.nautilus.search import _LikelihoodWorkerPool
-
     if "fork" not in multiprocessing.get_all_start_methods():
         pytest.skip("requires the fork start method")
 
-    likelihood = _UnpicklableLikelihood()
+    # The workers must fork, to inherit a likelihood that cannot be pickled, so the fork
+    # happens in a fresh interpreter rather than this JAX-threaded one (#1828).
+    size, result = fresh_interpreter(_map_with_an_unpicklable_likelihood)
+
+    assert size == 2
+    assert result == [3, 7]
+
+
+def _map_with_an_unpicklable_likelihood():
+    import multiprocessing
+
+    from nautilus.pool import initialize_worker
+
+    from autofit.non_linear.search.nest.nautilus.search import _LikelihoodWorkerPool
 
     context = multiprocessing.get_context("fork")
     pool = context.Pool(
         2,
         initializer=initialize_worker,
-        initargs=(likelihood,),
+        initargs=(_UnpicklableLikelihood(),),
     )
 
     try:
         with _LikelihoodWorkerPool(pool) as wrapper:
-            assert wrapper.size == 2
-
             result = wrapper.map(
                 _must_not_be_dispatched,
                 [(1, 2), (3, 4)],
             )
 
-            assert list(result) == [3, 7]
+            return wrapper.size, list(result)
     finally:
         pool.terminate()
         pool.join()
@@ -445,7 +452,9 @@ def test__likelihood_pool_raises_when_worker_dies(monkeypatch):
 
     monkeypatch.setattr(nautilus_search, "LIKELIHOOD_POOL_POLL_INTERVAL", 0.1)
 
-    context = multiprocessing.get_context("fork")
+    # ``forkserver``, not ``fork``: the likelihood pickles, and forking this (by now
+    # JAX-threaded) pytest process can deadlock a worker (PyAutoLabs/PyAutoFit#1828).
+    context = multiprocessing.get_context("forkserver")
     pool = context.Pool(
         2,
         initializer=initialize_worker,
@@ -499,7 +508,9 @@ def test__likelihood_pool_healthy_map_completes(monkeypatch):
 
     monkeypatch.setattr(nautilus_search, "LIKELIHOOD_POOL_POLL_INTERVAL", 0.1)
 
-    context = multiprocessing.get_context("fork")
+    # ``forkserver``, not ``fork``: the likelihood pickles, and forking this (by now
+    # JAX-threaded) pytest process can deadlock a worker (PyAutoLabs/PyAutoFit#1828).
+    context = multiprocessing.get_context("forkserver")
     pool = context.Pool(
         2,
         initializer=initialize_worker,

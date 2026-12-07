@@ -299,15 +299,26 @@ class PoolToySearch(ToySearch):
         return internal
 
 
+class _SerialInitializer(af.InitializerPrior):
+    """
+    Draws the start points serially. These tests record the pools ``ctx.pool()`` builds; with
+    ``number_of_cores=2`` the initializer would otherwise fork its own ``SneakyPool`` from this
+    JAX-threaded pytest process, which can deadlock the child (PyAutoLabs/PyAutoFit#1828).
+    """
+
+    def samples_from_model(self, *args, **kwargs):
+        return super().samples_from_model(*args, **{**kwargs, "n_cores": 1})
+
+
 def test_a_successful_run_closes_and_joins_the_pools_the_context_built(pool_calls):
-    search = PoolToySearch(number_of_cores=2, initializer=af.InitializerPrior())
+    search = PoolToySearch(number_of_cores=2, initializer=_SerialInitializer())
     search.fit(model=af.Model(af.ex.Gaussian), analysis=_analysis())
 
     assert pool_calls == ["created", "close", "join"]
 
 
 def test_a_failed_run_terminates_and_joins_the_pools_the_context_built(pool_calls):
-    search = PoolToySearch(number_of_cores=2, initializer=af.InitializerPrior())
+    search = PoolToySearch(number_of_cores=2, initializer=_SerialInitializer())
     search.fail = True
 
     with pytest.raises(RuntimeError, match="backend failed"):
