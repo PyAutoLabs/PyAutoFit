@@ -18,6 +18,7 @@ from autofit.non_linear.parallel import (
     effective_number_of_cores,
     jax_backend_initialized,
 )
+from autofit.non_linear.test_mode import is_test_mode, test_mode_level
 from autofit.text.formatter import write_table
 
 
@@ -186,6 +187,9 @@ class Sensitivity:
         if self.batch_range is not None:
             jobs = jobs[self.batch_range[0]:self.batch_range[1]]
 
+        if is_test_mode():
+            jobs = self._test_mode_jobs(jobs)
+
         for result in process_class.run_jobs(
             jobs, number_of_cores=self.number_of_cores
         ):
@@ -238,6 +242,53 @@ class Sensitivity:
         self.paths.save_json("result", to_dict(sensitivity_result))
 
         return sensitivity_result
+
+    def _test_mode_jobs(self, jobs: List[Job]) -> List[Job]:
+        """
+        Reduce the jobs to a single grid cell when `PYAUTO_TEST_MODE` is on.
+
+        Test mode (any level) exists so that example scripts finish quickly in release validation and smoke
+        tests. Every cell of a sensitivity grid is a pair of full model-fits, so running the whole grid in test
+        mode costs one base fit, one perturbed fit, a JAX compile and fit output per cell. Only the cell nearest
+        the centre of the grid is therefore fitted.
+
+        The grid keeps its full shape: the cells that are not fitted are filled with the same placeholder results
+        as cells removed by `mask` (zero log evidence and log likelihood). The `SensitivityResult`, its arrays,
+        `results.csv` and any `visualizer_cls` therefore have the shape the script asked for. Real runs (test
+        mode off) are unchanged.
+
+        Parameters
+        ----------
+        jobs
+            The jobs left after `mask` and `batch_range` are applied.
+
+        Returns
+        -------
+        A list holding at most one job, the one whose grid cell is closest to the centre of the grid.
+        """
+        if len(jobs) <= 1:
+            return jobs
+
+        centre = (np.asarray(self.shape) - 1) / 2.0
+
+        job = min(
+            jobs,
+            key=lambda job: float(
+                np.sum(
+                    (np.asarray(self.shape_index_from_number(job.number)) - centre)
+                    ** 2
+                )
+            ),
+        )
+
+        self.logger.info(
+            f"PYAUTO_TEST_MODE={test_mode_level()}: fitting 1 of {len(jobs)} sensitivity grid cells "
+            f"(cell {tuple(int(i) for i in self.shape_index_from_number(job.number))} of grid shape "
+            f"{self.shape}); the other cells are filled as masked cells. Unset PYAUTO_TEST_MODE to fit "
+            f"the full grid."
+        )
+
+        return [job]
 
     @property
     def shape(self) -> Tuple[int, ...]:
