@@ -23,6 +23,24 @@ if sys.platform == "darwin":
 directory = Path(__file__).parent
 
 
+def _output_directory() -> Path:
+    """
+    The output folder fits write to during the tests.
+
+    Serially it is ``test_autofit/output``. Under pytest-xdist each worker gets its own
+    ``test_autofit/output/xdist_<worker>`` (git-ignored with the rest of ``output``), because the
+    autouse ``do_remove_output`` empties the output folder after every test and, if the
+    folder were shared, would delete another worker's fit mid-write (PyAutoFit#1833).
+    """
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
+    if worker == "master":
+        return directory / "output"
+    return directory / "output" / f"xdist_{worker}"
+
+
+output_directory_path = _output_directory()
+
+
 @pytest.fixture(autouse=True)
 def turn_off_gc(monkeypatch):
     monkeypatch.setattr(abstract_search, "gc", MagicMock())
@@ -59,7 +77,7 @@ def _report_call(queue, function):
     try:
         conf.instance.push(
             new_path=str(directory / "config"),
-            output_path=str(directory / "output"),
+            output_path=str(output_directory_path),
         )
         queue.put((False, function()))
     except BaseException:
@@ -162,8 +180,11 @@ def make_test_directory():
 
 
 @pytest.fixture(name="output_directory", scope="session")
-def make_output_directory(test_directory):
-    return test_directory / "output"
+def make_output_directory():
+    output_directory_path.mkdir(parents=True, exist_ok=True)
+    yield output_directory_path
+    if output_directory_path != directory / "output":
+        shutil.rmtree(output_directory_path, ignore_errors=True)
 
 
 @pytest.fixture(name="remove_output", scope="session")
@@ -230,7 +251,7 @@ def remove_logs():
 def set_config_path():
     conf.instance.push(
         new_path=str(directory / "config"),
-        output_path=str(directory / "output"),
+        output_path=str(output_directory_path),
     )
 
 

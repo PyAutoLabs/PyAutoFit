@@ -78,9 +78,7 @@ class TestOpenAtomic:
 
 
 class TestSaveJsonIsAtomic:
-    def test__a_failed_save_json_does_not_destroy_the_previous_file(
-        self, output_directory
-    ):
+    def test__a_failed_save_json_does_not_destroy_the_previous_file(self):
         """
         The field sequence: a run writes a good summary, a later run dies while
         rewriting it, and the half-written file poisons every run after that.
@@ -104,9 +102,7 @@ class TestSaveJsonIsAtomic:
 
 
 class TestCorruptOutputDoesNotPoisonTheNextRun:
-    def test__truncated_summary_lets_the_next_run_proceed(
-        self, output_directory
-    ):
+    def test__truncated_summary_lets_the_next_run_proceed(self):
         """
         End-to-end, because this bug is only visible across two runs.
 
