@@ -1,0 +1,280 @@
+import json
+import os
+import re
+import shutil
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from autofit.export import SiteHook, site
+from autofit.export.__main__ import main
+from autofit.results import ResultsIndex
+from autofit.tools.util import write_zip_member
+
+from test_autofit.results.tree import write_folder, write_status, write_zip
+
+ALLOWED = {"model.results", "samples_summary.json", "status.json", "index.html"}
+
+SUMMARY = {
+    "type": "instance",
+    "class_path": "autofit.non_linear.samples.summary.SamplesSummary",
+    "arguments": {
+        "log_evidence": 12.5,
+        "max_log_likelihood_sample": {
+            "type": "instance",
+            "class_path": "autofit.non_linear.samples.sample.Sample",
+            "arguments": {
+                "log_likelihood": 20.0,
+                "kwargs": {"type": "dict", "arguments": {"centre": 1.5}},
+            },
+        },
+    },
+}
+
+
+def _decorate(output_path, extra_png=None):
+    """
+    The products of a real fit folder: some allow-listed, some never shipped.
+    """
+    (output_path / "model.results").write_text("Maximum Log Likelihood 20.0\n")
+    (output_path / "files" / "samples_summary.json").write_text(json.dumps(SUMMARY))
+    (output_path / "search.log").write_text("log")
+    (output_path / "image" / "dataset.png").write_bytes(b"\x89PNG data")
+    (output_path / "image" / "model.fits").write_bytes(b"SIMPLE")
+    if extra_png:
+        (output_path / "image" / extra_png).write_bytes(b"\x89PNG extra")
+    return output_path
+
+
+def _index(root, tmp_path):
+    index_dir = tmp_path / "index"
+    ResultsIndex(root, index_dir=index_dir).update()
+    return index_dir
+
+
+@pytest.fixture(name="results_root")
+def make_results_root(tmp_path):
+    root = tmp_path / "output"
+    root.mkdir()
+    return root
+
+
+@pytest.fixture(name="tree")
+def make_tree(results_root):
+    a = _decorate(write_folder(results_root, prefix="obj_a", name="stage_1", seed=1))
+    b = _decorate(write_folder(results_root, prefix="obj_b", name="stage_1", seed=2))
+    c = _decorate(write_folder(results_root, prefix="obj_a", name="stage_2", seed=3))
+    z = write_zip(results_root, prefix="obj_z", name="stage_1", seed=4)
+    write_zip_member(f"{z}.zip", "image/subplot_fit.png", data=b"\x89PNG zip")
+    write_zip_member(f"{z}.zip", "model.results", data=b"zip model")
+    failed = results_root / "obj_f" / "stage_1" / ("f" * 32)
+    failed.parent.mkdir(parents=True)
+    write_status(failed, "failed", failure_class="bad_input")
+    return {"a": a, "b": b, "c": c, "z": z, "failed": failed}
+
+
+def _files(directory):
+    return {
+        str(path.relative_to(directory)): path.stat().st_mtime_ns
+        for path in sorted(Path(directory).rglob("*"))
+        if path.is_file()
+    }
+
+
+def _ids(dist):
+    return json.loads((dist / "site.json").read_text())["results"]
+
+
+def _id_of(dist, output_path):
+    return next(
+        key
+        for key, entry in _ids(dist).items()
+        if entry["output_path"] == str(output_path)
+    )
+
+
+def test_witness(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    report = site(index_dir, dist, title="Witness")
+
+    assert len(report.written) == 5
+    document = json.loads((dist / "site.json").read_text())
+    assert document["schema"] == 1
+    assert document["title"] == "Witness"
+    assert document["index_hash"]
+    assert (dist / "index.html").is_file()
+    assert (dist / "assets" / "site.css").is_file()
+
+    for obj in ("obj_a", "obj_b", "obj_z", "obj_f"):
+        assert (dist / "objects" / obj / "index.html").is_file(), obj
+    assert (dist / "objects" / "obj_a" / "stage_1.html").is_file()
+    assert (dist / "objects" / "obj_a" / "stage_2.html").is_file()
+    assert (dist / "stages" / "stage_1.html").is_file()
+    for key in document["results"]:
+        assert (dist / "results" / key / "index.html").is_file()
+
+    zip_id = _id_of(dist, tree["z"])
+    assert (dist / "results" / zip_id / "image" / "subplot_fit.png").read_bytes() == (
+        b"\x89PNG zip"
+    )
+    assert (dist / "results" / zip_id / "model.results").read_text() == "zip model"
+
+    project = (dist / "index.html").read_text()
+    assert "failed" in project and "bad_input" in project
+    obj_f = (dist / "objects" / "obj_f" / "index.html").read_text()
+    assert "failed" in obj_f and "bad_input" in obj_f
+    failed_id = _id_of(dist, tree["failed"])
+    assert (dist / "results" / failed_id / "status.json").is_file()
+
+    # Nothing outside the allow-list is ever copied.
+    for path in (dist / "results").rglob("*"):
+        if path.is_file():
+            relative = path.relative_to(dist / "results").parts[1:]
+            assert (
+                len(relative) == 1 and relative[0] in ALLOWED
+            ) or (
+                len(relative) == 2 and relative[0] == "image" and relative[1].endswith(".png")
+            ), path
+    a_id = _id_of(dist, tree["a"])
+    assert sorted(_files(dist / "results" / a_id)) == [
+        "image/dataset.png",
+        "image/fit.png",
+        "index.html",
+        "model.results",
+        "samples_summary.json",
+    ]
+    # Pages link only inside the site, never into output/.
+    for page in dist.rglob("*.html"):
+        for link in re.findall(r'(?:href|src)="([^"]*)"', page.read_text()):
+            assert not link.startswith(("/", "file:", "http")), (page, link)
+            assert (page.parent / link).resolve().is_relative_to(dist.resolve()), link
+            assert (page.parent / link).exists(), (page, link)
+
+    # Change one result and rebuild: only its tree is rewritten.
+    before = {key: _files(dist / "results" / key) for key in document["results"]}
+    summary = tree["b"] / "files" / "samples_summary.json"
+    summary.write_text(json.dumps({**SUMMARY, "changed": True}))
+    (tree["b"] / "image" / "new.png").write_bytes(b"\x89PNG new")
+    stamp = summary.stat().st_mtime_ns + 10**9
+    os.utime(summary, ns=(stamp, stamp))
+    ResultsIndex(results_root, index_dir=index_dir).update()
+
+    report = site(index_dir, dist)
+    b_id = _id_of(dist, tree["b"])
+    assert report.written == [b_id]
+    assert len(report.kept) == 4
+    for key, files in before.items():
+        if key != b_id:
+            assert _files(dist / "results" / key) == files, key
+    assert (dist / "results" / b_id / "image" / "new.png").is_file()
+    assert "changed" in (dist / "results" / b_id / "samples_summary.json").read_text()
+    # The page of an object that did not change keeps its mtime.
+    assert report.pages_unchanged > 0
+
+
+def test_library_gaps(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    path = tmp_path / "lib.yaml"
+    path.write_text(
+        textwrap.dedent(
+            f"""
+            name: witness_lib
+            roots: [{results_root}]
+            datasets: [obj_a, obj_b, obj_f, obj_missing]
+            searches:
+              stage_1: [image]
+            """
+        )
+    )
+    dist = tmp_path / "site"
+    site(index_dir, dist, library=path)
+    project = (dist / "index.html").read_text()
+    assert "witness_lib" in project
+    assert "obj_missing" in project and "no_result" in project
+    assert "not_completed:failed" in project
+    assert json.loads((dist / "site.json").read_text())["library"] == "witness_lib"
+    # The index is read, never updated.
+    assert not (results_root / ".autofit_index").exists()
+
+
+class _Hook(SiteHook):
+    def stage_order(self, stages):
+        return sorted(stages, reverse=True)
+
+    def object_sections(self, obj, records):
+        return [("Extra block", f"<p>extra for {len(records)} results</p>")]
+
+
+def test_custom_hook(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist, hook=_Hook())
+    page = (dist / "objects" / "obj_a" / "index.html").read_text()
+    assert page.index("stage_2") < page.index("stage_1")
+    assert "Extra block" in page and "extra for 2 results" in page
+
+
+def test_hook_from_cli_string(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    code = main(
+        ["site", str(index_dir), str(dist), "--hook", f"{__name__}:_Hook"]
+    )
+    assert code == 0
+    assert "Extra block" in (dist / "objects" / "obj_a" / "index.html").read_text()
+
+
+def test_escaping_and_slugs(results_root, tmp_path):
+    odd = write_folder(results_root, prefix="slacs0946+1006", name="subhalo[luminous]", seed=7)
+    _decorate(odd)
+    evil = write_folder(results_root, prefix="a<b>", name="x&y", seed=8)
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+
+    names = [path.name for path in dist.rglob("*")]
+    for name in names:
+        assert not set(name) & set("[]+<>&"), name
+    project = (dist / "index.html").read_text()
+    assert "slacs0946+1006" in project
+    assert "a&lt;b&gt;" in project
+    assert "a<b>" not in project
+    stage_pages = list((dist / "stages").glob("*.html"))
+    assert any("subhalo[luminous]" in page.read_text() for page in stage_pages)
+    assert any("x&amp;y" in page.read_text() for page in stage_pages)
+    assert evil
+
+
+def test_removed_result_pruned(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+    b_id = _id_of(dist, tree["b"])
+    assert (dist / "objects" / "obj_b" / "index.html").is_file()
+
+    shutil.rmtree(tree["b"])
+    ResultsIndex(results_root, index_dir=index_dir).update()
+    report = site(index_dir, dist)
+
+    assert report.removed == [b_id]
+    assert not (dist / "results" / b_id).exists()
+    assert not (dist / "objects" / "obj_b").exists()
+    assert b_id not in _ids(dist)
+
+
+def test_force_rewrites_everything(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+    report = site(index_dir, dist, force=True)
+    assert len(report.written) == 5 and not report.kept
+
+
+def test_cli(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    assert main(["site", str(index_dir), str(dist), "--title", "T"]) == 0
+    assert (dist / "index.html").is_file()
+    assert main(["site", str(tmp_path / "nowhere"), str(tmp_path / "s2")]) == 2
