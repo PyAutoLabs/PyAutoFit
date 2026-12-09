@@ -57,7 +57,9 @@ results index, rebuilds the results site and runs an upload command
         resources: {partition: ral}
 
 Its ``publish`` block names ``index_dir`` and ``site`` (required), ``roots`` (default
-``[status_root]``), ``library``, ``hook``, ``title``, ``upload``, ``timeout`` (s) and
+``[status_root]``), ``library``, ``hook``, ``title``, ``findings`` (the project's
+findings folder, e.g. ``wiki/project/findings``, shown on the site's timeline; their
+figure paths resolve against ``project_root``), ``upload``, ``timeout`` (s) and
 ``setup``; paths are relative to ``project_root``. ``setup`` is a shell line the job
 runs before the publish command, so it finds the project's Python environment (for
 example ``source activate.sh``, as the project's own stage scripts do). Credentials
@@ -114,7 +116,8 @@ FIT = "fit"
 PUBLISH = "publish"
 STAGE_KINDS = {FIT, PUBLISH}
 PUBLISH_FIELDS = {
-    "index_dir", "site", "roots", "library", "hook", "title", "upload", "timeout", "setup",
+    "index_dir", "site", "roots", "library", "hook", "title", "findings", "upload", "timeout",
+    "setup",
 }
 # A publish stage's resources when its file gives none: an index + site build is small.
 PUBLISH_DEFAULT_RESOURCES = {"cpus": 1, "time": "01:00:00"}
@@ -307,6 +310,8 @@ class Campaign:
             "library": self.path(block["library"]) if block.get("library") else None,
             "hook": block.get("hook"),
             "title": block.get("title"),
+            "findings": self.path(block["findings"]) if block.get("findings") else None,
+            "project_root": self.project_root,
             "upload": block.get("upload"),
             "timeout_s": float(block.get("timeout") or PUBLISH_DEFAULT_TIMEOUT_S),
         }
@@ -583,6 +588,9 @@ class Campaign:
             for key in ("index_dir", "site"):
                 if not block.get(key):
                     errors.append(f"{where}.publish.{key}: required")
+            findings = block.get("findings")
+            if findings is not None and (not isinstance(findings, str) or not findings.strip()):
+                errors.append(f"{where}.publish.findings: must be a path")
             roots = block.get("roots")
             if roots is not None and not (
                 isinstance(roots, str)

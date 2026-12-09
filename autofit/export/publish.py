@@ -6,7 +6,9 @@ stage, so no agent has to be asked after a run.
 ``publish(roots, index_dir, dist, upload="...")``:
 
 1. updates the results index of ``roots`` (``autofit.results.ResultsIndex``);
-2. rebuilds the static site into ``dist`` (``autofit.export.site``, incremental);
+2. rebuilds the static site into ``dist`` (``autofit.export.site``, incremental, with
+   the project's findings when ``findings`` is given; the build appends to the dated
+   feed ``<site>.feed.jsonl`` beside ``dist`` when results are new or changed);
 3. runs ``upload``, if given: the string is split with ``shlex`` (no shell), ``{site}``
    and ``{index}`` in each argument are replaced by the site and index folders, and it
    runs with a timeout and its output captured;
@@ -83,6 +85,9 @@ class PublishReport:
             "pages_written": self.site.pages_written,
             "pages_unchanged": self.site.pages_unchanged,
             "bytes": self.site.bytes,
+            "findings": self.site.findings,
+            "drafts": self.site.drafts,
+            "problems": len(self.site.problems),
         }
 
     def to_dict(self) -> Dict:
@@ -213,6 +218,8 @@ def publish(
     title: Optional[str] = None,
     upload: Optional[str] = None,
     timeout_s: float = 3600,
+    findings: Optional[PathLike] = None,
+    project_root: Optional[PathLike] = None,
 ) -> PublishReport:
     """
     Update the index of ``roots``, rebuild the site into ``dist``, run ``upload`` and
@@ -226,7 +233,7 @@ def publish(
         The results index folder (created or updated).
     dist
         The site folder; the record goes next to it, in its parent.
-    library, hook, title
+    library, hook, title, findings, project_root
         Passed to ``autofit.export.site``.
     upload
         A command such as ``"rclone sync {site} remote:bucket"``; run without a shell.
@@ -256,7 +263,15 @@ def publish(
 
         step = "site"
         started = time.monotonic()
-        report.site = build_site(index_dir, dist, library=library, title=title, hook=hook)
+        report.site = build_site(
+            index_dir,
+            dist,
+            library=library,
+            title=title,
+            hook=hook,
+            findings=findings,
+            project_root=project_root,
+        )
         report.durations["site"] = round(time.monotonic() - started, 3)
 
         step = "upload"
