@@ -565,6 +565,9 @@ def build_plan(
     records: Dict[str, Dict] = {}
     for name in campaign.order():
         stage = campaign.stages[name]
+        if stage.is_publish:
+            # Not a fit: nothing to measure or forecast.
+            continue
         keys = dict((stage.evidence or {}).get("keys") or {})
         stage_pilot = pilot_stats(pilot, name, pilot_source or "pilot") if pilot else None
         ev = evidence_stats(keys, evidence, designations, stage.evidence.get("evals"))

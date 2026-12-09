@@ -11,7 +11,9 @@ Ship and check a finished results library (results-library epic, phase 4).
 - ``site``: a static, self-contained HTML site of a results index (project → object →
   stage → search, contact sheets per stage, completeness gaps against a library),
   rebuilt incrementally;
-- ``python -m autofit.export {package,verify,compare,site}``: the command line.
+- ``publish``: update the index, rebuild the site and run an upload command, with a
+  publish record beside the site (a campaign's ``kind: publish`` stage calls it);
+- ``python -m autofit.export {package,verify,compare,site,publish}``: the command line.
 """
 from autofit.export.package import PackageException, PackageReport, index_hash, package
 from autofit.export.parity import (
@@ -23,3 +25,4 @@ from autofit.export.parity import (
 )
 from autofit.export.verify import VerifyReport, verify
 from autofit.export.site import SiteException, SiteHook, SiteReport, site
+from autofit.export.publish import PublishReport, publish

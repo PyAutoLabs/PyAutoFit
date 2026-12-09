@@ -34,6 +34,10 @@ carbon SOURCE [--site NAME] [--objects N] [--ci-basis B] [--pue ...] [--tdp ...]
     ``campaign.yaml``. ``--neso`` fetches the grid's recorded intensity for the
     campaign's period (network, cached); ``--begin-hint`` suggests a start time for a
     short, deferrable array from the 48 h forecast (network). Offline otherwise.
+publish <campaign.yaml> --stage NAME
+    Run publish stage NAME (what its batch job calls): update the results index, rebuild
+    the results site and run the upload command (``autofit.export.publish``). Exits 0
+    when it all worked, 1 when the upload failed or timed out, 2 on any other error.
 report SOURCE [--site NAME] [--objects N] [--results-index DIR] [--output DIR] [carbon options]
     Write ``report.md`` + ``report.json``: compute, energy and carbon, failure census,
     stage tables, results counts and a paragraph for a paper.
@@ -135,6 +139,13 @@ def _resubmit(arguments) -> int:
     if arguments.stage not in campaign.stages:
         print(f"Unknown stage {arguments.stage!r}.", file=sys.stderr)
         return 1
+    if campaign.stages[arguments.stage].is_publish:
+        print(
+            f"Stage {arguments.stage!r} is a publish stage: it is never resubmitted by "
+            f"proposal; the next modelling chunk's publish rebuilds the site.",
+            file=sys.stderr,
+        )
+        return 1
     tasks = campaign.directory / "tasks.jsonl"
     if not tasks.exists():
         print(f"No {tasks}: run `status` first.", file=sys.stderr)
@@ -179,6 +190,32 @@ def _retro(arguments) -> int:
         write_digest(arguments.output, digest, outcomes)
     print(digest_markdown(digest), end="")
     return 0
+
+
+def publish_stage(campaign: Campaign, name: str):
+    """
+    Run publish stage ``name`` of ``campaign``: its ``publish`` block, resolved against
+    the project root, passed to ``autofit.export.publish``. Returns the report.
+    """
+    from autofit.export.publish import publish
+
+    if name not in campaign.stages:
+        raise CampaignException(f"Unknown stage {name!r}.")
+    return publish(**campaign.publish_settings(name))
+
+
+def _publish(arguments) -> int:
+    from autofit.export.publish import exit_code
+
+    try:
+        campaign = Campaign.load(arguments.campaign)
+        report = publish_stage(campaign, arguments.stage)
+    except CampaignException as exception:
+        print(exception, file=sys.stderr)
+        return 2
+    code = exit_code(report)
+    print(report, file=sys.stderr if code else sys.stdout)
+    return code
 
 
 def _idle_cpus(values, source):
@@ -388,6 +425,12 @@ def main(argv=None) -> int:
     pilot.add_argument("--seed", type=int, default=0)
     pilot.add_argument("--output", help="Write pilot.json here.")
     pilot.set_defaults(handler=_pilot)
+
+    publish = commands.add_parser("publish", help="Run a publish stage (index, site, upload).")
+    publish.add_argument("campaign")
+    publish.add_argument("--stage", required=True, help="The publish stage to run.")
+    publish.set_defaults(handler=_publish)
+
     carbon = commands.add_parser("carbon", help="Energy and carbon estimate of a campaign.")
     _add_carbon_options(carbon)
     carbon.add_argument("--begin-hint", type=float, help="Hours of a deferrable job (network).")

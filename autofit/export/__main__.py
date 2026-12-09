@@ -6,13 +6,19 @@
     python -m autofit.export verify DIST
     python -m autofit.export site INDEX_DIR SITE [--library library.yaml] [--title T]
         [--hook package.module:attribute] [--force]
+    python -m autofit.export publish ROOT [ROOT ...] --index-dir D --site S
+        [--library library.yaml] [--hook package.module:attribute] [--title T]
+        [--upload "CMD {site} ..."] [--timeout SECONDS]
     python -m autofit.export compare A.csv B.csv [--key id] [--exact col,...]
         [--gate col,...] [--threshold 3] [--floor 0] [--rel-floor 0] [--report parity.md]
 
 ``verify`` and ``compare`` exit 0 when the package is whole / the tables agree, 1
 when they do not, and 2 on an error. ``package`` and ``site`` exit 0, or 2 on an
 error; ``site`` reads an existing results index (``python -m autofit.results index``)
-and never updates it.
+and never updates it. ``publish`` updates the index of the ROOTs, rebuilds the site,
+runs the upload command (no shell; ``{site}`` and ``{index}`` substituted) and writes
+``<site>.publish.json`` / ``<site>.publish.jsonl`` beside the site: it exits 0 when all of that
+worked, 1 when the upload failed or timed out, and 2 on any other error.
 """
 import argparse
 import sys
@@ -98,6 +104,28 @@ def command_site(arguments) -> int:
     return 0
 
 
+def command_publish(arguments) -> int:
+    from autofit.export.publish import exit_code, publish
+
+    try:
+        report = publish(
+            arguments.roots,
+            arguments.index_dir,
+            arguments.site,
+            library=arguments.library,
+            hook=arguments.hook,
+            title=arguments.title,
+            upload=arguments.upload,
+            timeout_s=arguments.timeout,
+        )
+    except Exception as exception:
+        print(f"publish failed: {type(exception).__name__}: {exception}", file=sys.stderr)
+        return 2
+    code = exit_code(report)
+    print(report, file=sys.stderr if code else sys.stdout)
+    return code
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m autofit.export",
@@ -140,6 +168,21 @@ def main(argv=None) -> int:
     site.add_argument("--hook", default=None, help="A SiteHook as package.module:attribute.")
     site.add_argument("--force", action="store_true", help="Rewrite every result.")
     site.set_defaults(function=command_site)
+
+    publish = commands.add_parser(
+        "publish", help="Update the index, rebuild the site and run an upload command."
+    )
+    publish.add_argument("roots", nargs="+", help="Folders holding results (output/).")
+    publish.add_argument("--index-dir", required=True, help="The results index folder.")
+    publish.add_argument("--site", required=True, help="The folder the site is written to.")
+    publish.add_argument("--library", default=None, help="A library.yaml to check against.")
+    publish.add_argument("--hook", default=None, help="A SiteHook as package.module:attribute.")
+    publish.add_argument("--title", default=None)
+    publish.add_argument(
+        "--upload", default=None, help="Upload command; {site} and {index} are substituted."
+    )
+    publish.add_argument("--timeout", type=float, default=3600, help="Upload timeout (s).")
+    publish.set_defaults(function=command_publish)
 
     arguments = parser.parse_args(argv)
     return arguments.function(arguments)

@@ -2,7 +2,8 @@
 Campaigns: run many fits on a scheduler from one declaration (hpc-campaign phase 2).
 
 - ``spec``: ``campaign.yaml`` (stages, manifest, chunks, resources, dependencies,
-  success checks, propose-only retry policy, the autonerves site);
+  success checks, propose-only retry policy, the autonerves site; a ``kind: publish``
+  stage rebuilds and uploads the results site after the modelling stages);
 - ``scheduler``: the ``Scheduler`` protocol and its Fake, Local and Slurm adapters;
 - ``lint``: the partition lint (CPU-only work never goes on a GPU partition);
 - ``submit``: arrays per stage and chunk, chained per index, with a job ledger;
@@ -16,7 +17,7 @@ Campaigns: run many fits on a scheduler from one declaration (hpc-campaign phase
 - ``carbon``: the energy and carbon estimate (Green Algorithms; four cases);
 - ``report``: the end-of-campaign report, with a paragraph for a paper.
 
-Command line: ``python -m autofit.campaign {validate,submit,status,resubmit,retro,plan,pilot,carbon,report}``;
+Command line: ``python -m autofit.campaign {validate,submit,status,resubmit,retro,plan,pilot,publish,carbon,report}``;
 in Python, ``autofit.campaign.submit.submit(campaign, scheduler)`` and
 ``autofit.campaign.retro.retro(dump, ...)``.
 

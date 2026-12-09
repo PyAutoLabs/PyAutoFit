@@ -9,7 +9,7 @@ Both the live collector (``autofit.campaign.collector``) and the retrospective m
   max wall time and peak memory against the request, CPU efficiency, CPU-hours split
   into successful and failed or repeated work, disk, ETA, drift flags and proposals);
 - ``digest.md``: the same, as at most ``MAX_MD_BYTES`` of markdown, which is what an
-  agent reads;
+  agent reads, with one line per publish stage (its last publish record);
 - ``tasks.jsonl``: one row per task, for tools (``resubmit`` reads it);
 - ``failed_<class>.txt``: one task per line for every failure class present.
 
@@ -317,6 +317,18 @@ def _hours(seconds) -> str:
     return "-" if seconds is None else format_time(seconds)
 
 
+def publish_line(name: str, record: Optional[Dict]) -> str:
+    """
+    The digest line of publish stage ``name`` from its record summary.
+    """
+    if not record:
+        return f"publish {name}: no record yet"
+    size = record.get("bytes")
+    mb = "-" if size is None else f"{size / 1024 ** 2:.1f}"
+    results = "-" if record.get("results") is None else record["results"]
+    return f"publish {name}: {record.get('outcome')} {record.get('finished')} ({results} results, {mb} MB)"
+
+
 def digest_markdown(digest: Dict, max_bytes: int = MAX_MD_BYTES) -> str:
     """
     ``digest`` as markdown of at most ``max_bytes`` bytes: a header, one table row per
@@ -332,6 +344,8 @@ def digest_markdown(digest: Dict, max_bytes: int = MAX_MD_BYTES) -> str:
     ]
     if digest.get("period"):
         header.append(f"Period {digest['period']['first_submit']} → {digest['period']['last_end']}.")
+    for name, record in (digest.get("publish") or {}).items():
+        header.append(publish_line(name, record))
     rows = [
         "",
         "| stage | done/all | fail | wall p50/p95 | req time | RSS p95/req MB | eff | CPU-h ok/all |",
