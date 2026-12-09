@@ -147,9 +147,12 @@ class SiteHook:
 
     def stage_order(self, stages: Sequence[str]) -> List[str]:
         """
-        The order stages are listed in (by default alphabetical).
+        The order stages are listed in, on every page and as the columns of the
+        project's stage grid. ``stages`` arrive in run order (each stage's earliest
+        result date, then name), which the default keeps; a pipeline whose stages
+        do not run one after another reorders them here.
         """
-        return sorted(stages)
+        return list(stages)
 
     def contact_image(self, stage: str, names: Sequence[str]) -> Optional[str]:
         """
@@ -369,6 +372,19 @@ def _load_index(index_dir: Path) -> ResultsIndex:
         index_dir=index_dir,
         latest_key=tuple(manifest.get("latest_key") or DEFAULT_LATEST_KEY),
     )
+
+
+def _run_order(entries) -> List[str]:
+    """
+    Every stage in the order it ran: by the earliest date among its results (stages
+    with no date last), then by name.
+    """
+    first = {}
+    for entry in entries:
+        date = entry.date or "~"
+        if entry.stage not in first or date < first[entry.stage]:
+            first[entry.stage] = date
+    return sorted(first, key=lambda stage: (first[stage], stage))
 
 
 def _newest_first(entries):
@@ -600,10 +616,10 @@ def site(
     by_object = defaultdict(list)
     for entry in entries:
         by_object[entry.object].append(entry)
-    stages_all = hook.stage_order(sorted({entry.stage for entry in entries}))
+    stages_all = list(hook.stage_order(_run_order(entries)))
 
     for obj, obj_entries in by_object.items():
-        _object_pages(builder, hook, obj, obj_entries)
+        _object_pages(builder, hook, obj, obj_entries, stages_all)
     for stage in stages_all:
         _contact_sheet(builder, hook, stage, by_object)
 
@@ -670,7 +686,9 @@ def _result_row(entry: _Entry, href_root: str, with_object: bool = False) -> Lis
 _RESULT_HEADERS = ["state", "variant", "date", "search", "result"]
 
 
-def _object_pages(builder: _Builder, hook: SiteHook, obj: str, entries: List[_Entry]):
+def _object_pages(
+    builder: _Builder, hook: SiteHook, obj: str, entries: List[_Entry], stages: List[str]
+):
     base = f"objects/{slug(obj)}"
     by_stage = defaultdict(list)
     for entry in entries:
@@ -678,7 +696,7 @@ def _object_pages(builder: _Builder, hook: SiteHook, obj: str, entries: List[_En
     crumbs = [("../../index.html", "project")]
 
     body = [h.stats(Counter(entry.record.state for entry in entries))]
-    for stage in hook.stage_order(list(by_stage)):
+    for stage in [stage for stage in stages if stage in by_stage]:
         body.append(f"<h2>{h.link(f'{slug(stage)}.html', stage)}</h2>")
         body.append(
             h.table(_RESULT_HEADERS, (_result_row(e, "../../") for e in _newest_first(by_stage[stage])))
@@ -789,11 +807,34 @@ def _project_page(
     body.append(h.table(["object", "status", "problems", "latest"], rows))
 
     body.append("<h2>Stages</h2>")
-    body.append(
-        "<p>"
-        + " · ".join(h.link(f"stages/{slug(stage)}.html", stage) for stage in stages)
-        + "</p>"
-    )
+    by_stage = defaultdict(list)
+    for entry in entries:
+        by_stage[entry.stage].append(entry)
+    items = []
+    for stage in stages:
+        dates = [e.date for e in by_stage[stage] if e.date]
+        items.append(
+            f"<li>{h.link(f'stages/{slug(stage)}.html', stage)} "
+            f'<span class="muted">{len(by_stage[stage])} results · first '
+            f"{h.escape(min(dates) if dates else '-')}</span></li>"
+        )
+    body.append(f'<ol class="stages">{"".join(items)}</ol>')
+    rows = []
+    for obj in sorted(by_object):
+        row = [h.link(f"objects/{slug(obj)}/index.html", obj)]
+        for stage in stages:
+            entry = _latest_finished([e for e in by_object[obj] if e.stage == stage])
+            if entry is None:
+                row.append('<span class="muted">-</span>')
+                continue
+            state = entry.record.state
+            row.append(
+                f'<a class="state {h.STATE_CLASS.get(state, "")}" '
+                f'href="{h.escape(f"objects/{slug(obj)}/{slug(stage)}.html")}">'
+                f"{h.escape(state)}</a>"
+            )
+        rows.append(row)
+    body.append(h.table(["object"] + list(stages), rows))
 
     body.append("<h2>New since last build</h2>")
     if new is None:

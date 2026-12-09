@@ -278,3 +278,25 @@ def test_cli(tree, results_root, tmp_path):
     assert main(["site", str(index_dir), str(dist), "--title", "T"]) == 0
     assert (dist / "index.html").is_file()
     assert main(["site", str(tmp_path / "nowhere"), str(tmp_path / "s2")]) == 2
+
+
+def test_stages_in_run_order(results_root, tmp_path):
+    # Named against the alphabet: run order, not names, decides.
+    for name, updated, seed in (
+        ("z_first", "2026-01-01T00:00:00+00:00", 11),
+        ("m_second", "2026-01-02T00:00:00+00:00", 12),
+        ("a_third", "2026-01-03T00:00:00+00:00", 13),
+    ):
+        output_path = write_folder(results_root, prefix="obj_r", name=name, seed=seed)
+        write_status(output_path, "completed", updated=updated)
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+
+    project = (dist / "index.html").read_text()
+    stages = project[project.index("<h2>Stages</h2>") :]
+    assert stages.index("z_first") < stages.index("m_second") < stages.index("a_third")
+    header = stages[stages.index("<thead>") : stages.index("</thead>")]
+    assert header.index("z_first") < header.index("m_second") < header.index("a_third")
+    obj = (dist / "objects" / "obj_r" / "index.html").read_text()
+    assert obj.index("z_first") < obj.index("m_second") < obj.index("a_third")
