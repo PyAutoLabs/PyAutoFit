@@ -7,8 +7,12 @@ browse finished fits project → object → pipeline stage → search without op
 it is never updated here) and writes to ``dist``::
 
     dist/
-        index.html                  the project: state counts, objects, completeness
-                                    gaps (with a library), new since the last build
+        index.html                  the project: the timeline (findings and build
+                                    notes, newest first), state counts, objects,
+                                    completeness gaps (with a library), new since the
+                                    last build
+        findings/<finding>.html     one finding: claim, status, body, evidence links
+        findings/<finding>/*.png    the finding's copied figures
         objects/<object>/index.html one object: its stages in order, hook sections
         objects/<object>/<stage>.html  that object's results of the stage, newest first
         stages/<stage>.html         a contact sheet of the stage across every object
@@ -32,6 +36,21 @@ file is written atomically and only when its bytes differ from what is on disk, 
 listing page that did not change keeps its modification time. Results no longer in
 the index, and pages of objects and stages that no longer exist, are removed.
 
+**Findings and the dated feed** (``autofit.export.findings``). With ``findings=`` (a
+project's ``wiki/project/findings/``), the project page opens with a timeline: each
+finding newest first (on one date, confirmed before draft, then by file name) —
+confirmed ones plainly, drafts marked, an agent's draft as "agent draft — not
+confirmed", retracted ones struck through — interleaved with the build notes of the
+feed ``<site>.feed.jsonl`` beside the site, which every build appends to when a result
+is new or changed state. Malformed finding files are listed in a small note, never
+rendered. A finding's evidence links to its result pages and stage contact sheets;
+evidence that does not resolve is shown as text marked "not found".
+
+A finding's ``figure:`` evidence is the one widening of the allow-list above: a
+``.png`` that resolves (after following links) inside ``project_root``, at most 5 MB,
+is copied to ``findings/<finding>/``; anything else is shown as "not allowed" text.
+``project_root`` defaults to the folder holding the ``wiki/`` the findings sit in.
+
 How results map onto objects and stages is a ``SiteHook``: the defaults read the
 search's ``unique_tag`` / ``name``; a library built on PyAutoFit (e.g. a pipeline with
 a fixed stage order, or extra per-object pages) passes its own.
@@ -53,6 +72,14 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 from autofit.aggregator.summary.aggregate_csv.cache import row_fingerprint
 from autofit.aggregator.zip_member import ZipMember
 from autofit.export import site_html as h
+from autofit.export.findings import (
+    Finding,
+    append_feed,
+    default_project_root,
+    feed_entry,
+    load_findings,
+    read_feed,
+)
 from autofit.export.package import _autofit_version, index_hash
 from autofit.non_linear.status.states import Product, ResultState
 from autofit.results.index import DEFAULT_LATEST_KEY, ResultsIndex
@@ -64,6 +91,9 @@ logger = logging.getLogger(__name__)
 SCHEMA = 1
 SITE_JSON = "site.json"
 CSS_PATH = "assets/site.css"
+FIGURE_MAX_BYTES = 5 * 1024**2
+FEED_SHOWN = 100
+"""The newest build notes shown on the timeline; the feed file keeps them all."""
 
 PathLike = Union[str, os.PathLike]
 
@@ -87,14 +117,28 @@ class SiteReport:
     pages_unchanged: int = 0
     bytes: int = 0
     """The size of the whole site after the build."""
+    findings: int = 0
+    """Findings shown (drafts included)."""
+    drafts: int = 0
+    """Of those, drafts."""
+    problems: List[Tuple[str, str]] = field(default_factory=list)
+    """Finding files not shown, as ``(file name, reason)``."""
+    feed_entry: Optional[Dict] = None
+    """The entry this build appended to the feed (``None`` when nothing changed)."""
 
     def __str__(self):
-        return (
+        line = (
             f"site {self.dist}: {len(self.written) + len(self.kept)} results (wrote "
             f"{len(self.written)}, kept {len(self.kept)}, removed {len(self.removed)}); "
             f"{self.pages_written} pages written, {self.pages_unchanged} unchanged; "
             f"{self.bytes / 1024**2:.1f} MB"
         )
+        if self.findings or self.problems:
+            line += (
+                f"; {self.findings} findings ({self.drafts} drafts), "
+                f"{len(self.problems)} not shown"
+            )
+        return line
 
 
 class SiteHook:
@@ -512,11 +556,14 @@ def site(
     title: Optional[str] = None,
     hook: Union[None, str, SiteHook] = None,
     force: bool = False,
+    findings: Optional[PathLike] = None,
+    project_root: Optional[PathLike] = None,
 ) -> SiteReport:
     """
     Build the static results site of the index at ``index_dir`` into ``dist`` (see the
     module docstring). The index is read, never updated: run ``python -m
-    autofit.results index`` first.
+    autofit.results index`` first. Every build may append one line to the feed
+    ``<site>.feed.jsonl`` beside ``dist``.
 
     Parameters
     ----------
@@ -530,6 +577,11 @@ def site(
         A ``SiteHook`` or ``"package.module:attribute"`` naming one.
     force
         Rewrite every result's files, even those whose fingerprint is unchanged.
+    findings
+        A folder of finding files (``wiki/project/findings/``) shown on the timeline.
+    project_root
+        The folder a finding's ``figure:`` paths resolve against, and that no copied
+        figure may lie outside (default: the folder holding the findings' ``wiki/``).
     """
     index_dir = Path(index_dir)
     dist = Path(dist)
@@ -628,13 +680,15 @@ def site(
     if previous is not None:
         new = _newest_first(e for e in entries if e.id not in previous_results)
     digest = index_hash(index)
-    _project_page(
-        builder, title, index, digest, records, entries, by_object, stages_all,
-        completeness, new, built,
-    )
 
-    for folder in ("objects", "stages"):
-        _prune_pages(dist / folder, builder.pages)
+    shown: List[Finding] = []
+    if findings is not None:
+        shown, report.problems = load_findings(findings)
+        root = Path(project_root) if project_root is not None else default_project_root(findings)
+        for finding in shown:
+            _finding_page(builder, finding, entries, stages_all, root.absolute())
+    report.findings = len(shown)
+    report.drafts = sum(finding.is_draft for finding in shown)
 
     document = {
         "schema": SCHEMA,
@@ -646,6 +700,18 @@ def site(
         "library": completeness.name if completeness is not None else None,
         "results": documents,
     }
+
+    report.feed_entry = feed_entry(previous, document, built, completeness)
+    if report.feed_entry is not None:
+        append_feed(dist, report.feed_entry)
+    timeline = _timeline(shown, read_feed(dist), report.problems)
+    _project_page(
+        builder, title, index, digest, records, entries, by_object, stages_all,
+        completeness, new, built, timeline,
+    )
+    for folder in ("objects", "stages", "findings"):
+        _prune_pages(dist / folder, builder.pages)
+
     write_if_changed(dist / SITE_JSON, json.dumps(document, indent=1))
 
     report.bytes = sum(path.stat().st_size for path in dist.rglob("*") if path.is_file())
@@ -756,11 +822,158 @@ def _contact_sheet(builder: _Builder, hook: SiteHook, stage: str, by_object):
     )
 
 
+def _figure(source: str, root: Path) -> Tuple[Optional[Path], str]:
+    """
+    The file a ``figure:`` path names, if it may be copied; else ``None`` and why not.
+    """
+    path = Path(source)
+    if not path.is_absolute():
+        path = root / path
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return None, "not found"
+    if not resolved.is_relative_to(root.resolve()):
+        return None, "not allowed: outside the project root"
+    if resolved.suffix.lower() != ".png":
+        return None, "not allowed: only PNG figures are copied"
+    if not resolved.is_file():
+        return None, "not found"
+    if resolved.stat().st_size > FIGURE_MAX_BYTES:
+        return None, f"not allowed: larger than {FIGURE_MAX_BYTES // 1024**2} MB"
+    return resolved, ""
+
+
+def _finding_page(
+    builder: _Builder, finding: Finding, entries: List[_Entry], stages: List[str], root: Path
+):
+    page_slug = slug(finding.stem)
+    by_id = {entry.id: entry for entry in entries}
+    identifiers = Counter(e.record.identifier for e in entries if e.record.identifier)
+    for entry in entries:
+        if entry.record.identifier and identifiers[entry.record.identifier] == 1:
+            by_id.setdefault(entry.record.identifier, entry)
+
+    items, figures, names = [], [], set()
+    for kind, value in finding.evidence:
+        def missing(why: str, value=value) -> str:
+            return f'<code>{h.escape(value)}</code> <span class="muted">({h.escape(why)})</span>'
+
+        if kind == "result":
+            entry = by_id.get(value)
+            if entry is None:
+                items.append(f"result {missing('not found')}")
+                continue
+            items.append(
+                f"result {h.link(f'../results/{entry.id}/index.html', value)} "
+                f"{h.state(entry.record.state)} "
+                f'<span class="muted">{h.escape(entry.object)} · {h.escape(entry.stage)}</span>'
+            )
+        elif kind == "stage":
+            if value not in stages:
+                items.append(f"stage {missing('not found')}")
+                continue
+            items.append(f"stage {h.link(f'../stages/{slug(value)}.html', value)}")
+        else:
+            path, why = _figure(value, root)
+            if path is None:
+                items.append(f"figure {missing(why)}")
+                continue
+            name = _image_name(path.name)
+            if name in names:
+                name = f"{len(names)}-{name}"
+            names.add(name)
+            target = builder.dist / "findings" / page_slug / name
+            write_if_changed(target, path.read_bytes())
+            builder.pages.add(target)
+            href = f"{page_slug}/{name}"
+            figures.append((href, h.escape(value), href))
+            items.append(f"figure {h.link(href, value)}")
+
+    rows = [("status", h.finding_status(finding.status, finding.drafted_by, finding.confirmed))]
+    rows.append(("date", h.escape(finding.date)))
+    rows.append(("drafted by", h.escape(finding.drafted_by)))
+    if finding.changed:
+        rows.append(("changed", h.escape(finding.changed)))
+    body = [h.fields(rows)]
+    body += [f"<p>{h.escape(paragraph)}</p>" for paragraph in finding.paragraphs]
+    body.append("<h2>Evidence</h2>")
+    if items:
+        body.append("<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>")
+    else:
+        body.append('<p class="muted">None given.</p>')
+    if figures:
+        body.append("<h2>Figures</h2>")
+        body.append(h.figure_grid(figures))
+    builder.page(
+        f"findings/{page_slug}.html",
+        h.page(
+            finding.claim,
+            "".join(body),
+            1,
+            [("../index.html", "project")],
+            footer=f"From <code>{h.escape(finding.name)}</code>.",
+        ),
+    )
+
+
+_RANK = {"confirmed": 0, "draft": 1, "retracted": 2}
+
+
+def _timeline(findings: List[Finding], feed: List[Dict], problems) -> str:
+    """
+    The project page's timeline: findings and the latest build notes, newest first.
+    """
+    items = []
+    for finding in sorted(findings, key=lambda f: (_RANK.get(f.status, 3), f.stem)):
+        claim = h.escape(finding.claim)
+        if finding.status == "retracted":
+            claim = f"<s>{claim}</s>"
+        items.append(
+            (
+                finding.date,
+                f'<li class="finding"><span class="date">{h.escape(finding.date)}</span>'
+                f'<a href="findings/{h.escape(slug(finding.stem))}.html">{claim}</a> '
+                f"{h.finding_status(finding.status, finding.drafted_by, finding.confirmed)}</li>",
+            )
+        )
+    notes = sorted(
+        (entry for entry in feed if entry.get("date")),
+        key=lambda entry: str(entry.get("built") or ""),
+        reverse=True,
+    )[:FEED_SHOWN]
+    for entry in notes:
+        items.append(
+            (
+                str(entry["date"]),
+                f'<li class="note"><span class="date">{h.escape(entry["date"])}</span>'
+                f'<span class="tag">build note</span>{h.escape(entry.get("summary"))}</li>',
+            )
+        )
+    items.sort(key=lambda item: item[0], reverse=True)
+    body = ["<h2>Timeline</h2>"]
+    if items:
+        body.append(f'<ul class="timeline">{"".join(html for _, html in items)}</ul>')
+    else:
+        body.append('<p class="muted">Nothing yet.</p>')
+    if problems:
+        listed = "; ".join(
+            f"<code>{h.escape(name)}</code> ({h.escape(reason)})" for name, reason in problems
+        )
+        body.append(f'<p class="muted small">Findings not shown: {listed}.</p>')
+    return "".join(body)
+
+
 def _project_page(
-    builder, title, index, digest, records, entries, by_object, stages, completeness, new, built
+    builder, title, index, digest, records, entries, by_object, stages, completeness, new,
+    built, timeline,
 ):
     counts = {k: v for k, v in index.counts(records).items() if v}
-    body = [f"<p>{len(entries)} results of {len(by_object)} objects.</p>", h.stats(counts)]
+    body = [
+        timeline,
+        f"<p>{len(entries)} results of {len(by_object)} objects.</p>",
+        h.stats(counts),
+    ]
 
     if completeness is not None:
         by_path = {entry.record.output_path: entry for entry in entries}

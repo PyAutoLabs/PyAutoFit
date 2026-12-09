@@ -5,9 +5,10 @@
         [--repo PATH ...] [--replan]
     python -m autofit.export verify DIST
     python -m autofit.export site INDEX_DIR SITE [--library library.yaml] [--title T]
-        [--hook package.module:attribute] [--force]
+        [--hook package.module:attribute] [--force] [--findings DIR] [--project-root DIR]
     python -m autofit.export publish ROOT [ROOT ...] --index-dir D --site S
         [--library library.yaml] [--hook package.module:attribute] [--title T]
+        [--findings DIR] [--project-root DIR]
         [--upload "CMD {site} ..."] [--timeout SECONDS]
     python -m autofit.export compare A.csv B.csv [--key id] [--exact col,...]
         [--gate col,...] [--threshold 3] [--floor 0] [--rel-floor 0] [--report parity.md]
@@ -15,7 +16,9 @@
 ``verify`` and ``compare`` exit 0 when the package is whole / the tables agree, 1
 when they do not, and 2 on an error. ``package`` and ``site`` exit 0, or 2 on an
 error; ``site`` reads an existing results index (``python -m autofit.results index``)
-and never updates it. ``publish`` updates the index of the ROOTs, rebuilds the site,
+and never updates it. ``--findings`` puts a project's findings on the site's timeline
+(``--project-root``: where their figure paths resolve; default the folder holding
+their ``wiki/``). ``publish`` updates the index of the ROOTs, rebuilds the site,
 runs the upload command (no shell; ``{site}`` and ``{index}`` substituted) and writes
 ``<site>.publish.json`` / ``<site>.publish.jsonl`` beside the site: it exits 0 when all of that
 worked, 1 when the upload failed or timed out, and 2 on any other error.
@@ -96,6 +99,8 @@ def command_site(arguments) -> int:
             title=arguments.title,
             hook=arguments.hook,
             force=arguments.force,
+            findings=arguments.findings,
+            project_root=arguments.project_root,
         )
     except Exception as exception:
         print(f"site failed: {type(exception).__name__}: {exception}", file=sys.stderr)
@@ -117,6 +122,8 @@ def command_publish(arguments) -> int:
             title=arguments.title,
             upload=arguments.upload,
             timeout_s=arguments.timeout,
+            findings=arguments.findings,
+            project_root=arguments.project_root,
         )
     except Exception as exception:
         print(f"publish failed: {type(exception).__name__}: {exception}", file=sys.stderr)
@@ -124,6 +131,17 @@ def command_publish(arguments) -> int:
     code = exit_code(report)
     print(report, file=sys.stderr if code else sys.stdout)
     return code
+
+
+def _findings_arguments(parser):
+    parser.add_argument(
+        "--findings", default=None, help="A folder of finding files for the timeline."
+    )
+    parser.add_argument(
+        "--project-root",
+        default=None,
+        help="Where findings' figure paths resolve (default: the folder holding wiki/).",
+    )
 
 
 def main(argv=None) -> int:
@@ -167,6 +185,7 @@ def main(argv=None) -> int:
     site.add_argument("--title", default=None)
     site.add_argument("--hook", default=None, help="A SiteHook as package.module:attribute.")
     site.add_argument("--force", action="store_true", help="Rewrite every result.")
+    _findings_arguments(site)
     site.set_defaults(function=command_site)
 
     publish = commands.add_parser(
@@ -178,6 +197,7 @@ def main(argv=None) -> int:
     publish.add_argument("--library", default=None, help="A library.yaml to check against.")
     publish.add_argument("--hook", default=None, help="A SiteHook as package.module:attribute.")
     publish.add_argument("--title", default=None)
+    _findings_arguments(publish)
     publish.add_argument(
         "--upload", default=None, help="Upload command; {site} and {index} are substituted."
     )

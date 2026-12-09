@@ -5,8 +5,8 @@ components and the one stylesheet, written to ``assets/site.css``.
 Every page is rendered in Python and is self-contained: no JavaScript, no fetches, only
 relative links, so the site opens from ``file://`` and from any static host alike. It
 is phone-first and follows the reader's light / dark preference. Colour is reserved for
-result states (``ok`` / ``warn`` / ``bad``, ``muted`` for superseded); everything else
-is plain type.
+result states (``ok`` / ``warn`` / ``bad``, ``muted`` for superseded) and for marking a
+finding that is not confirmed; everything else is plain type.
 
 Every value that comes from a result (names, reasons, file contents) goes through
 ``escape``; only the HTML a ``SiteHook`` returns is inserted as it is.
@@ -60,6 +60,14 @@ dl.fields dt{color:var(--muted)}dl.fields dd{margin:0}
 .grid .empty{padding:2rem .6rem;text-align:center}
 details summary{cursor:pointer;color:var(--accent)}
 footer{margin-top:3rem;font-size:.85rem;color:var(--muted)}
+.badge{display:inline-block;border:1px solid currentColor;border-radius:4px;
+ padding:0 .35rem;font-size:.8rem;white-space:nowrap}
+ul.timeline{list-style:none;padding:0;margin:.5rem 0}
+ul.timeline li{padding:.4rem 0;border-bottom:1px solid var(--line)}
+ul.timeline .date{color:var(--muted);font-variant-numeric:tabular-nums;margin-right:.6rem}
+ul.timeline li.note{font-size:.88rem;color:var(--muted)}
+ul.timeline li.note .tag{font-style:italic;margin-right:.4rem}
+.small{font-size:.85rem}
 """
 
 STATE_CLASS = {
@@ -93,6 +101,21 @@ def state(value: Optional[str], reason: Optional[str] = None) -> str:
     if reason:
         text += f' <span class="muted">{escape(reason)}</span>'
     return text
+
+
+def finding_status(status: str, drafted_by: str, confirmed: Optional[str]) -> str:
+    """
+    How a finding's status reads: a confirmed one plainly with its date, a draft
+    marked (an agent's draft as unconfirmed, in the warning colour, never the ``ok``
+    one), a retracted one muted.
+    """
+    if status == "confirmed":
+        return f'<span class="muted">confirmed {escape(confirmed)}</span>'
+    if status == "draft" and drafted_by == "agent":
+        return '<span class="badge warn">agent draft — not confirmed</span>'
+    if status == "draft":
+        return '<span class="badge muted">draft</span>'
+    return f'<span class="badge muted">{escape(status)}</span>'
 
 
 def link(href: str, text) -> str:

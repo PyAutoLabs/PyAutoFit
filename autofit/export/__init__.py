@@ -10,7 +10,8 @@ Ship and check a finished results library (results-library epic, phase 4).
   parity tolerance must be calibrated against;
 - ``site``: a static, self-contained HTML site of a results index (project → object →
   stage → search, contact sheets per stage, completeness gaps against a library),
-  rebuilt incrementally;
+  rebuilt incrementally, opening on a timeline of the project's findings and dated
+  build notes (``autofit.export.findings``);
 - ``publish``: update the index, rebuild the site and run an upload command, with a
   publish record beside the site (a campaign's ``kind: publish`` stage calls it);
 - ``python -m autofit.export {package,verify,compare,site,publish}``: the command line.
