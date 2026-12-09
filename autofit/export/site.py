@@ -1,0 +1,856 @@
+"""
+``site``: a static, self-contained HTML site of the results in a results index, to
+browse finished fits project → object → pipeline stage → search without opening the
+``output/`` tree.
+
+``site(index_dir, dist)`` reads an existing index (``autofit.results.ResultsIndex``;
+it is never updated here) and writes to ``dist``::
+
+    dist/
+        index.html                  the project: state counts, objects, completeness
+                                    gaps (with a library), new since the last build
+        objects/<object>/index.html one object: its stages in order, hook sections
+        objects/<object>/<stage>.html  that object's results of the stage, newest first
+        stages/<stage>.html         a contact sheet of the stage across every object
+        results/<id>/index.html     one search: images, model.results, samples summary,
+                                    status record
+        results/<id>/...            the result's copied allow-list
+        assets/site.css
+        site.json                   the versioned manifest
+
+Only an allow-list is copied per result — ``image/*.png``, ``model.results``,
+``files/samples_summary.json`` (as ``samples_summary.json``) and the status record
+``<output_path>.status.json`` (as ``status.json``) — from the result folder, or read in
+place from ``<output_path>.zip`` when the folder does not hold it. Pages never link
+into ``output/``, so the site survives the results moving.
+
+**Rebuilds are incremental.** Each result has a fingerprint (the aggregate-CSV row
+fingerprint, the status record's and ``model.results``' size and modification time,
+the ``image/`` listing, its state and where it sits on the site); a result whose
+fingerprint matches ``site.json`` keeps its ``results/<id>/`` tree untouched. Every
+file is written atomically and only when its bytes differ from what is on disk, so a
+listing page that did not change keeps its modification time. Results no longer in
+the index, and pages of objects and stages that no longer exist, are removed.
+
+How results map onto objects and stages is a ``SiteHook``: the defaults read the
+search's ``unique_tag`` / ``name``; a library built on PyAutoFit (e.g. a pipeline with
+a fixed stage order, or extra per-object pages) passes its own.
+"""
+import hashlib
+import importlib
+import json
+import logging
+import os
+import re
+import shutil
+import zipfile
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+from autofit.aggregator.summary.aggregate_csv.cache import row_fingerprint
+from autofit.aggregator.zip_member import ZipMember
+from autofit.export import site_html as h
+from autofit.export.package import _autofit_version, index_hash
+from autofit.non_linear.status.states import Product, ResultState
+from autofit.results.index import DEFAULT_LATEST_KEY, ResultsIndex
+from autofit.results.record import ResultRecord
+from autofit.tools.util import open_atomic
+
+logger = logging.getLogger(__name__)
+
+SCHEMA = 1
+SITE_JSON = "site.json"
+CSS_PATH = "assets/site.css"
+
+PathLike = Union[str, os.PathLike]
+
+_FINISHED = (str(ResultState.COMPLETED), str(ResultState.SUPERSEDED))
+
+
+class SiteException(Exception):
+    pass
+
+
+@dataclass
+class SiteReport:
+    dist: Path
+    written: List[str] = field(default_factory=list)
+    """Results whose files were (re)written by this build."""
+    kept: List[str] = field(default_factory=list)
+    """Results left untouched because their fingerprint did not change."""
+    removed: List[str] = field(default_factory=list)
+    """Results no longer in the index, whose trees were deleted."""
+    pages_written: int = 0
+    pages_unchanged: int = 0
+    bytes: int = 0
+    """The size of the whole site after the build."""
+
+    def __str__(self):
+        return (
+            f"site {self.dist}: {len(self.written) + len(self.kept)} results (wrote "
+            f"{len(self.written)}, kept {len(self.kept)}, removed {len(self.removed)}); "
+            f"{self.pages_written} pages written, {self.pages_unchanged} unchanged; "
+            f"{self.bytes / 1024**2:.1f} MB"
+        )
+
+
+class SiteHook:
+    """
+    How results map onto the site. Override any method; the defaults need nothing
+    beyond what the results index records.
+    """
+
+    contact_preference: Tuple[str, ...] = ("fit.png", "subplot_fit.png")
+
+    def object_of(self, record: ResultRecord) -> str:
+        """
+        The object (dataset, lens, galaxy) a result is a fit of.
+        """
+        for value in (record.unique_tag, record.object_id, record.path_prefix):
+            if value:
+                return str(value)
+        # A fit that failed before writing ``files/search.json``: where it sits,
+        # ``<root>/<object path>/<name>/<identifier>``.
+        try:
+            relative = PurePosixPath(
+                Path(record.output_path).relative_to(record.root).as_posix()
+            )
+        except ValueError:
+            relative = PurePosixPath()
+        if len(relative.parts) > 2:
+            return str(relative.parent.parent)
+        return "(none)"
+
+    def stage_of(self, record: ResultRecord) -> str:
+        """
+        The pipeline stage a result belongs to: by default the search's ``name``.
+        """
+        return record.name or Path(record.output_path).parent.name
+
+    def variant_of(self, record: ResultRecord) -> str:
+        """
+        What tells apart fits of one stage of one object: by default the
+        ``path_prefix`` without the object's own segment.
+        """
+        obj = self.object_of(record)
+        parts = [
+            part
+            for part in PurePosixPath(record.path_prefix or "").parts
+            if part != obj
+        ]
+        if record.path_prefix == obj:
+            return ""
+        return "/".join(parts)
+
+    def stage_order(self, stages: Sequence[str]) -> List[str]:
+        """
+        The order stages are listed in, on every page and as the columns of the
+        project's stage grid. ``stages`` arrive in run order (each stage's earliest
+        result date, then name), which the default keeps; a pipeline whose stages
+        do not run one after another reorders them here.
+        """
+        return list(stages)
+
+    def contact_image(self, stage: str, names: Sequence[str]) -> Optional[str]:
+        """
+        The image (a name in the result's ``image/``) that stands for a result on
+        a stage's contact sheet.
+        """
+        for name in self.contact_preference:
+            if name in names:
+                return name
+        return sorted(names)[0] if names else None
+
+    def object_sections(
+        self, obj: str, records: Sequence[ResultRecord]
+    ) -> List[Tuple[str, str]]:
+        """
+        Extra ``(title, html)`` blocks for an object's page. The HTML is inserted as
+        it is: escape what you put in it.
+        """
+        return []
+
+
+def load_hook(spec: Union[None, str, SiteHook]) -> SiteHook:
+    """
+    A hook from ``"package.module:attribute"`` (a class is instantiated), or the
+    default ``SiteHook``.
+    """
+    if spec is None:
+        return SiteHook()
+    if not isinstance(spec, str):
+        return spec
+    module_name, _, attribute = spec.partition(":")
+    if not module_name or not attribute:
+        raise SiteException(f"A hook is 'package.module:attribute', not {spec!r}.")
+    hook = getattr(importlib.import_module(module_name), attribute)
+    if isinstance(hook, type):
+        hook = hook()
+    return hook
+
+
+_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def slug(name: str) -> str:
+    """
+    A file-name- and URL-safe form of ``name``: unchanged when it already is one,
+    otherwise cleaned and suffixed with a short hash, so two names never share a slug.
+    """
+    name = str(name)
+    cleaned = _SAFE.sub("_", name).strip("._") or "_"
+    if cleaned == name and name.lower() != "index":
+        return name
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:6]
+    return f"{cleaned}-{digest}"
+
+
+def write_if_changed(path: Path, data: Union[bytes, str]) -> bool:
+    """
+    Write ``data`` to ``path`` atomically unless the file already holds exactly those
+    bytes. Returns whether it was written.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    path = Path(path)
+    try:
+        if path.stat().st_size == len(data) and path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    with open_atomic(path, "wb") as f:
+        f.write(data)
+    return True
+
+
+def _date(record: ResultRecord) -> Optional[str]:
+    return (record.status or {}).get("updated") or record.completed_at
+
+
+def _stat(path: Path) -> Optional[List[int]]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def _fingerprint(record: ResultRecord, placement: Sequence) -> str:
+    output_path = Path(record.output_path)
+    images = []
+    if (output_path / "image").is_dir():
+        for path in sorted((output_path / "image").glob("*.png")):
+            images.append([path.name, *(_stat(path) or [])])
+    parts = [
+        row_fingerprint(output_path),
+        _stat(Path(f"{output_path}{Product.STATUS}")),
+        _stat(output_path / "model.results"),
+        images,
+        record.state,
+        record.reason,
+        list(placement),
+    ]
+    return hashlib.sha1(json.dumps(parts, default=str).encode("utf-8")).hexdigest()
+
+
+def _image_name(name: str) -> str:
+    stem = name[: -len(".png")] if name.endswith(".png") else name
+    return f"{slug(stem)}.png"
+
+
+def _sources(record: ResultRecord) -> Dict[str, Callable[[], bytes]]:
+    """
+    The allow-list of a result: site file name → a reader of its bytes. The folder
+    wins; what it does not hold is read in place from the zip.
+    """
+    output_path = Path(record.output_path)
+    sources = {}
+    folder = output_path if output_path.is_dir() else None
+    zip_path = Path(f"{output_path}{Product.ZIP}")
+    zip_root = ZipMember(zip_path) if zip_path.is_file() else None
+
+    for root in (folder, zip_root):
+        if root is None:
+            continue
+        try:
+            images = sorted(
+                (path for path in (root / "image").glob("*.png") if path.is_file()),
+                key=lambda path: path.name,
+            )
+            for path in images:
+                sources.setdefault(f"image/{_image_name(path.name)}", path.read_bytes)
+            for member, name in (
+                ("model.results", "model.results"),
+                ("files/samples_summary.json", "samples_summary.json"),
+            ):
+                path = root / member
+                if path.is_file():
+                    sources.setdefault(name, path.read_bytes)
+        except (OSError, zipfile.BadZipFile) as exception:
+            logger.warning(f"site: cannot list {root}: {exception}")
+
+    status = Path(f"{output_path}{Product.STATUS}")
+    if status.is_file():
+        sources["status.json"] = status.read_bytes
+    return sources
+
+
+class _Builder:
+    def __init__(self, dist: Path, report: SiteReport):
+        self.dist = dist
+        self.report = report
+        self.pages = set()
+
+    def page(self, relative: str, text: str):
+        path = self.dist / relative
+        self.pages.add(path)
+        if write_if_changed(path, text):
+            self.report.pages_written += 1
+        else:
+            self.report.pages_unchanged += 1
+
+
+@dataclass
+class _Entry:
+    id: str
+    record: ResultRecord
+    object: str
+    stage: str
+    variant: str
+    date: Optional[str]
+    files: List[str]
+
+    @property
+    def images(self) -> List[str]:
+        return [name[len("image/") :] for name in self.files if name.startswith("image/")]
+
+
+def _result_ids(records: Sequence[ResultRecord]) -> Dict[str, str]:
+    """
+    Each record's site id: its identifier, or its index key when the identifier is
+    missing or shared with another result.
+    """
+    counts = Counter(record.identifier for record in records if record.identifier)
+    return {
+        record.output_path: (
+            record.identifier
+            if record.identifier
+            and counts[record.identifier] == 1
+            and slug(record.identifier) == record.identifier
+            else record.key
+        )
+        for record in records
+    }
+
+
+def _read_previous(dist: Path) -> Optional[Dict]:
+    try:
+        document = json.loads((dist / SITE_JSON).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict) or document.get("schema") != SCHEMA:
+        return None
+    return document
+
+
+def _load_index(index_dir: Path) -> ResultsIndex:
+    manifest_path = index_dir / "index.json"
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as exception:
+        raise SiteException(
+            f"{index_dir} is not a results index (no readable index.json): {exception}"
+        )
+    roots = manifest.get("roots")
+    if not roots:
+        raise SiteException(f"{manifest_path} names no roots.")
+    return ResultsIndex(
+        roots,
+        index_dir=index_dir,
+        latest_key=tuple(manifest.get("latest_key") or DEFAULT_LATEST_KEY),
+    )
+
+
+def _run_order(entries) -> List[str]:
+    """
+    Every stage in the order it ran: by the earliest date among its results (stages
+    with no date last), then by name.
+    """
+    first = {}
+    for entry in entries:
+        date = entry.date or "~"
+        if entry.stage not in first or date < first[entry.stage]:
+            first[entry.stage] = date
+    return sorted(first, key=lambda stage: (first[stage], stage))
+
+
+def _newest_first(entries):
+    return sorted(entries, key=lambda e: (e.date or "", e.id), reverse=True)
+
+
+def _status_summary(entries) -> str:
+    counts = Counter(entry.record.state for entry in entries)
+    order = [str(state) for state in ResultState]
+    return ", ".join(
+        f"{count} {h.state(state)}"
+        for state, count in sorted(
+            counts.items(), key=lambda item: order.index(item[0]) if item[0] in order else 99
+        )
+    )
+
+
+def _latest_finished(entries) -> Optional[_Entry]:
+    finished = [entry for entry in entries if entry.record.state in _FINISHED]
+    pool = finished or list(entries)
+    if not pool:
+        return None
+    return max(
+        pool,
+        key=lambda e: (e.record.state == str(ResultState.COMPLETED), e.date or "", e.id),
+    )
+
+
+def _render_result(entry: _Entry, data: Dict[str, bytes]) -> str:
+    record = entry.record
+    obj_href = f"../../objects/{slug(entry.object)}/"
+    body = []
+    body.append(
+        h.fields(
+            [
+                ("state", h.state(record.state, record.reason)),
+                ("object", h.link(f"{obj_href}index.html", entry.object)),
+                ("stage", h.link(f"{obj_href}{slug(entry.stage)}.html", entry.stage)),
+                ("variant", h.escape(entry.variant) or '<span class="muted">-</span>'),
+                ("date", h.escape(entry.date)),
+                ("search", h.escape(record.search)),
+                ("identifier", f"<code>{h.escape(record.identifier)}</code>"),
+                ("output_path", f"<code>{h.escape(record.output_path)}</code>"),
+            ]
+        )
+    )
+    if entry.images:
+        body.append("<h2>Images</h2>")
+        body.append(
+            h.figure_grid(
+                (f"image/{name}", h.escape(name), f"image/{name}") for name in entry.images
+            )
+        )
+    if "model.results" in data:
+        body.append("<h2>model.results</h2>")
+        text = data["model.results"].decode("utf-8", errors="replace")
+        body.append(f"<pre>{h.escape(text)}</pre>")
+    if "samples_summary.json" in data:
+        body.append("<h2>Samples summary</h2>")
+        body.append(
+            h.samples_summary(data["samples_summary.json"].decode("utf-8", errors="replace"))
+        )
+    if "status.json" in data:
+        body.append("<h2>Status record</h2>")
+        try:
+            status = json.loads(data["status.json"])
+        except ValueError:
+            status = None
+        if isinstance(status, dict):
+            body.append(
+                h.fields(
+                    (
+                        key,
+                        h.escape(
+                            value
+                            if isinstance(value, (str, int, float)) or value is None
+                            else json.dumps(value)
+                        ),
+                    )
+                    for key, value in status.items()
+                )
+            )
+        body.append('<p><a href="status.json">status.json</a></p>')
+    return h.page(
+        f"{entry.object} · {entry.stage}",
+        "".join(body),
+        depth=2,
+        crumbs=[
+            ("../../index.html", "project"),
+            (f"{obj_href}index.html", entry.object),
+            (f"{obj_href}{slug(entry.stage)}.html", entry.stage),
+        ],
+    )
+
+
+def _write_result(dist: Path, entry: _Entry) -> List[str]:
+    """
+    Copy a result's allow-list into ``results/<id>/`` and render its page; drop any
+    file there that is no longer part of it. Returns the copied files.
+    """
+    directory = dist / "results" / entry.id
+    data = {}
+    for name, read in _sources(entry.record).items():
+        try:
+            data[name] = read()
+        except (OSError, KeyError, zipfile.BadZipFile) as exception:
+            logger.warning(f"site: cannot read {name} of {entry.record.output_path}: {exception}")
+    entry.files = sorted(data)
+    for name, content in data.items():
+        write_if_changed(directory / name, content)
+    write_if_changed(directory / "index.html", _render_result(entry, data))
+    keep = {directory / name for name in entry.files} | {directory / "index.html"}
+    for path in sorted(directory.rglob("*"), reverse=True):
+        if path.is_file() and path not in keep:
+            path.unlink()
+        elif path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+    return entry.files
+
+
+def site(
+    index_dir: PathLike,
+    dist: PathLike,
+    library=None,
+    title: Optional[str] = None,
+    hook: Union[None, str, SiteHook] = None,
+    force: bool = False,
+) -> SiteReport:
+    """
+    Build the static results site of the index at ``index_dir`` into ``dist`` (see the
+    module docstring). The index is read, never updated: run ``python -m
+    autofit.results index`` first.
+
+    Parameters
+    ----------
+    library
+        A ``ResultsLibrary`` or the path of its ``library.yaml``: the project page
+        then shows its completeness and every gap with its reason.
+    title
+        The project page's heading (default: the previous build's, else the
+        library's name, else the index folder's parent's name).
+    hook
+        A ``SiteHook`` or ``"package.module:attribute"`` naming one.
+    force
+        Rewrite every result's files, even those whose fingerprint is unchanged.
+    """
+    index_dir = Path(index_dir)
+    dist = Path(dist)
+    index = _load_index(index_dir)
+    hook = load_hook(hook)
+    records = index.records()
+
+    completeness = None
+    if library is not None:
+        from autofit.results.completeness import check
+        from autofit.results.library import ResultsLibrary
+
+        if isinstance(library, (str, os.PathLike)):
+            library = ResultsLibrary.from_yaml(library)
+        completeness = check(library, records)
+
+    dist.mkdir(parents=True, exist_ok=True)
+    previous = _read_previous(dist)
+    previous_results = (previous or {}).get("results") or {}
+    title = (
+        title
+        or (previous or {}).get("title")
+        or (completeness.name if completeness is not None else None)
+        or index_dir.resolve().parent.name
+    )
+    report = SiteReport(dist=dist)
+    builder = _Builder(dist, report)
+
+    ids = _result_ids(records)
+    entries: List[_Entry] = []
+    documents = {}
+    for record in records:
+        entry = _Entry(
+            id=ids[record.output_path],
+            record=record,
+            object=hook.object_of(record),
+            stage=hook.stage_of(record),
+            variant=hook.variant_of(record),
+            date=_date(record),
+            files=[],
+        )
+        fingerprint = _fingerprint(
+            record, (entry.object, entry.stage, entry.variant, entry.date)
+        )
+        old = previous_results.get(entry.id)
+        directory = dist / "results" / entry.id
+        if (
+            not force
+            and old is not None
+            and old.get("fingerprint") == fingerprint
+            and all((directory / name).is_file() for name in [*old.get("files", []), "index.html"])
+        ):
+            entry.files = list(old.get("files", []))
+            report.kept.append(entry.id)
+        else:
+            _write_result(dist, entry)
+            report.written.append(entry.id)
+        entries.append(entry)
+        documents[entry.id] = {
+            "output_path": record.output_path,
+            "object": entry.object,
+            "stage": entry.stage,
+            "variant": entry.variant,
+            "state": record.state,
+            "reason": record.reason,
+            "date": entry.date,
+            "fingerprint": fingerprint,
+            "files": entry.files,
+        }
+
+    current = set(documents)
+    results_dir = dist / "results"
+    if results_dir.is_dir():
+        for path in sorted(results_dir.iterdir()):
+            if path.name not in current:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+                report.removed.append(path.name)
+
+    write_if_changed(dist / CSS_PATH, h.CSS)
+
+    by_object = defaultdict(list)
+    for entry in entries:
+        by_object[entry.object].append(entry)
+    stages_all = list(hook.stage_order(_run_order(entries)))
+
+    for obj, obj_entries in by_object.items():
+        _object_pages(builder, hook, obj, obj_entries, stages_all)
+    for stage in stages_all:
+        _contact_sheet(builder, hook, stage, by_object)
+
+    built = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    new = None
+    if previous is not None:
+        new = _newest_first(e for e in entries if e.id not in previous_results)
+    digest = index_hash(index)
+    _project_page(
+        builder, title, index, digest, records, entries, by_object, stages_all,
+        completeness, new, built,
+    )
+
+    for folder in ("objects", "stages"):
+        _prune_pages(dist / folder, builder.pages)
+
+    document = {
+        "schema": SCHEMA,
+        "title": title,
+        "built": built,
+        "autofit_version": _autofit_version(),
+        "index_dir": str(index_dir.resolve()),
+        "index_hash": digest,
+        "library": completeness.name if completeness is not None else None,
+        "results": documents,
+    }
+    write_if_changed(dist / SITE_JSON, json.dumps(document, indent=1))
+
+    report.bytes = sum(path.stat().st_size for path in dist.rglob("*") if path.is_file())
+    logger.info(str(report))
+    return report
+
+
+def _prune_pages(folder: Path, pages: set):
+    if not folder.is_dir():
+        return
+    for path in sorted(folder.rglob("*"), reverse=True):
+        if path.is_file() and path not in pages:
+            path.unlink()
+        elif path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+
+
+def _result_row(entry: _Entry, href_root: str, with_object: bool = False) -> List[str]:
+    record = entry.record
+    row = []
+    if with_object:
+        row.append(h.link(f"{href_root}objects/{slug(entry.object)}/index.html", entry.object))
+        row.append(
+            h.link(
+                f"{href_root}objects/{slug(entry.object)}/{slug(entry.stage)}.html", entry.stage
+            )
+        )
+    row += [
+        h.state(record.state, record.reason),
+        h.escape(entry.variant),
+        h.escape(entry.date),
+        h.escape(record.search),
+        h.link(f"{href_root}results/{entry.id}/index.html", (record.identifier or entry.id)[:12]),
+    ]
+    return row
+
+
+_RESULT_HEADERS = ["state", "variant", "date", "search", "result"]
+
+
+def _object_pages(
+    builder: _Builder, hook: SiteHook, obj: str, entries: List[_Entry], stages: List[str]
+):
+    base = f"objects/{slug(obj)}"
+    by_stage = defaultdict(list)
+    for entry in entries:
+        by_stage[entry.stage].append(entry)
+    crumbs = [("../../index.html", "project")]
+
+    body = [h.stats(Counter(entry.record.state for entry in entries))]
+    for stage in [stage for stage in stages if stage in by_stage]:
+        body.append(f"<h2>{h.link(f'{slug(stage)}.html', stage)}</h2>")
+        body.append(
+            h.table(_RESULT_HEADERS, (_result_row(e, "../../") for e in _newest_first(by_stage[stage])))
+        )
+    for section_title, section in hook.object_sections(obj, [e.record for e in entries]):
+        body.append(f"<h2>{h.escape(section_title)}</h2>{section}")
+    builder.page(f"{base}/index.html", h.page(obj, "".join(body), 2, crumbs))
+
+    for stage, stage_entries in by_stage.items():
+        ordered = _newest_first(stage_entries)
+        body = [
+            h.table(_RESULT_HEADERS, (_result_row(e, "../../") for e in ordered)),
+            "<h2>Images</h2>",
+            h.figure_grid(
+                (
+                    (
+                        f"../../results/{e.id}/image/{image}"
+                        if (image := hook.contact_image(stage, e.images))
+                        else None
+                    ),
+                    f"{h.state(e.record.state)} {h.escape(e.variant)} "
+                    f'<span class="muted">{h.escape(e.date)}</span>',
+                    f"../../results/{e.id}/index.html",
+                )
+                for e in ordered
+            ),
+        ]
+        builder.page(
+            f"{base}/{slug(stage)}.html",
+            h.page(
+                f"{obj} · {stage}",
+                "".join(body),
+                2,
+                crumbs + [("index.html", obj)],
+            ),
+        )
+
+
+def _contact_sheet(builder: _Builder, hook: SiteHook, stage: str, by_object):
+    tiles = []
+    for obj in sorted(by_object):
+        entry = _latest_finished([e for e in by_object[obj] if e.stage == stage])
+        if entry is None:
+            continue
+        image = hook.contact_image(stage, entry.images)
+        tiles.append(
+            (
+                f"../results/{entry.id}/image/{image}" if image else None,
+                f"{h.link(f'../objects/{slug(obj)}/{slug(stage)}.html', obj)} "
+                f"{h.state(entry.record.state)}",
+                f"../results/{entry.id}/index.html",
+            )
+        )
+    builder.page(
+        f"stages/{slug(stage)}.html",
+        h.page(stage, h.figure_grid(tiles), 1, [("../index.html", "project")]),
+    )
+
+
+def _project_page(
+    builder, title, index, digest, records, entries, by_object, stages, completeness, new, built
+):
+    counts = {k: v for k, v in index.counts(records).items() if v}
+    body = [f"<p>{len(entries)} results of {len(by_object)} objects.</p>", h.stats(counts)]
+
+    if completeness is not None:
+        by_path = {entry.record.output_path: entry for entry in entries}
+        body.append(f"<h2>Completeness: {h.escape(completeness.name)}</h2>")
+        body.append(h.stats(completeness.counts()))
+        rows = []
+        for gap in completeness.gaps():
+            entry = by_path.get(gap["output_path"])
+            rows.append(
+                [
+                    h.escape(gap["dataset"]),
+                    h.escape(gap["search"]),
+                    h.escape(gap["product"]),
+                    h.state(gap["status"]),
+                    h.escape(gap["reason"]),
+                    h.link(f"results/{entry.id}/index.html", "result") if entry else "",
+                ]
+            )
+        body.append(h.table(["dataset", "search", "product", "status", "reason", ""], rows))
+
+    body.append("<h2>Objects</h2>")
+    rows = []
+    for obj in sorted(by_object):
+        obj_entries = by_object[obj]
+        dates = [e.date for e in obj_entries if e.date]
+        rows.append(
+            [
+                h.link(f"objects/{slug(obj)}/index.html", obj),
+                _status_summary(obj_entries),
+                h.escape(
+                    "; ".join(
+                        sorted(
+                            {
+                                f"{e.stage}: {e.record.reason}"
+                                for e in obj_entries
+                                if e.record.reason and e.record.state not in _FINISHED
+                            }
+                        )
+                    )
+                ),
+                h.escape(max(dates) if dates else ""),
+            ]
+        )
+    body.append(h.table(["object", "status", "problems", "latest"], rows))
+
+    body.append("<h2>Stages</h2>")
+    by_stage = defaultdict(list)
+    for entry in entries:
+        by_stage[entry.stage].append(entry)
+    items = []
+    for stage in stages:
+        dates = [e.date for e in by_stage[stage] if e.date]
+        items.append(
+            f"<li>{h.link(f'stages/{slug(stage)}.html', stage)} "
+            f'<span class="muted">{len(by_stage[stage])} results · first '
+            f"{h.escape(min(dates) if dates else '-')}</span></li>"
+        )
+    body.append(f'<ol class="stages">{"".join(items)}</ol>')
+    rows = []
+    for obj in sorted(by_object):
+        row = [h.link(f"objects/{slug(obj)}/index.html", obj)]
+        for stage in stages:
+            entry = _latest_finished([e for e in by_object[obj] if e.stage == stage])
+            if entry is None:
+                row.append('<span class="muted">-</span>')
+                continue
+            state = entry.record.state
+            row.append(
+                f'<a class="state {h.STATE_CLASS.get(state, "")}" '
+                f'href="{h.escape(f"objects/{slug(obj)}/{slug(stage)}.html")}">'
+                f"{h.escape(state)}</a>"
+            )
+        rows.append(row)
+    body.append(h.table(["object"] + list(stages), rows))
+
+    body.append("<h2>New since last build</h2>")
+    if new is None:
+        body.append('<p class="muted">First build.</p>')
+    else:
+        body.append(
+            h.table(
+                ["object", "stage"] + _RESULT_HEADERS,
+                (_result_row(entry, "", with_object=True) for entry in new),
+            )
+        )
+
+    manifest = index.manifest() or {}
+    footer = (
+        f"Built {h.escape(built)} by autofit {h.escape(_autofit_version())} from the "
+        f"index updated {h.escape(manifest.get('updated'))} "
+        f"(<code>{h.escape(digest[:12])}</code>)."
+    )
+    builder.page("index.html", h.page(title, "".join(body), 0, footer=footer))

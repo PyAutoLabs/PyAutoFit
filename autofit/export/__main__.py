@@ -4,11 +4,15 @@
     python -m autofit.export package LIBRARY DIST [--cap-gb 10 | --n-parts 5] [--title T]
         [--repo PATH ...] [--replan]
     python -m autofit.export verify DIST
+    python -m autofit.export site INDEX_DIR SITE [--library library.yaml] [--title T]
+        [--hook package.module:attribute] [--force]
     python -m autofit.export compare A.csv B.csv [--key id] [--exact col,...]
         [--gate col,...] [--threshold 3] [--floor 0] [--rel-floor 0] [--report parity.md]
 
 ``verify`` and ``compare`` exit 0 when the package is whole / the tables agree, 1
-when they do not, and 2 on an error.
+when they do not, and 2 on an error. ``package`` and ``site`` exit 0, or 2 on an
+error; ``site`` reads an existing results index (``python -m autofit.results index``)
+and never updates it.
 """
 import argparse
 import sys
@@ -75,10 +79,29 @@ def command_compare(arguments) -> int:
     return 0 if report.passed else 1
 
 
+def command_site(arguments) -> int:
+    from autofit.export.site import site
+
+    try:
+        report = site(
+            arguments.index_dir,
+            arguments.site,
+            library=arguments.library,
+            title=arguments.title,
+            hook=arguments.hook,
+            force=arguments.force,
+        )
+    except Exception as exception:
+        print(f"site failed: {type(exception).__name__}: {exception}", file=sys.stderr)
+        return 2
+    print(report)
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m autofit.export",
-        description="Package, verify and compare PyAutoFit results libraries.",
+        description="Package, verify, compare and publish PyAutoFit results libraries.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -108,6 +131,15 @@ def main(argv=None) -> int:
     compare.add_argument("--rel-floor", type=float, default=0.0)
     compare.add_argument("--report", default=None, help="Write the markdown here.")
     compare.set_defaults(function=command_compare)
+
+    site = commands.add_parser("site", help="Build a static HTML site of a results index.")
+    site.add_argument("index_dir", help="A results index folder (records/ + index.json).")
+    site.add_argument("site", help="The folder the site is written to.")
+    site.add_argument("--library", default=None, help="A library.yaml to check against.")
+    site.add_argument("--title", default=None)
+    site.add_argument("--hook", default=None, help="A SiteHook as package.module:attribute.")
+    site.add_argument("--force", action="store_true", help="Rewrite every result.")
+    site.set_defaults(function=command_site)
 
     arguments = parser.parse_args(argv)
     return arguments.function(arguments)
