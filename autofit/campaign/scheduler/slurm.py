@@ -120,9 +120,12 @@ def sbatch_script(request: SubmitRequest) -> str:
         lines.append(f"#SBATCH --qos={resources.qos}")
     if resources.account:
         lines.append(f"#SBATCH --account={resources.account}")
+    dependencies = [f"{kind}:{job_id}" for job_id, kind in request.after.items()]
+    if request.singleton:
+        dependencies.append("singleton")
+    if dependencies:
+        lines.append(f"#SBATCH --dependency={','.join(dependencies)}")
     if request.after:
-        dependency = ",".join(f"{kind}:{job_id}" for job_id, kind in request.after.items())
-        lines.append(f"#SBATCH --dependency={dependency}")
         lines.append("#SBATCH --kill-on-invalid-dep=yes")
     lines.append(f"#SBATCH --signal={SIGNAL}")
     if request.log_dir:
@@ -140,7 +143,7 @@ def sbatch_script(request: SubmitRequest) -> str:
     env.update(request.env)
 
     command = shlex.split(request.script)
-    if command and command[0].endswith(".py"):
+    if command and (command[0].endswith(".py") or command[0] == "-m"):
         command = ["python"] + command
 
     lines += [
@@ -150,6 +153,9 @@ def sbatch_script(request: SubmitRequest) -> str:
         *(_export(key, value) for key, value in env.items()),
         'export CAMPAIGN_INDEX=$((CAMPAIGN_OFFSET + SLURM_ARRAY_TASK_ID))',
         f"cd {shlex.quote(str(request.project_root))}",
+        # The stage's setup line (e.g. sourcing the project's activate.sh) runs with
+        # nounset off: activation scripts commonly read variables that may be unset.
+        *(["set +u", request.setup, "set -u"] if request.setup else []),
         "",
         f"{' '.join(shlex.quote(part) for part in command)} &",
         "child=$!",

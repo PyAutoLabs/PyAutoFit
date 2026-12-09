@@ -1,7 +1,8 @@
 """
 ``FakeScheduler``: an in-memory scheduler for tests, with scripted outcomes.
 
-Submitted tasks wait as ``PENDING`` until ``run()``, which settles them in submit order:
+Submitted tasks wait as ``PENDING`` until ``run()``, which settles them in submit order
+(one at a time, so a ``singleton`` request never overlaps another of its name):
 a task whose dependency can never be met is cancelled (as ``--kill-on-invalid-dep=yes``
 does), every other task takes the outcome its script gives. It lints like the Slurm
 adapter, using its own ``capacity`` snapshot.

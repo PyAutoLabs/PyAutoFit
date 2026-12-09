@@ -4,7 +4,12 @@ recorded in the campaign's job ledger ``<project_root>/campaign/<name>/jobs.json
 
 The ledger is how the collector finds the campaign's jobs later; it is written
 atomically after every successful submit, so an interrupted submit leaves a ledger that
-names exactly the arrays that exist.
+names exactly the arrays that exist. Each entry records its stage's ``kind``.
+
+A ``kind: publish`` stage is one single-task job per chunk (``CAMPAIGN_INDEX`` is the
+chunk's offset) that waits ``afterany`` on every upstream array of that chunk, whatever
+kind its ``after:`` names, so a failed fit never blocks the publish, and carries Slurm's
+``singleton`` so publishes of the stage never overlap.
 """
 import json
 import logging
@@ -14,7 +19,7 @@ from typing import Dict, List, Optional, Sequence
 
 from autofit.campaign.lint import check_partitions
 from autofit.campaign.scheduler.base import SubmitRequest
-from autofit.campaign.spec import Campaign, CampaignException
+from autofit.campaign.spec import FIT, PUBLISH, Campaign, CampaignException
 from autofit.campaign.units import array_spec, parse_array_spec
 from autofit.tools.util import open_atomic
 
@@ -29,8 +34,9 @@ def ledger_path(campaign: Campaign) -> Path:
 
 def read_ledger(campaign: Campaign) -> List[Dict]:
     """
-    The campaign's submitted arrays: ``{stage, job_id, offset, indices, submitted,
-    resources}`` per array, oldest first (empty before the first submit).
+    The campaign's submitted arrays: ``{stage, kind, job_id, offset, indices,
+    submitted, resources}`` per array, oldest first (empty before the first submit;
+    entries written before stage kinds existed have no ``kind`` and are fits).
     """
     path = ledger_path(campaign)
     if not path.exists():
@@ -69,19 +75,24 @@ def requests_for(
     for name in names:
         stage = campaign.stages[name]
         for offset, chunk in campaign.chunks(indices):
+            publish = stage.is_publish
             requests.append(
                 SubmitRequest(
                     campaign=str(campaign.name),
                     stage=name,
                     script=stage.script,
                     offset=offset,
-                    indices=chunk,
+                    # A publish is one task per chunk: it covers the whole chunk.
+                    indices=[offset] if publish else chunk,
                     resources=(resources or {}).get(name, stage.resources),
                     project_root=str(campaign.project_root),
                     manifest=str(campaign.path(campaign.manifest_path)),
                     env=dict(stage.env),
                     log_dir=campaign.log_dir,
                     cache_root=campaign.cache_root,
+                    kind=PUBLISH if publish else FIT,
+                    singleton=publish,
+                    setup=stage.publish.get("setup") if publish else None,
                 )
             )
     return requests
@@ -131,13 +142,16 @@ def submit(
                         f"{upstream!r}, which has no array for that chunk; submit "
                         f"{upstream!r} first."
                     )
-            request.after[str(job_id)] = kind
+            # A publish runs however its upstream ended: always afterany.
+            request.after[str(job_id)] = "afterany" if stage.is_publish else kind
 
         entry = {
             "stage": request.stage,
+            "kind": request.kind,
             "offset": request.offset,
             "indices": array_spec(request.indices),
             "after": dict(request.after),
+            **({"singleton": True} if request.singleton else {}),
             "resources": {
                 key: value
                 for key, value in vars(request.resources).items()

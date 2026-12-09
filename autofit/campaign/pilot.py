@@ -105,13 +105,20 @@ def write_pilot(directory, campaign, pilot: Dict, campaign_file: Optional[str] =
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     spec = array_spec(pilot["indices"])
+    # A pilot measures the fits; a publish stage is left out of its submit.
+    stages = ""
+    if any(stage.is_publish for stage in campaign.stages.values()):
+        stages = "".join(
+            f" --stage {name}" for name in campaign.order() if not campaign.stages[name].is_publish
+        )
     document = dict(
         pilot,
         campaign=campaign.name,
         tasks=len(pilot["indices"]),
         array_spec=spec,
         submit_command=(
-            f"python -m autofit.campaign submit {campaign_file or campaign.source} --indices {spec}"
+            f"python -m autofit.campaign submit {campaign_file or campaign.source}{stages} "
+            f"--indices {spec}"
         ),
         note="Not submitted. Run the command once the pilot is approved.",
     )

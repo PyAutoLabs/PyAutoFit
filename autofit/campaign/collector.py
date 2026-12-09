@@ -13,6 +13,9 @@ reduced to the digest.
 - **Success**: a completed task of a stage with a ``success`` check counts as done only
   if its zip exists with ``.completed`` and every listed member inside.
 - **Unsubmitted** manifest objects of a submitted stage are reported as ``unsubmitted``.
+- **Publish stages** (``kind: publish``) are not modelling: their jobs are left out of
+  the outcomes, failure lists and proposals; the digest instead carries each publish
+  stage's last publish record (``autofit.export.publish``).
 
 ``collect`` writes the digest files into ``<project_root>/campaign/<name>/`` and returns
 the digest; it never submits, updates or cancels anything.
@@ -28,6 +31,7 @@ from autofit.campaign.digest import TaskOutcome, build_digest, write_digest
 from autofit.campaign.proposals import propose_updates
 from autofit.campaign.scheduler.base import TaskRecord
 from autofit.campaign.scheduler.sacct import latest_per_task
+from autofit.campaign.spec import PUBLISH
 from autofit.campaign.submit import ledger_indices, read_ledger
 from autofit.non_linear.status.states import Product, RunState
 
@@ -168,12 +172,55 @@ def cpu_seconds_by_task(records: Iterable[TaskRecord]) -> Dict[str, float]:
     return totals
 
 
+def is_publish_entry(campaign, entry: Dict) -> bool:
+    """
+    Whether a ledger entry is a publish job (by its recorded kind, else its stage's).
+    """
+    if entry.get("kind"):
+        return entry["kind"] == PUBLISH
+    stage = campaign.stages.get(entry["stage"])
+    return stage is not None and stage.is_publish
+
+
+def publish_summary(campaign) -> Dict[str, Optional[Dict]]:
+    """
+    The last publish record of each publish stage, reduced to what the digest shows
+    (``None`` for a stage that has not published yet).
+    """
+    from autofit.export.publish import read_record
+
+    summary: Dict[str, Optional[Dict]] = {}
+    for name, stage in campaign.stages.items():
+        if not stage.is_publish:
+            continue
+        try:
+            record = read_record(campaign.publish_settings(name)["dist"])
+        except Exception as exception:
+            logger.warning(f"Publish record of {name} unreadable: {exception}")
+            record = None
+        if record is None:
+            summary[name] = None
+            continue
+        site = record.get("site_report") or {}
+        upload = record.get("upload") or {}
+        summary[name] = {
+            "outcome": record.get("outcome"),
+            "finished": record.get("finished"),
+            "message": record.get("message"),
+            "results": site.get("results"),
+            "bytes": site.get("bytes"),
+            "upload_returncode": upload.get("returncode"),
+        }
+    return summary
+
+
 def outcomes_for(campaign, scheduler, status: Optional[StatusIndex] = None) -> List[TaskOutcome]:
     """
-    The outcome of every task in the campaign's ledger, one per campaign index and stage
-    (the newest array covering it wins), plus ``unsubmitted`` rows.
+    The outcome of every modelling task in the campaign's ledger, one per campaign index
+    and stage (the newest array covering it wins), plus ``unsubmitted`` rows. Publish
+    jobs are not modelling tasks and are left out.
     """
-    ledger = read_ledger(campaign)
+    ledger = [entry for entry in read_ledger(campaign) if not is_publish_entry(campaign, entry)]
     if status is None:
         status = scan_status(campaign.path(campaign.status_root))
     entries = {str(entry["job_id"]): entry for entry in ledger}
@@ -239,9 +286,16 @@ def collect(campaign, scheduler, write: bool = True) -> Dict:
     except Exception as exception:
         logger.warning(f"Capacity snapshot failed: {exception}")
         capacity = None
-    digest = build_digest(str(campaign.name), outcomes, site=site, capacity=capacity)
+    publish = publish_summary(campaign)
+    digest = build_digest(
+        str(campaign.name),
+        outcomes,
+        site=site,
+        capacity=capacity,
+        extra={"publish": publish} if publish else None,
+    )
     for name, stage_digest in digest["stages"].items():
-        if name in campaign.stages:
+        if name in campaign.stages and not campaign.stages[name].is_publish:
             updates = propose_updates(
                 [o for o in outcomes if o.stage == name], stage_digest, campaign.stages[name], site=site
             )

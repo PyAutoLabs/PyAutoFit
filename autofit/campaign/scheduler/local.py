@@ -6,7 +6,9 @@ Each task runs the stage's command in ``project_root`` with ``CAMPAIGN``, ``STAG
 ``CAMPAIGN_OFFSET``, ``CAMPAIGN_INDEX``, ``SLURM_ARRAY_TASK_ID`` (the task id inside
 its array, so Slurm-style scripts work unchanged) and ``MANIFEST`` set. ``aftercorr``
 waits for the same task of the upstream array and cancels the task if it did not
-complete; ``afterok`` waits for the whole upstream array.
+complete; ``afterok`` waits for the whole upstream array; ``afterany`` waits for it to
+finish, however it ended. A ``singleton`` request (a publish stage) never runs while
+another task of the same job name is running.
 """
 import os
 import shlex
@@ -41,6 +43,7 @@ class LocalScheduler:
         self.records: Dict[str, List[TaskRecord]] = {}
         self._futures: Dict[str, Dict[int, Future]] = {}
         self._processes: Dict[str, Dict[int, subprocess.Popen]] = {}
+        self._singletons: Dict[str, threading.Lock] = {}
 
     def capacity(self, partitions: Optional[Sequence[str]] = None) -> Dict[str, PartitionCapacity]:
         running = sum(
@@ -63,8 +66,11 @@ class LocalScheduler:
 
     def _command(self, request: SubmitRequest) -> List[str]:
         command = shlex.split(request.script)
-        if command and command[0].endswith(".py"):
+        if command and (command[0].endswith(".py") or command[0] == "-m"):
             command = [sys.executable] + command
+        if request.setup:
+            # The setup line runs in a shell first; the command then replaces it.
+            command = ["bash", "-c", f'{request.setup}\nexec "$@"', "bash", *command]
         return command
 
     def _wait_upstream(self, request: SubmitRequest, task_id: int) -> bool:
@@ -88,6 +94,16 @@ class LocalScheduler:
             return record.scheduler_state
         if record.scheduler_state == "CANCELLED":
             return record.scheduler_state
+        if request.singleton:
+            with self._lock:
+                singleton = self._singletons.setdefault(request.job_name, threading.Lock())
+            with singleton:
+                if record.scheduler_state == "CANCELLED":
+                    return record.scheduler_state
+                return self._execute(job_id, request, record)
+        return self._execute(job_id, request, record)
+
+    def _execute(self, job_id: str, request: SubmitRequest, record: TaskRecord) -> str:
 
         env = dict(os.environ)
         env.update(request.env)

@@ -87,6 +87,9 @@ def propose_resubmit(
         "excluded": [],
         "reason": None,
     }
+    if getattr(stage, "is_publish", False):
+        proposal["reason"] = "a publish stage is never resubmitted by proposal"
+        return proposal
     if not tasks:
         proposal["reason"] = "no tasks of this class"
         return proposal

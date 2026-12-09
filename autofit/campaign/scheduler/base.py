@@ -166,6 +166,10 @@ class SubmitRequest:
     """
     One array for one stage: campaign indices ``indices`` (a chunk starting at
     ``offset``), dependencies on upstream arrays as ``{job_id: kind}``.
+
+    ``kind`` is the stage's kind (``fit`` or ``publish``); ``singleton`` asks that no
+    two jobs of the same name run at once (Slurm ``--dependency=singleton``), which a
+    publish stage uses so its publishes never overlap.
     """
 
     campaign: str
@@ -180,6 +184,12 @@ class SubmitRequest:
     after: Dict[str, str] = field(default_factory=dict)
     log_dir: Optional[str] = None
     cache_root: Optional[str] = None
+    kind: str = "fit"
+    singleton: bool = False
+    setup: Optional[str] = None
+    """A shell line run before the command in the job's shell (a publish stage's
+    ``publish.setup``, e.g. ``source activate.sh``), so the command finds the
+    project's Python environment."""
 
     @property
     def task_ids(self) -> List[int]:

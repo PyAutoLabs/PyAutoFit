@@ -42,14 +42,44 @@ results (for the disk forecast).
 
 ``retry`` is a policy for *proposals* only: the collector proposes resubmits sized
 from the failed tasks' own measurements and a human approves every one.
+
+A stage of ``kind: publish`` runs no fit: after its upstream stages it updates the
+results index, rebuilds the results site and runs an upload command
+(``autofit.export.publish``), so no agent has to be asked after a run:
+
+.. code-block:: yaml
+
+      publish:
+        kind: publish
+        after: {vis_lp: afterany, vis_pix: afterany}
+        publish: {index_dir: results/index, site: results/site,
+                  upload: "rclone sync {site} remote:bucket/project"}
+        resources: {partition: ral}
+
+Its ``publish`` block names ``index_dir`` and ``site`` (required), ``roots`` (default
+``[status_root]``), ``library``, ``hook``, ``title``, ``upload``, ``timeout`` (s) and
+``setup``; paths are relative to ``project_root``. ``setup`` is a shell line the job
+runs before the publish command, so it finds the project's Python environment (for
+example ``source activate.sh``, as the project's own stage scripts do). Credentials
+come from the job's environment, never from this file. The stage needs no ``script`` (it runs ``python -m
+autofit.campaign publish <campaign.yaml> --stage <name>``) and defaults to 1 CPU,
+4096 MB and one hour. It is submitted as one single-task job per upstream chunk that
+always waits ``afterany`` on that chunk's upstream arrays (whatever ``after:`` says,
+so a failed fit never blocks a publish) and carries Slurm's ``singleton``, so
+publishes of the stage never overlap. Its ``after:`` must name modelling stages only,
+no modelling stage may wait on it, it never runs on a GPU partition or asks for
+``gres``, and ``success`` / ``retry`` / ``evidence`` do not apply to it. A failed
+publish never counts as a failed modelling task: the collector leaves publish jobs out
+of the outcomes and the digest gives one line per publish stage from its record.
 """
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import yaml
 
-from autofit.campaign.lint import check_partitions, split_partitions
+from autofit.campaign.lint import check_partitions, gpu_partitions_of, split_partitions
 from autofit.campaign.units import parse_memory_mb, parse_time
 
 CAMPAIGN_FIELDS = {
@@ -68,6 +98,8 @@ CAMPAIGN_FIELDS = {
     "note",
 }
 STAGE_FIELDS = {
+    "kind",
+    "publish",
     "script",
     "env",
     "resources",
@@ -78,6 +110,16 @@ STAGE_FIELDS = {
     "evidence",
     "note",
 }
+FIT = "fit"
+PUBLISH = "publish"
+STAGE_KINDS = {FIT, PUBLISH}
+PUBLISH_FIELDS = {
+    "index_dir", "site", "roots", "library", "hook", "title", "upload", "timeout", "setup",
+}
+# A publish stage's resources when its file gives none: an index + site build is small.
+PUBLISH_DEFAULT_RESOURCES = {"cpus": 1, "time": "01:00:00"}
+PUBLISH_DEFAULT_MEM_MB = 4096
+PUBLISH_DEFAULT_TIMEOUT_S = 3600
 EVIDENCE_FIELDS = {"keys", "size_field", "evals", "result_names"}
 RESOURCE_FIELDS = {
     "cpus",
@@ -167,6 +209,24 @@ class Stage:
     success: Success = field(default_factory=Success)
     retry: Dict[str, Dict] = field(default_factory=dict)
     evidence: Dict = field(default_factory=dict)
+    kind: str = FIT
+    publish: Dict = field(default_factory=dict)
+
+    @property
+    def is_publish(self) -> bool:
+        return self.kind == PUBLISH
+
+
+def publish_resources(raw: Optional[Dict]) -> Dict:
+    """
+    A publish stage's resources with the defaults filled in (1 CPU, 4096 MB, one hour).
+    """
+    raw = dict(raw or {})
+    for key, value in PUBLISH_DEFAULT_RESOURCES.items():
+        raw.setdefault(key, value)
+    if raw.get("mem_per_cpu_mb") is None and raw.get("mem_mb") is None:
+        raw["mem_mb"] = PUBLISH_DEFAULT_MEM_MB
+    return raw
 
 
 class Campaign:
@@ -197,10 +257,16 @@ class Campaign:
             if not isinstance(stage, dict):
                 continue
             success = stage.get("success") or {}
+            kind = stage.get("kind") or FIT
+            resources = stage.get("resources")
+            script = stage.get("script", "")
+            if kind == PUBLISH:
+                resources = publish_resources(resources if isinstance(resources, dict) else None)
+                script = script or self._publish_script(name)
             self.stages[name] = Stage(
                 name=name,
-                script=stage.get("script", ""),
-                resources=Resources.from_dict(stage.get("resources")),
+                script=script,
+                resources=Resources.from_dict(resources),
                 env={k: str(v) for k, v in (stage.get("env") or {}).items()},
                 after=dict(stage.get("after") or {}),
                 seed=stage.get("seed"),
@@ -210,9 +276,40 @@ class Campaign:
                 ),
                 retry=dict(stage.get("retry") or {}),
                 evidence=dict(stage.get("evidence") or {}),
+                kind=kind,
+                publish=dict(stage.get("publish") or {})
+                if isinstance(stage.get("publish"), dict)
+                else {},
             )
         self._site = None
         self._manifest = None
+
+    def _publish_script(self, name: str) -> str:
+        source = Path(self.source).absolute() if self.source is not None else "campaign.yaml"
+        return f"-m autofit.campaign publish {shlex.quote(str(source))} --stage {shlex.quote(name)}"
+
+    def publish_settings(self, name: str) -> Dict:
+        """
+        The ``autofit.export.publish`` arguments of publish stage ``name``, paths
+        resolved against ``project_root``.
+        """
+        stage = self.stages[name]
+        if not stage.is_publish:
+            raise CampaignException(f"Stage {name!r} is not a publish stage.")
+        block = stage.publish
+        roots = block.get("roots") or [self.status_root]
+        if isinstance(roots, str):
+            roots = [roots]
+        return {
+            "roots": [self.path(root) for root in roots],
+            "index_dir": self.path(block["index_dir"]),
+            "dist": self.path(block["site"]),
+            "library": self.path(block["library"]) if block.get("library") else None,
+            "hook": block.get("hook"),
+            "title": block.get("title"),
+            "upload": block.get("upload"),
+            "timeout_s": float(block.get("timeout") or PUBLISH_DEFAULT_TIMEOUT_S),
+        }
 
     @classmethod
     def load(cls, path: Union[str, Path], site=None) -> "Campaign":
@@ -416,8 +513,24 @@ class Campaign:
             unknown = set(raw_stage) - STAGE_FIELDS
             if unknown:
                 errors.append(f"{where}: unknown keys {sorted(unknown)}")
-            if not raw_stage.get("script"):
-                errors.append(f"{where}.script: required")
+            kind = raw_stage.get("kind") or FIT
+            if kind not in STAGE_KINDS:
+                errors.append(f"{where}.kind: {kind!r} is not one of {sorted(STAGE_KINDS)}")
+                continue
+            if kind == PUBLISH:
+                errors += self._publish_errors(where, raw_stage)
+            else:
+                if not raw_stage.get("script"):
+                    errors.append(f"{where}.script: required")
+                if "publish" in raw_stage:
+                    errors.append(f"{where}.publish: only a publish stage has a publish block")
+                for upstream in raw_stage.get("after") or {}:
+                    upstream_raw = (raw.get("stages") or {}).get(upstream)
+                    if isinstance(upstream_raw, dict) and upstream_raw.get("kind") == PUBLISH:
+                        errors.append(
+                            f"{where}.after: waits on publish stage {upstream!r}; a modelling "
+                            f"stage never waits on a publish"
+                        )
             resources = raw_stage.get("resources") or {}
             unknown = set(resources) - RESOURCE_FIELDS
             if unknown:
@@ -450,6 +563,68 @@ class Campaign:
                 self.order()
             except CampaignException as exception:
                 errors.append(str(exception))
+        return errors
+
+    def _publish_errors(self, where: str, raw_stage: Dict) -> List[str]:
+        errors = []
+        stages = self.raw.get("stages") or {}
+        if raw_stage.get("script"):
+            errors.append(f"{where}.script: a publish stage's command is generated; remove it")
+        for key in ("success", "retry", "evidence"):
+            if key in raw_stage:
+                errors.append(f"{where}.{key}: does not apply to a publish stage")
+        block = raw_stage.get("publish")
+        if not isinstance(block, dict):
+            errors.append(f"{where}.publish: required (a mapping with index_dir and site)")
+        else:
+            unknown = set(block) - PUBLISH_FIELDS
+            if unknown:
+                errors.append(f"{where}.publish: unknown keys {sorted(unknown)}")
+            for key in ("index_dir", "site"):
+                if not block.get(key):
+                    errors.append(f"{where}.publish.{key}: required")
+            roots = block.get("roots")
+            if roots is not None and not (
+                isinstance(roots, str)
+                or (isinstance(roots, list) and roots and all(isinstance(r, str) for r in roots))
+            ):
+                errors.append(f"{where}.publish.roots: must be a path or a list of paths")
+            timeout = block.get("timeout")
+            if timeout is not None and (
+                isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
+            ):
+                errors.append(f"{where}.publish.timeout: must be a positive number of seconds")
+            setup = block.get("setup")
+            if setup is not None and (not isinstance(setup, str) or not setup.strip()):
+                errors.append(f"{where}.publish.setup: must be a non-empty shell line")
+            upload = block.get("upload")
+            if upload is not None:
+                try:
+                    if not isinstance(upload, str) or not shlex.split(upload):
+                        raise ValueError("empty")
+                except ValueError:
+                    errors.append(f"{where}.publish.upload: must be a non-empty command string")
+        after = raw_stage.get("after") or {}
+        if not after:
+            errors.append(f"{where}.after: required — the modelling stages a publish follows")
+        for upstream in after:
+            upstream_raw = stages.get(upstream)
+            if isinstance(upstream_raw, dict) and (upstream_raw.get("kind") or FIT) != FIT:
+                errors.append(
+                    f"{where}.after: {upstream!r} is a publish stage; a publish follows "
+                    f"modelling stages only"
+                )
+        resources = raw_stage.get("resources") or {}
+        if isinstance(resources, dict):
+            if resources.get("gres"):
+                errors.append(f"{where}.resources.gres: a publish stage never asks for a GPU")
+            site = self._site_or_none()
+            gpu = gpu_partitions_of(split_partitions(resources.get("partition")), site=site)
+            if gpu:
+                errors.append(
+                    f"{where}.resources.partition: a publish stage never runs on a GPU "
+                    f"partition ({gpu})"
+                )
         return errors
 
     def _resource_errors(self, where: str, stage: Stage, site) -> List[str]:
