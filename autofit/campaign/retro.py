@@ -5,7 +5,8 @@ A campaign that ran before ``campaign.yaml`` existed (the Euclid DR1 campaign) h
 job ledger and few status records, but the scheduler kept accounting for every attempt.
 ``retro`` reads one ``sacct --parsable2 --units=M --duplicates`` dump, selects the
 campaign's jobs by working directory and / or job name, names each job's stage from its
-job name, optionally joins status records, and builds the same digest as the live
+job name, optionally joins status records (one root for every stage, or a root per
+stage, as a ``campaign.yaml`` stage's own ``status_root:`` gives), and builds the same digest as the live
 collector, plus the campaign's period and peak concurrency.
 
 What it can and cannot say: each row is a *scheduler task*, not an object. A task that
@@ -100,16 +101,28 @@ def retro_outcomes(
     stage_regex: Optional[str] = None,
     status_root: Optional[str] = None,
     other_stage: Optional[str] = None,
+    stage_status_roots: Optional[Dict[str, str]] = None,
 ) -> List[TaskOutcome]:
-    status = scan_status(status_root) if status_root else {}
+    stage_status_roots = stage_status_roots or {}
+    scanned: Dict[str, Dict] = {}
+
+    def status_of(stage: str) -> Dict:
+        root = stage_status_roots.get(stage) or status_root
+        if not root:
+            return {}
+        if root not in scanned:
+            scanned[root] = scan_status(root)
+        return scanned[root]
+
     cpu_s = cpu_seconds_by_task(records)
     outcomes = []
     for record in sacct.latest_per_task(records):
+        stage = stage_of(record.name, stage_regex, other_stage)
         outcomes.append(
             outcome_of(
-                stage_of(record.name, stage_regex, other_stage),
+                stage,
                 record,
-                status.get((str(record.job_id), record.task_id)),
+                status_of(stage).get((str(record.job_id), record.task_id)),
                 None,
                 cpu_s.get(record.key, 0.0),
             )
@@ -126,6 +139,7 @@ def retro(
     site=None,
     name: str = "retro",
     other_stage: Optional[str] = None,
+    stage_status_roots: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict, List[TaskOutcome]]:
     """
     The digest and outcomes of the campaign selected from the ``sacct`` dump at
@@ -143,12 +157,15 @@ def retro(
         The stage of every job ``stage_regex`` does not match (default: its own name).
     status_root
         Join status records found under this directory.
+    stage_status_roots
+        Per stage, the directory its status records are under instead of
+        ``status_root`` (a stage's own ``status_root:`` in ``campaign.yaml``).
     site
         The ``autonerves.site_config.Site`` (to recognise GPU-only partitions).
     """
     records = sacct.parse(Path(sacct_path).read_text())
     selected = select(records, workdir_prefixes, name_regex)
-    outcomes = retro_outcomes(selected, stage_regex, status_root, other_stage)
+    outcomes = retro_outcomes(selected, stage_regex, status_root, other_stage, stage_status_roots)
 
     submits = [r.submit for r in selected if r.submit]
     ends = [r.end for r in selected if r.end]
@@ -163,6 +180,7 @@ def retro(
             "name_regex": name_regex,
             "stage_regex": stage_regex,
             "other_stage": other_stage,
+            "stage_status_roots": dict(stage_status_roots or {}),
             "jobs": len({r.job_id for r in selected}),
         },
         "period": {

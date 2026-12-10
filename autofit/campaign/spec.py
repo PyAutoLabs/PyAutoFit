@@ -25,6 +25,9 @@
       vis_pix:
         after: {vis_lp: aftercorr}
         script: scripts/pixelization.py
+      sed:
+        script: scripts/sed.py
+        status_root: output_sed                 # this stage's records live elsewhere
 
 Each manifest line is one object; its 0-based line number is its *campaign index* and
 is the same in every stage. The manifest is split into arrays of at most ``chunk``
@@ -39,6 +42,13 @@ profiling and inference summaries (``dataset_type``, ``variant``, ``instrument``
 a manifest field to bin wall times by, ``evals`` the likelihood evaluations a fit of the
 stage takes (to scale a per-call cost), and ``result_names`` the search names of its
 results (for the disk forecast).
+
+A stage's own ``status_root:`` (a path relative to ``project_root``) overrides the
+campaign's for that stage: the collector (``status``) and ``retro`` join each task to the
+status records under its stage's root, so a stage that writes its records outside the
+campaign's root still reports each failure with its recorded reason. A stage without one
+reads the campaign's ``status_root``. A publish stage takes none (it writes no status
+records; its ``publish.roots`` names what it indexes).
 
 ``retry`` is a policy for *proposals* only: the collector proposes resubmits sized
 from the failed tasks' own measurements and a human approves every one.
@@ -110,6 +120,7 @@ STAGE_FIELDS = {
     "success",
     "retry",
     "evidence",
+    "status_root",
     "note",
 }
 FIT = "fit"
@@ -214,6 +225,7 @@ class Stage:
     evidence: Dict = field(default_factory=dict)
     kind: str = FIT
     publish: Dict = field(default_factory=dict)
+    status_root: Optional[str] = None
 
     @property
     def is_publish(self) -> bool:
@@ -283,9 +295,20 @@ class Campaign:
                 publish=dict(stage.get("publish") or {})
                 if isinstance(stage.get("publish"), dict)
                 else {},
+                status_root=stage.get("status_root"),
             )
         self._site = None
         self._manifest = None
+
+    def stage_status_root(self, name: str) -> str:
+        """
+        The directory (relative to ``project_root``) holding stage ``name``'s status
+        records: the stage's own ``status_root`` if it gives one, else the campaign's.
+        """
+        stage = self.stages.get(name)
+        if stage is not None and stage.status_root:
+            return stage.status_root
+        return self.status_root
 
     def _publish_script(self, name: str) -> str:
         source = Path(self.source).absolute() if self.source is not None else "campaign.yaml"
@@ -519,6 +542,16 @@ class Campaign:
             if unknown:
                 errors.append(f"{where}: unknown keys {sorted(unknown)}")
             kind = raw_stage.get("kind") or FIT
+            if "status_root" in raw_stage:
+                if kind == PUBLISH:
+                    errors.append(
+                        f"{where}.status_root: a publish stage writes no status records; "
+                        f"name what it indexes in publish.roots"
+                    )
+                elif not isinstance(raw_stage["status_root"], str) or not raw_stage["status_root"]:
+                    errors.append(
+                        f"{where}.status_root: must be a path, not {raw_stage['status_root']!r}"
+                    )
             if kind not in STAGE_KINDS:
                 errors.append(f"{where}.kind: {kind!r} is not one of {sorted(STAGE_KINDS)}")
                 continue

@@ -18,7 +18,8 @@ resubmit <campaign.yaml> --stage S --class C
     Write ``resubmit_<S>_<C>.json``, a proposal sized from the failed tasks' own
     measurements (from the last ``status``), and print it. Nothing is submitted.
 retro --sacct DUMP [--workdir-prefix DIR ...] [--name-regex RE] [--stage-regex RE]
-      [--other-stage NAME] [--status-root DIR] [--site NAME] [--name NAME] [--output DIR]
+      [--other-stage NAME] [--status-root DIR] [--stage-status-root STAGE=DIR ...]
+      [--site NAME] [--name NAME] [--output DIR]
     The digest of a finished campaign from a ``sacct --parsable2`` dump alone.
 plan <campaign.yaml> [--evidence SRC ...] [--pilot TASKS] [--decisions YAML]
      [--idle-cpus [PARTITION=]N ...] [--capacity-source TEXT] [--results-index DIR] [--output DIR]
@@ -171,6 +172,13 @@ def _retro(arguments) -> int:
     from autofit.campaign.digest import digest_markdown, write_digest
     from autofit.campaign.retro import retro
 
+    stage_status_roots = {}
+    for value in arguments.stage_status_root or ():
+        stage, separator, root = value.partition("=")
+        if not separator or not stage or not root:
+            raise SystemExit(f"--stage-status-root: expected STAGE=DIR, not {value!r}")
+        stage_status_roots[stage] = root
+
     site = None
     if arguments.site:
         from autonerves.site_config import load_site, site_path
@@ -185,6 +193,7 @@ def _retro(arguments) -> int:
         site=site,
         name=arguments.name,
         other_stage=arguments.other_stage,
+        stage_status_roots=stage_status_roots,
     )
     if arguments.output:
         write_digest(arguments.output, digest, outcomes)
@@ -400,6 +409,12 @@ def main(argv=None) -> int:
     retro.add_argument("--stage-regex", help="Stage from job name (group 'stage').")
     retro.add_argument("--other-stage", help="Stage of jobs the stage regex misses.")
     retro.add_argument("--status-root", help="Join status records under this directory.")
+    retro.add_argument(
+        "--stage-status-root",
+        action="append",
+        metavar="STAGE=DIR",
+        help="Join STAGE's status records under DIR instead (repeatable).",
+    )
     retro.add_argument("--site", help="Site layer (GPU-only partitions).")
     retro.add_argument("--name", default="retro", help="Campaign name in the digest.")
     retro.add_argument("--output", help="Write the digest files here.")
