@@ -236,7 +236,7 @@ def publish(
     library, hook, title, findings, project_root
         Passed to ``autofit.export.site``.
     upload
-        A command such as ``"rclone sync {site} remote:bucket"``; run without a shell.
+        A command such as ``"rclone copy {site} remote:bucket/project/site"``; run without a shell.
     timeout_s
         How long the upload may take.
 
