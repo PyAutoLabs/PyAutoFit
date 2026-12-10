@@ -710,7 +710,8 @@ def site(
         "title": title,
         "built": built,
         "autofit_version": _autofit_version(),
-        "index_dir": str(index_dir.resolve()),
+        # Only the folder name: an absolute laptop or HPC path must not reach the site.
+        "index_dir": index_dir.resolve().name,
         "index_hash": digest,
         "library": completeness.name if completeness is not None else None,
         "results": documents,

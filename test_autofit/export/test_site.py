@@ -95,6 +95,34 @@ def _id_of(dist, output_path):
     )
 
 
+def test_site_json_records_index_folder_name(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist, title="Witness")
+
+    document = json.loads((dist / "site.json").read_text())
+    assert not Path(document["index_dir"]).is_absolute()
+    assert document["index_dir"] == "index"
+    assert str(tmp_path) not in document["index_dir"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="site.json results[*].output_path and each result page's output_path row "
+    "still carry the absolute output folder (follow-up to PyAutoFit#1843)",
+)
+def test_no_local_path_reaches_the_site(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist, title="Witness")
+
+    local = (str(tmp_path), str(tmp_path.resolve()))
+    for path in dist.rglob("*"):
+        if path.is_file():
+            text = path.read_bytes().decode("utf-8", errors="ignore")
+            assert not any(prefix in text for prefix in local), path
+
+
 def test_witness(tree, results_root, tmp_path):
     index_dir = _index(results_root, tmp_path)
     dist = tmp_path / "site"
