@@ -387,6 +387,23 @@ class _Entry:
         return [name[len("image/") :] for name in self.files if name.startswith("image/")]
 
 
+def shown_path(record: ResultRecord) -> str:
+    """
+    Where a result sits, as the site shows it: its output folder relative to its
+    root, under the root folder's name (``output/slacs/stage_1/<id>``), so no laptop
+    or HPC path reaches the site. A folder outside its root keeps its last parts.
+    """
+    output = Path(record.output_path)
+    try:
+        relative = output.relative_to(record.root)
+        root = Path(record.root)
+        name = root.name or root.resolve().name
+        return PurePosixPath(name, relative.as_posix()).as_posix()
+    except (TypeError, ValueError):
+        parts = [part for part in output.parts if part != output.anchor]
+        return PurePosixPath(*parts[-4:]).as_posix() if parts else ""
+
+
 def _result_ids(records: Sequence[ResultRecord]) -> Dict[str, str]:
     """
     Each record's site id: its identifier, or its index key when the identifier is
@@ -486,7 +503,7 @@ def _render_result(entry: _Entry, data: Dict[str, bytes]) -> str:
                 ("date", h.escape(entry.date)),
                 ("search", h.escape(record.search)),
                 ("identifier", f"<code>{h.escape(record.identifier)}</code>"),
-                ("output_path", f"<code>{h.escape(record.output_path)}</code>"),
+                ("output_path", f"<code>{h.escape(shown_path(record))}</code>"),
             ]
         )
     )
@@ -643,10 +660,14 @@ def site(
         )
         old = previous_results.get(entry.id)
         directory = dist / "results" / entry.id
+        shown = shown_path(record)
+        # An older site.json recorded the absolute path: its page shows it too, so
+        # that result is rewritten once rather than kept.
         if (
             not force
             and old is not None
             and old.get("fingerprint") == fingerprint
+            and old.get("output_path") == shown
             and all((directory / name).is_file() for name in [*old.get("files", []), "index.html"])
         ):
             entry.files = list(old.get("files", []))
@@ -656,7 +677,7 @@ def site(
             report.written.append(entry.id)
         entries.append(entry)
         documents[entry.id] = {
-            "output_path": record.output_path,
+            "output_path": shown,
             "object": entry.object,
             "stage": entry.stage,
             "variant": entry.variant,
@@ -710,7 +731,8 @@ def site(
         "title": title,
         "built": built,
         "autofit_version": _autofit_version(),
-        "index_dir": str(index_dir.resolve()),
+        # Only the folder name: an absolute laptop or HPC path must not reach the site.
+        "index_dir": index_dir.resolve().name,
         "index_hash": digest,
         "library": completeness.name if completeness is not None else None,
         "results": documents,
@@ -929,8 +951,15 @@ def _finding_page(
             items.append(f"stage {h.link(f'../stages/{slug(value)}.html', value)}")
         else:
             path, why = _figure(value, root)
+            if Path(value).is_absolute():
+                # A figure named by an absolute path is shown relative to the project
+                # root, or by its file name alone: never as a local path.
+                try:
+                    value = Path(value).relative_to(root).as_posix()
+                except ValueError:
+                    value = Path(value).name
             if path is None:
-                items.append(f"figure {missing(why)}")
+                items.append(f"figure {missing(why, value)}")
                 continue
             name = _image_name(path.name)
             if name in names:
