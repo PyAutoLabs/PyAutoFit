@@ -3,9 +3,9 @@ The live collector: one pass over a campaign's scheduler accounting and status r
 reduced to the digest.
 
 - **Jobs** come from the campaign's job ledger (``submit``), queried in one call.
-- **Status records** (``<output_path>.status.json``, hpc-campaign phase 1) under the
-  campaign's ``status_root`` are joined to tasks by the scheduler job and task ids the
-  fit recorded for itself.
+- **Status records** (``<output_path>.status.json``, hpc-campaign phase 1) under each
+  stage's status root (its own ``status_root``, else the campaign's) are joined to that
+  stage's tasks by the scheduler job and task ids the fit recorded for itself.
 - **State**: the scheduler decides what a fit cannot say for itself (``timeout``,
   ``oom``, ``node_fail``, ``cancelled``); otherwise the status record's state and
   failure class win over a bare exit code, and a task with neither is classified
@@ -214,15 +214,35 @@ def publish_summary(campaign) -> Dict[str, Optional[Dict]]:
     return summary
 
 
+def status_by_stage(campaign, stages: Iterable[str]) -> Dict[str, StatusIndex]:
+    """
+    The status records of each stage in ``stages``, read from the stage's status root;
+    each distinct root is scanned once.
+    """
+    scanned: Dict[str, StatusIndex] = {}
+    by_stage: Dict[str, StatusIndex] = {}
+    for name in stages:
+        root = campaign.stage_status_root(name)
+        if root not in scanned:
+            scanned[root] = scan_status(campaign.path(root))
+        by_stage[name] = scanned[root]
+    return by_stage
+
+
 def outcomes_for(campaign, scheduler, status: Optional[StatusIndex] = None) -> List[TaskOutcome]:
     """
     The outcome of every modelling task in the campaign's ledger, one per campaign index
     and stage (the newest array covering it wins), plus ``unsubmitted`` rows. Publish
     jobs are not modelling tasks and are left out.
+
+    Each task is joined to the status records under its stage's status root
+    (``Campaign.stage_status_root``); a ``status`` index passed in is used for every
+    stage instead.
     """
     ledger = [entry for entry in read_ledger(campaign) if not is_publish_entry(campaign, entry)]
-    if status is None:
-        status = scan_status(campaign.path(campaign.status_root))
+    stage_status = (
+        status_by_stage(campaign, {entry["stage"] for entry in ledger}) if status is None else {}
+    )
     entries = {str(entry["job_id"]): entry for entry in ledger}
     records = scheduler.query(list(entries))
     cpu_s = cpu_seconds_by_task(records)
@@ -243,10 +263,11 @@ def outcomes_for(campaign, scheduler, status: Optional[StatusIndex] = None) -> L
             outcomes[key].attempts += record.attempts
             outcomes[key].cpu_s_all_attempts += cpu_s.get(record.key, 0.0)
             continue
+        task_status = status if status is not None else stage_status[stage_name]
         outcome = outcome_of(
             stage_name,
             record,
-            status.get((str(record.job_id), record.task_id)),
+            task_status.get((str(record.job_id), record.task_id)),
             index,
             cpu_s.get(record.key, 0.0),
         )

@@ -166,3 +166,61 @@ def test_update_pending_proposals(collected):
     assert "update_pending" not in digest["stages"]["vis_pix"]
     vis_lp = digest["stages"]["vis_lp"]
     assert {flag["flag"] for flag in vis_lp["flags"]} >= {"timeouts", "success_check"}
+
+
+def test_stage_status_root(tmp_path, ral):
+    """
+    A stage whose status records live under its own ``status_root:`` reports its
+    failures with their recorded class; a stage without one reads the campaign's root.
+    """
+    from test_autofit.campaign.conftest import CAMPAIGN, write_campaign
+
+    text = CAMPAIGN.replace(
+        "    after: {{vis_lp: aftercorr}}\n    script: scripts/fit.py --stage=sed",
+        "    script: scripts/fit.py --stage=sed\n    status_root: output_sed",
+    )
+    path = write_campaign(tmp_path / "project", text)
+    root = path.parent
+    campaign = Campaign.load(path)
+
+    def outcomes(stage, index, attempt):
+        if index == 2:
+            return {"scheduler_state": "FAILED", "elapsed_s": 60}
+        return {"elapsed_s": 100}
+
+    scheduler = FakeScheduler(outcomes=outcomes, site=ral)
+    entries = submit(campaign, scheduler, stages=["vis_lp", "sed"])
+    scheduler.run()
+    jobs = {(entry["stage"], entry["offset"]): entry["job_id"] for entry in entries}
+
+    _status(root, jobs[("vis_lp", 0)], 2, "failed", "exception")
+    sed_record = root / "output_sed" / "dr1" / "Tile002" / "sed.status.json"
+    sed_record.parent.mkdir(parents=True)
+    sed_record.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "state": "failed",
+                "failure_class": "bad_input",
+                "attempt": 1,
+                "job": {"job_id": jobs[("sed", 0)], "task_id": 2},
+                "updated": "2026-10-30T00:00:00Z",
+            }
+        )
+    )
+
+    digest = collect(campaign, scheduler)
+    assert digest["stages"]["sed"]["failure_classes"] == {"bad_input": 1}
+    assert digest["stages"]["vis_lp"]["failure_classes"] == {"exception": 1}
+    sed = {o.index: o for o in read_outcomes(campaign.directory / "tasks.jsonl") if o.stage == "sed"}
+    assert sed[2].state == "failed" and sed[2].failure_class == "bad_input"
+    assert (campaign.directory / "failed_bad_input.txt").read_text().startswith("sed\t2\t")
+
+    # Without the stage's own root the same record is not found: a bare, unrecorded failure.
+    without = Campaign.load(write_campaign(tmp_path / "project", CAMPAIGN.replace(
+        "    after: {{vis_lp: aftercorr}}\n    script: scripts/fit.py --stage=sed",
+        "    script: scripts/fit.py --stage=sed",
+    )))
+    without_digest = collect(without, scheduler, write=False)
+    assert without_digest["stages"]["sed"]["failure_classes"] == {"unrecorded": 1}
+    assert without_digest["stages"]["vis_lp"]["failure_classes"] == {"exception": 1}

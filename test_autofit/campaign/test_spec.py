@@ -86,3 +86,33 @@ def test_local_campaign_needs_no_partition(tmp_path):
     )
     campaign = Campaign.load(write_campaign(tmp_path / "p", text))
     assert campaign.chunks() == [(0, list(range(10)))]
+
+
+SED_STATUS_ROOT = "script: scripts/fit.py --stage=sed\n    status_root: output_sed"
+
+
+def test_stage_status_root(tmp_path):
+    path = write_campaign(tmp_path / "p", CAMPAIGN.replace("script: scripts/fit.py --stage=sed", SED_STATUS_ROOT))
+    campaign = Campaign.load(path)
+    assert campaign.stages["sed"].status_root == "output_sed"
+    assert campaign.stage_status_root("sed") == "output_sed"
+    # A stage without its own root, and a name the campaign does not know, read the campaign's.
+    assert campaign.stages["vis_lp"].status_root is None
+    assert campaign.stage_status_root("vis_lp") == "output"
+    assert campaign.stage_status_root("unknown") == "output"
+
+
+def test_stage_status_root_must_be_a_path(tmp_path):
+    message = _errors(tmp_path, "script: scripts/fit.py --stage=sed", "script: scripts/fit.py --stage=sed\n    status_root: 3")
+    assert "stages.sed.status_root: must be a path, not 3" in message
+
+
+def test_publish_stage_takes_no_status_root(tmp_path):
+    publish = (
+        "\n  publish:\n    kind: publish\n    after: {{vis_lp: afterany}}\n    status_root: output_sed\n"
+        "    publish: {{index_dir: results/index, site: results/site}}\n"
+    )
+    path = write_campaign(tmp_path / "p", CAMPAIGN + publish)
+    with pytest.raises(CampaignException) as info:
+        Campaign.load(path)
+    assert "stages.publish.status_root: a publish stage writes no status records" in str(info.value)
