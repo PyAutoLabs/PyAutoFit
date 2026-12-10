@@ -53,7 +53,7 @@ results index, rebuilds the results site and runs an upload command
         kind: publish
         after: {vis_lp: afterany, vis_pix: afterany}
         publish: {index_dir: results/index, site: results/site,
-                  upload: "rclone sync {site} remote:bucket/project"}
+                  upload: "rclone copy {site} r2results:pyauto-results/project/site"}
         resources: {partition: ral}
 
 Its ``publish`` block names ``index_dir`` and ``site`` (required), ``roots`` (default
