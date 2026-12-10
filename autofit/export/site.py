@@ -15,7 +15,8 @@ it is never updated here) and writes to ``dist``::
         findings/<finding>/*.png    the finding's copied figures
         objects/<object>/index.html one object: its stages in order, hook sections
         objects/<object>/<stage>.html  that object's results of the stage, newest first
-        stages/<stage>.html         a contact sheet of the stage across every object
+        stages/<stage>.html         the stage's fit gallery: every object's fit image
+                                    beside its median and 3σ parameter table
         results/<id>/index.html     one search: images, model.results, samples summary,
                                     status record
         results/<id>/...            the result's copied allow-list
@@ -148,6 +149,9 @@ class SiteHook:
     """
 
     contact_preference: Tuple[str, ...] = ("fit.png", "subplot_fit.png")
+    gallery_max_parameters: int = 30
+    """Above this many free parameters a stage's fit gallery links to the result page
+    instead of showing the parameter table."""
 
     def object_of(self, record: ResultRecord) -> str:
         """
@@ -268,6 +272,17 @@ def write_if_changed(path: Path, data: Union[bytes, str]) -> bool:
     with open_atomic(path, "wb") as f:
         f.write(data)
     return True
+
+
+def _natural(name: str) -> List:
+    """
+    A sort key ordering names alphanumerically, so ``obj2`` comes before ``obj10``.
+    """
+    return [
+        (0, int(part), "") if part.isdigit() else (1, 0, part.lower())
+        for part in re.split(r"(\d+)", str(name))
+        if part
+    ]
 
 
 def _date(record: ResultRecord) -> Optional[str]:
@@ -763,7 +778,11 @@ def _object_pages(
 
     body = [h.stats(Counter(entry.record.state for entry in entries))]
     for stage in [stage for stage in stages if stage in by_stage]:
-        body.append(f"<h2>{h.link(f'{slug(stage)}.html', stage)}</h2>")
+        body.append(
+            f"<h2>{h.link(f'{slug(stage)}.html', stage)} "
+            f'<span class="small">{h.link(f"../../stages/{slug(stage)}.html", "all objects →")}'
+            "</span></h2>"
+        )
         body.append(
             h.table(_RESULT_HEADERS, (_result_row(e, "../../") for e in _newest_first(by_stage[stage])))
         )
@@ -774,6 +793,7 @@ def _object_pages(
     for stage, stage_entries in by_stage.items():
         ordered = _newest_first(stage_entries)
         body = [
+            f'<p>{h.link(f"../../stages/{slug(stage)}.html", "All objects at this stage →")}</p>',
             h.table(_RESULT_HEADERS, (_result_row(e, "../../") for e in ordered)),
             "<h2>Images</h2>",
             h.figure_grid(
@@ -801,24 +821,57 @@ def _object_pages(
         )
 
 
+def _summary_text(dist: Path, entry: _Entry) -> Optional[str]:
+    """
+    The result's copied ``samples_summary.json``, read back from the site (so a kept
+    result works too); ``None`` when there is none.
+    """
+    if "samples_summary.json" not in entry.files:
+        return None
+    try:
+        return (dist / "results" / entry.id / "samples_summary.json").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+
+
 def _contact_sheet(builder: _Builder, hook: SiteHook, stage: str, by_object):
-    tiles = []
-    for obj in sorted(by_object):
+    """
+    The stage's fit gallery: per object (in natural order) its latest finished
+    result's contact image beside its median and 3σ parameter table.
+    """
+    rows = []
+    for obj in sorted(by_object, key=_natural):
         entry = _latest_finished([e for e in by_object[obj] if e.stage == stage])
         if entry is None:
             continue
         image = hook.contact_image(stage, entry.images)
-        tiles.append(
+        result_href = f"../results/{entry.id}/index.html"
+        try:
+            side = h.sigma_table(
+                _summary_text(builder.dist, entry), hook.gallery_max_parameters, result_href
+            )
+        except Exception as exception:  # never let one summary break the build
+            logger.warning(f"site: cannot tabulate the summary of {entry.id}: {exception}")
+            side = None
+        if side is None:
+            side = (
+                f"<p>{h.state(entry.record.state, entry.record.reason)}</p>"
+                '<p class="muted">No samples summary.</p>'
+            )
+        rows.append(
             (
                 f"../results/{entry.id}/image/{image}" if image else None,
                 f"{h.link(f'../objects/{slug(obj)}/{slug(stage)}.html', obj)} "
                 f"{h.state(entry.record.state)}",
-                f"../results/{entry.id}/index.html",
+                result_href,
+                side,
             )
         )
     builder.page(
         f"stages/{slug(stage)}.html",
-        h.page(stage, h.figure_grid(tiles), 1, [("../index.html", "project")]),
+        h.page(stage, h.gallery(rows), 1, [("../index.html", "project")]),
     )
 
 

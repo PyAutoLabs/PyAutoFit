@@ -68,6 +68,20 @@ ul.timeline .date{color:var(--muted);font-variant-numeric:tabular-nums;margin-ri
 ul.timeline li.note{font-size:.88rem;color:var(--muted)}
 ul.timeline li.note .tag{font-style:italic;margin-right:.4rem}
 .small{font-size:.85rem}
+.gallery{display:grid;gap:1.5rem;margin:.5rem 0}
+.gallery .row{display:grid;grid-template-columns:60% 1fr;gap:1rem;align-items:start;
+ padding-bottom:1.5rem;border-bottom:1px solid var(--line)}
+@media(max-width:50rem){.gallery .row{grid-template-columns:1fr}}
+.gallery figure{margin:0}
+.gallery img{display:block;width:100%;height:auto;background:#fff;
+ border:1px solid var(--line);border-radius:8px}
+.gallery figcaption{padding:.3rem 0;font-size:.95rem}
+.gallery .empty{padding:2rem .6rem;text-align:center;border:1px solid var(--line);
+ border-radius:8px}
+table.sigma{font-size:.82rem}
+table.sigma td,table.sigma th{padding:.15rem .5rem .15rem 0}
+table.sigma td.num{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+ white-space:nowrap}
 """
 
 STATE_CLASS = {
@@ -272,3 +286,101 @@ def samples_summary(text: str) -> str:
         f"<pre>{escape(json.dumps(document, indent=1))}</pre></details>"
     )
     return "".join(parts)
+
+
+def _common_prefix(names: Sequence[str]) -> int:
+    """
+    How many leading dotted segments every name shares, always leaving at least the
+    last segment of each.
+    """
+    split = [name.split(".") for name in names]
+    if not split:
+        return 0
+    count = 0
+    shortest = min(len(parts) for parts in split)
+    while count < shortest - 1 and len({parts[count] for parts in split}) == 1:
+        count += 1
+    return count
+
+
+def sigma_table(text: Optional[str], max_parameters: int, results_href: str) -> Optional[str]:
+    """
+    The fit-gallery view of a ``samples_summary.json``: the log evidence and maximum
+    log likelihood, then one row per free parameter with its median PDF value and 3σ
+    range. Above ``max_parameters`` parameters, a link to the result page instead.
+    ``None`` when there is no summary or it does not parse.
+    """
+    if not text:
+        return None
+    try:
+        document = plain(json.loads(text))
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    median = document.get("median_pdf_sample")
+    median = median.get("kwargs") if isinstance(median, dict) else None
+    median = median if isinstance(median, dict) else {}
+    sigma = document.get("values_at_sigma_3")
+    sigma = sigma if isinstance(sigma, dict) else {}
+    names = list(median) + [name for name in sigma if name not in median]
+
+    scalars = []
+    if isinstance(document.get("log_evidence"), (int, float)):
+        scalars.append(("log evidence", _number(document["log_evidence"])))
+    best = document.get("max_log_likelihood_sample")
+    if isinstance(best, dict) and isinstance(best.get("log_likelihood"), (int, float)):
+        scalars.append(("max log likelihood", _number(best["log_likelihood"])))
+    if not names and not scalars:
+        return None
+
+    parts = [fields(scalars)] if scalars else []
+    if len(names) > max_parameters:
+        parts.append(
+            f'<p class="muted">{len(names)} parameters — see '
+            f"{link(results_href, 'model.results')}</p>"
+        )
+        return "".join(parts)
+    drop = _common_prefix([str(name) for name in names])
+    rows = []
+    for name in names:
+        short = ".".join(str(name).split(".")[drop:])
+        bounds = sigma.get(name)
+        if isinstance(bounds, list) and len(bounds) == 2:
+            bounds = f"[{_number(bounds[0])}, {_number(bounds[1])}]"
+        else:
+            bounds = _number(bounds)
+        rows.append(
+            f'<tr><td><code title="{escape(name)}">{escape(short)}</code></td>'
+            f'<td class="num">{_number(median.get(name))}</td>'
+            f'<td class="num">{bounds}</td></tr>'
+        )
+    if rows:
+        parts.append(
+            '<div class="scroll"><table class="sigma"><thead><tr><th>parameter</th>'
+            "<th>median</th><th>3σ range</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table></div>"
+        )
+    return "".join(parts)
+
+
+def gallery(rows: Iterable[Tuple[Optional[str], str, Optional[str], str]]) -> str:
+    """
+    One row per object: ``(image src or None, caption HTML, link href or None, side
+    HTML)``, the image large on the left and the side HTML on the right.
+    """
+    items = []
+    for src, caption, href, side in rows:
+        if src:
+            image = f'<img src="{escape(src)}" alt="" loading="lazy">'
+        else:
+            image = '<div class="empty muted">no image</div>'
+        if href:
+            image = f'<a href="{escape(href)}">{image}</a>'
+        items.append(
+            f'<div class="row"><figure><figcaption>{caption}</figcaption>{image}'
+            f"</figure><div>{side}</div></div>"
+        )
+    if not items:
+        return '<p class="muted">None.</p>'
+    return f'<div class="gallery">{"".join(items)}</div>'
