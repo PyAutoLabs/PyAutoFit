@@ -67,7 +67,7 @@ import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from autofit.aggregator.summary.aggregate_csv.cache import row_fingerprint
@@ -320,6 +320,10 @@ def _image_name(name: str) -> str:
     return f"{slug(stem)}.png"
 
 
+_SCRUBBED = 1
+"""The path-scrubbing version a kept result must have been written with."""
+
+
 def _sources(record: ResultRecord) -> Dict[str, Callable[[], bytes]]:
     """
     The allow-list of a result: site file name → a reader of its bytes. The folder
@@ -353,8 +357,65 @@ def _sources(record: ResultRecord) -> Dict[str, Callable[[], bytes]]:
 
     status = Path(f"{output_path}{Product.STATUS}")
     if status.is_file():
-        sources["status.json"] = status.read_bytes
+        sources["status.json"] = lambda: _scrubbed_status(status, record)
     return sources
+
+
+_WINDOWS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+
+
+def _is_absolute_path(value: str) -> bool:
+    """
+    Whether ``value`` is an absolute POSIX or Windows path (not a URL, not a
+    relative path that merely holds a slash).
+    """
+    return PurePosixPath(value).is_absolute() or bool(_WINDOWS_PATH.match(value))
+
+
+def _shown(path, root) -> str:
+    """
+    ``path`` as the site shows it: relative to ``root`` under the root folder's
+    name, else its last four parts. Never an absolute path.
+    """
+    try:
+        relative = Path(path).relative_to(root)
+        root = Path(root)
+        name = root.name or root.resolve().name
+        return PurePosixPath(name, relative.as_posix()).as_posix()
+    except (TypeError, ValueError):
+        pure = (
+            PureWindowsPath(path) if _WINDOWS_PATH.match(str(path)) else PurePosixPath(path)
+        )
+        parts = [part for part in pure.parts if part != pure.anchor]
+        return PurePosixPath(*parts[-4:]).as_posix() if parts else ""
+
+
+def _scrub_paths(value, record: ResultRecord):
+    """
+    ``value`` (parsed JSON) with every absolute path string, at any depth, shown the
+    way ``shown_path`` shows a result's folder.
+    """
+    if isinstance(value, dict):
+        return {key: _scrub_paths(item, record) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_paths(item, record) for item in value]
+    if isinstance(value, str) and _is_absolute_path(value):
+        return _shown(value, record.root)
+    return value
+
+
+def _scrubbed_status(status: Path, record: ResultRecord) -> bytes:
+    """
+    The status record as the site carries it: parsed, every absolute path scrubbed,
+    re-serialised. An unparseable record is not copied (it may hold a path).
+    """
+    try:
+        parsed = json.loads(status.read_bytes())
+    except ValueError as exception:
+        raise OSError(f"unparseable status record, not copied: {exception}")
+    return json.dumps(
+        _scrub_paths(parsed, record), indent=1, ensure_ascii=False
+    ).encode("utf-8")
 
 
 class _Builder:
@@ -393,15 +454,7 @@ def shown_path(record: ResultRecord) -> str:
     root, under the root folder's name (``output/slacs/stage_1/<id>``), so no laptop
     or HPC path reaches the site. A folder outside its root keeps its last parts.
     """
-    output = Path(record.output_path)
-    try:
-        relative = output.relative_to(record.root)
-        root = Path(record.root)
-        name = root.name or root.resolve().name
-        return PurePosixPath(name, relative.as_posix()).as_posix()
-    except (TypeError, ValueError):
-        parts = [part for part in output.parts if part != output.anchor]
-        return PurePosixPath(*parts[-4:]).as_posix() if parts else ""
+    return _shown(record.output_path, record.root)
 
 
 def _result_ids(records: Sequence[ResultRecord]) -> Dict[str, str]:
@@ -661,13 +714,15 @@ def site(
         old = previous_results.get(entry.id)
         directory = dist / "results" / entry.id
         shown = shown_path(record)
-        # An older site.json recorded the absolute path: its page shows it too, so
-        # that result is rewritten once rather than kept.
+        # An older site.json recorded the absolute path, or copied the status record
+        # unscrubbed: its page shows those paths too, so that result is rewritten
+        # once rather than kept.
         if (
             not force
             and old is not None
             and old.get("fingerprint") == fingerprint
             and old.get("output_path") == shown
+            and old.get("scrubbed") == _SCRUBBED
             and all((directory / name).is_file() for name in [*old.get("files", []), "index.html"])
         ):
             entry.files = list(old.get("files", []))
@@ -686,6 +741,7 @@ def site(
             "date": entry.date,
             "fingerprint": fingerprint,
             "files": entry.files,
+            "scrubbed": _SCRUBBED,
         }
 
     current = set(documents)

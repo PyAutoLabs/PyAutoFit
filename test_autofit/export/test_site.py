@@ -107,7 +107,31 @@ def test_site_json_records_index_folder_name(tree, results_root, tmp_path):
     assert str(tmp_path) not in document["index_dir"]
 
 
+def _leaky_status(output_path):
+    """
+    A status record as a real run writes it: absolute paths, some nested.
+    """
+    status = Path(f"{output_path}.status.json")
+    record = json.loads(status.read_text()) if status.is_file() else {"state": "completed"}
+    record.update(
+        {
+            "zip": f"{output_path}.zip",
+            "zip_complete": True,
+            "bytes": 123,
+            "dataset_identity": str(output_path / "files" / "dataset_identity.json"),
+            "nested": {
+                "paths": [str(output_path / "image"), "relative/with/slash"],
+                "elsewhere": "/mnt/ral/user/run/output/slacs/x.zip",
+                "windows": "C:\\Users\\someone\\Workspace\\run\\fit.zip",
+            },
+            "url": "https://example.org/a/b",
+        }
+    )
+    status.write_text(json.dumps(record))
+
+
 def test_no_local_path_reaches_the_site(tree, results_root, tmp_path):
+    _leaky_status(tree["a"])
     index_dir = _index(results_root, tmp_path)
     findings = tmp_path / "wiki" / "project" / "findings"
     findings.mkdir(parents=True)
@@ -135,11 +159,52 @@ def test_no_local_path_reaches_the_site(tree, results_root, tmp_path):
         assert entry["output_path"].startswith("output/obj_")
     assert (dist / "findings" / "2026-12-08-paths" / "figure.png").is_file()
 
-    local = (str(tmp_path), str(tmp_path.resolve()))
+    local = (str(tmp_path), str(tmp_path.resolve()), "/mnt/ral", "C:\\Users")
     for path in dist.rglob("*"):
         if path.is_file():
             text = path.read_bytes().decode("utf-8", errors="ignore")
             assert not any(prefix in text for prefix in local), path
+
+    a_dir = dist / "results" / _id_of(dist, tree["a"])
+    status = json.loads((a_dir / "status.json").read_text())
+    shown = document["results"][_id_of(dist, tree["a"])]["output_path"]
+    assert status["zip"] == f"{shown}.zip"
+    assert status["dataset_identity"] == f"{shown}/files/dataset_identity.json"
+    assert status["nested"]["paths"] == [f"{shown}/image", "relative/with/slash"]
+    assert status["nested"]["elsewhere"] == "run/output/slacs/x.zip"
+    assert status["nested"]["windows"] == "someone/Workspace/run/fit.zip"
+    assert status["url"] == "https://example.org/a/b"
+    assert status["zip_complete"] is True and status["bytes"] == 123
+    page = (a_dir / "index.html").read_text()
+    assert f"{shown}/files/dataset_identity.json" in page
+    assert "https://example.org/a/b" in page
+
+
+def test_rebuild_rewrites_an_unscrubbed_status_record(tree, results_root, tmp_path):
+    _leaky_status(tree["a"])
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+    path = dist / "site.json"
+    document = json.loads(path.read_text())
+    a_id = _id_of(dist, tree["a"])
+    # As a build before the scrub wrote it: relative output_path, raw status record.
+    for entry in document["results"].values():
+        del entry["scrubbed"]
+    path.write_text(json.dumps(document))
+    copied = dist / "results" / a_id / "status.json"
+    copied.write_bytes(Path(f"{tree['a']}.status.json").read_bytes())
+    page = dist / "results" / a_id / "index.html"
+    page.write_text(page.read_text() + str(tree["a"]))
+
+    report = site(index_dir, dist)
+    assert sorted(report.written) == sorted(document["results"])
+    assert report.kept == []
+    assert str(tmp_path) not in copied.read_text()
+    assert str(tmp_path) not in page.read_text()
+
+    report = site(index_dir, dist)
+    assert report.written == []
 
 
 def test_rebuild_over_an_older_absolute_output_path(tree, results_root, tmp_path):
