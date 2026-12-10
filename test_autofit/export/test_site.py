@@ -9,6 +9,7 @@ import pytest
 
 from autofit.export import SiteHook, site
 from autofit.export.__main__ import main
+from autofit.export.site import slug
 from autofit.results import ResultsIndex
 from autofit.tools.util import write_zip_member
 
@@ -300,3 +301,106 @@ def test_stages_in_run_order(results_root, tmp_path):
     assert header.index("z_first") < header.index("m_second") < header.index("a_third")
     obj = (dist / "objects" / "obj_r" / "index.html").read_text()
     assert obj.index("z_first") < obj.index("m_second") < obj.index("a_third")
+
+
+def _sigma_summary(values):
+    """
+    A ``samples_summary.json`` in the ``to_dict`` shape: ``values`` maps each
+    parameter to ``(median, lower, upper)``.
+    """
+    return {
+        "type": "instance",
+        "class_path": "autofit.non_linear.samples.summary.SamplesSummary",
+        "arguments": {
+            "log_evidence": -100.25,
+            "values_at_sigma_3": {
+                "type": "dict",
+                "arguments": {
+                    name: {"type": "tuple", "values": [lower, upper]}
+                    for name, (_, lower, upper) in values.items()
+                },
+            },
+            "median_pdf_sample": {
+                "type": "instance",
+                "class_path": "autofit.non_linear.samples.sample.Sample",
+                "arguments": {
+                    "log_likelihood": -90.5,
+                    "kwargs": {
+                        "type": "dict",
+                        "arguments": {name: median for name, (median, _, _) in values.items()},
+                    },
+                },
+            },
+            "max_log_likelihood_sample": {
+                "type": "instance",
+                "class_path": "autofit.non_linear.samples.sample.Sample",
+                "arguments": {"log_likelihood": -88.75, "kwargs": {"type": "dict", "arguments": {}}},
+            },
+        },
+    }
+
+
+class _CapHook(SiteHook):
+    gallery_max_parameters = 3
+
+
+def test_stage_fit_gallery(results_root, tmp_path):
+    small = {
+        "galaxies.lens.mass.einstein_radius": (1.41, 1.39, 1.43),
+        "galaxies.lens.mass.slope": (2.05, 1.95, 2.15),
+    }
+    big = {f"galaxies.lens.light.p_{i}": (float(i), i - 0.5, i + 0.5) for i in range(5)}
+    paths = {}
+    for seed, (obj, values) in enumerate(
+        (("obj10", small), ("obj2", big), ("obj1", small)), start=20
+    ):
+        output_path = write_folder(results_root, prefix=obj, name="mass[1]", seed=seed)
+        (output_path / "files" / "samples_summary.json").write_text(
+            json.dumps(_sigma_summary(values))
+        )
+        paths[obj] = output_path
+    # A result with no summary at all.
+    write_folder(results_root, prefix="obj3", name="mass[1]", seed=30)
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist, hook=_CapHook())
+
+    pages = [dist / "stages" / f"{slug('mass[1]')}.html"]
+    assert pages[0].is_file()
+    gallery = pages[0].read_text()
+    rows = gallery.split('<div class="row">')[1:]
+    assert [re.search(r">(obj\d+)</a>", row).group(1) for row in rows] == [
+        "obj1",
+        "obj2",
+        "obj3",
+        "obj10",
+    ]
+    by_obj = {re.search(r">(obj\d+)</a>", row).group(1): row for row in rows}
+    for obj in ("obj1", "obj10"):
+        row = by_obj[obj]
+        assert '<table class="sigma">' in row
+        assert 'title="galaxies.lens.mass.einstein_radius">einstein_radius<' in row
+        assert "1.41" in row and "[1.39, 1.43]" in row
+        assert "[1.95, 2.15]" in row
+        assert "-100.25" in row and "-88.75" in row
+    assert '<table class="sigma">' not in by_obj["obj2"]
+    assert "5 parameters" in by_obj["obj2"]
+    assert f'href="../results/{_id_of(dist, paths["obj2"])}/index.html">model.results' in (
+        by_obj["obj2"]
+    )
+    assert "No samples summary" in by_obj["obj3"]
+
+    stage_slug = pages[0].stem
+    obj_stage = (dist / "objects" / "obj1" / f"{stage_slug}.html").read_text()
+    assert f'href="../../stages/{stage_slug}.html">All objects at this stage' in obj_stage
+    obj_index = (dist / "objects" / "obj1" / "index.html").read_text()
+    assert f'href="../../stages/{stage_slug}.html">all objects' in obj_index
+
+    # A rebuild that keeps every result still renders the tables.
+    report = site(index_dir, dist, hook=_CapHook())
+    assert not report.written
+    assert pages[0].read_text() == gallery
+
+
+def test_default_gallery_cap():
+    assert SiteHook.gallery_max_parameters == 30
