@@ -1,6 +1,7 @@
 from typing import Tuple, Dict, Optional, Union
 
 from autonerves.dictable import from_dict
+from autofit.mapper.model_object import dereference
 from .abstract import AbstractPriorModel
 from autofit.mapper.prior.abstract import Prior
 import numpy as np
@@ -161,7 +162,10 @@ class Array(AbstractPriorModel):
         reference
             A dictionary of references.
         loaded_ids
-            A dictionary of loaded ids.
+            Maps each saved prior id to the prior created for it while the
+            whole model is parsed. Passed on to every element so a prior the
+            array shares with the rest of the model is created once, and the
+            prior order is restored with the rest of the model's priors.
 
         Returns
         -------
@@ -170,9 +174,18 @@ class Array(AbstractPriorModel):
         arguments = d["arguments"]
         shape = from_dict(arguments["shape"])
         array = cls(shape)
+        loaded_ids = {} if loaded_ids is None else loaded_ids
         for key, value in arguments.items():
             if key.startswith("prior"):
-                setattr(array, key, from_dict(value))
+                setattr(
+                    array,
+                    key,
+                    from_dict(
+                        value,
+                        reference=dereference(reference, key),
+                        loaded_ids=loaded_ids,
+                    ),
+                )
 
         return array
 

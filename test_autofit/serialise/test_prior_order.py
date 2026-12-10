@@ -47,10 +47,41 @@ def make_compound_model():
     return model
 
 
+def make_array_model():
+    return af.Collection(
+        array=af.Array(
+            shape=(3,), prior=af.UniformPrior(lower_limit=0.0, upper_limit=1.0)
+        )
+    )
+
+
+def make_shared_array_model():
+    """
+    An array shares one prior with a model and has an element replaced after
+    the model is built.
+    """
+    shared = af.UniformPrior(lower_limit=0.0, upper_limit=1.0)
+    model = af.Collection(
+        g=af.Model(af.ex.Gaussian),
+        array=af.Array(
+            shape=(3,), prior=af.UniformPrior(lower_limit=0.0, upper_limit=1.0)
+        ),
+    )
+    model.g.centre = shared
+    model.array[0] = shared
+    model.array[2] = af.UniformPrior(lower_limit=0.0, upper_limit=2.0)
+    return model
+
+
 @pytest.fixture(
     name="model",
-    params=[make_replaced_prior_model, make_compound_model],
-    ids=["replaced_prior", "compound"],
+    params=[
+        make_replaced_prior_model,
+        make_compound_model,
+        make_array_model,
+        make_shared_array_model,
+    ],
+    ids=["replaced_prior", "compound", "array", "shared_array"],
 )
 def make_model(request):
     return request.param()
@@ -120,3 +151,24 @@ def test_reloaded_prior_ids_stay_unique():
     assert len(set(ids)) == len(ids)
     for prior in first.priors_ordered_by_id:
         assert prior.message.id_ == prior.id
+
+
+def test_array_in_collection_is_kept():
+    loaded = reload(make_array_model())
+
+    assert isinstance(loaded.array, af.Array)
+    assert loaded.prior_count == 3
+    assert loaded.array.shape == (3,)
+
+
+def test_prior_shared_with_array_stays_shared():
+    model = make_shared_array_model()
+    loaded = reload(model)
+
+    assert loaded.prior_count == model.prior_count
+    assert loaded.array[0] is loaded.g.centre
+
+    instance = loaded.instance_from_vector(
+        list(range(1, loaded.prior_count + 1))
+    )
+    assert instance.array[0] == instance.g.centre

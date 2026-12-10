@@ -160,6 +160,7 @@ for type_ in (
     "compound",
     "modified",
     "Constant",
+    "array",
 ):
     register_parser(type_, ModelObject.from_dict)
 
