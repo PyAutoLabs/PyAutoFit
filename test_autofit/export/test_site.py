@@ -91,7 +91,8 @@ def _id_of(dist, output_path):
     return next(
         key
         for key, entry in _ids(dist).items()
-        if entry["output_path"] == str(output_path)
+        if not Path(entry["output_path"]).is_absolute()
+        and Path(output_path).as_posix().endswith("/" + entry["output_path"])
     )
 
 
@@ -106,21 +107,59 @@ def test_site_json_records_index_folder_name(tree, results_root, tmp_path):
     assert str(tmp_path) not in document["index_dir"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="site.json results[*].output_path and each result page's output_path row "
-    "still carry the absolute output folder (follow-up to PyAutoFit#1843)",
-)
 def test_no_local_path_reaches_the_site(tree, results_root, tmp_path):
     index_dir = _index(results_root, tmp_path)
+    findings = tmp_path / "wiki" / "project" / "findings"
+    findings.mkdir(parents=True)
+    (tmp_path / "figure.png").write_bytes(b"\x89PNG figure")
+    (findings / "2026-12-08-paths.md").write_text(
+        "---\n"
+        "date: 2026-12-08\n"
+        "claim: Figures named by absolute paths.\n"
+        "status: confirmed\n"
+        "drafted_by: human\n"
+        "confirmed: 2026-12-09\n"
+        "evidence:\n"
+        f"- figure: {tmp_path / 'figure.png'}\n"
+        f"- figure: {tmp_path / 'missing.png'}\n"
+        "---\n"
+        "Body.\n"
+    )
     dist = tmp_path / "site"
-    site(index_dir, dist, title="Witness")
+    report = site(index_dir, dist, title="Witness", findings=findings)
+    assert report.findings == 1 and report.problems == []
+
+    document = json.loads((dist / "site.json").read_text())
+    for entry in document["results"].values():
+        assert not Path(entry["output_path"]).is_absolute()
+        assert entry["output_path"].startswith("output/obj_")
+    assert (dist / "findings" / "2026-12-08-paths" / "figure.png").is_file()
 
     local = (str(tmp_path), str(tmp_path.resolve()))
     for path in dist.rglob("*"):
         if path.is_file():
             text = path.read_bytes().decode("utf-8", errors="ignore")
             assert not any(prefix in text for prefix in local), path
+
+
+def test_rebuild_over_an_older_absolute_output_path(tree, results_root, tmp_path):
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+    path = dist / "site.json"
+    document = json.loads(path.read_text())
+    a_id = _id_of(dist, tree["a"])
+    # As an older build wrote it: the absolute folder, on the page too.
+    document["results"][a_id]["output_path"] = str(tree["a"])
+    path.write_text(json.dumps(document))
+    page = dist / "results" / a_id / "index.html"
+    page.write_text(page.read_text() + str(tree["a"]))
+
+    report = site(index_dir, dist)
+    assert report.written == [a_id]
+    assert str(tmp_path) not in page.read_text()
+    assert _id_of(dist, tree["a"]) == a_id
+    assert sorted(report.kept) == sorted(set(document["results"]) - {a_id})
 
 
 def test_witness(tree, results_root, tmp_path):

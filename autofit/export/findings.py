@@ -121,7 +121,11 @@ def parse_finding(path: Path) -> Finding:
     """
     try:
         text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exception:
+    except OSError as exception:
+        # strerror, not str(): the latter names the absolute path, and problems are
+        # shown on the published timeline.
+        raise FindingError(f"unreadable: {exception.strerror or type(exception).__name__}")
+    except UnicodeDecodeError as exception:
         raise FindingError(f"unreadable: {exception}")
     header_text, body = _split(text)
     try:
