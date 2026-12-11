@@ -429,8 +429,7 @@ class NonLinearSearch(
             search_internal, fitness = self._fit(model=model, analysis=analysis)
         finally:
             self._fit_pools = None
-            # Never left on the search if the backend did not take it over.
-            self.__dict__.pop("_preflight_fitness", None)
+            self.__dict__.pop("_preflight_fitness", None)  # if `_fit` did not take it
 
         if hasattr(fitness, "shutdown_quick_update"):
             fitness.shutdown_quick_update()
