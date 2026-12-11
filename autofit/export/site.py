@@ -175,24 +175,32 @@ class SiteHook:
 
     def stage_of(self, record: ResultRecord) -> str:
         """
-        The pipeline stage a result belongs to: by default the search's ``name``.
+        The pipeline stage a result belongs to: by default the first ``/`` segment of
+        the search's ``name``, so the cells of a grid search (named
+        ``<grid>/<grid id>/<cell>``) sit at their grid's stage.
         """
-        return record.name or Path(record.output_path).parent.name
+        if record.name:
+            return record.name.split("/")[0] or record.name
+        return Path(record.output_path).parent.name
 
     def variant_of(self, record: ResultRecord) -> str:
         """
         What tells apart fits of one stage of one object: by default the
-        ``path_prefix`` without the object's own segment.
+        ``path_prefix`` without the object's own segment, then the rest of a nested
+        ``name`` (a grid search's cell).
         """
         obj = self.object_of(record)
-        parts = [
-            part
-            for part in PurePosixPath(record.path_prefix or "").parts
-            if part != obj
-        ]
         if record.path_prefix == obj:
-            return ""
-        return "/".join(parts)
+            parts = []
+        else:
+            parts = [
+                part
+                for part in PurePosixPath(record.path_prefix or "").parts
+                if part != obj
+            ]
+        if record.name and "/" in record.name:
+            parts += record.name.split("/")[1:]
+        return "/".join(part for part in parts if part)
 
     def stage_order(self, stages: Sequence[str]) -> List[str]:
         """

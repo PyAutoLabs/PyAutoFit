@@ -619,3 +619,89 @@ def test_rebuild_rewrites_results_scrubbed_before_text(results_root, tmp_path):
 
     report = site(index_dir, dist)
     assert report.written == []
+
+
+def _record(**kwargs):
+    from autofit.results.record import ResultRecord
+
+    kwargs.setdefault("root", "/r/output")
+    kwargs.setdefault("state", "completed")
+    return ResultRecord(**kwargs)
+
+
+def test_grid_cells_group_under_their_grid_stage():
+    hook = SiteHook()
+    cell = _record(
+        output_path="/r/output/obj/subhalo[1]_[grid]/038d/cell_a/aaaa",
+        name="subhalo[1]_[grid]/038d/cell_a",
+        unique_tag="obj",
+        path_prefix="obj",
+    )
+    assert hook.stage_of(cell) == "subhalo[1]_[grid]"
+    assert hook.variant_of(cell) == "038d/cell_a"
+
+    prefixed = _record(
+        output_path="/r/output/obj/fixed/subhalo[1]_[grid]/038d/cell_a/aaaa",
+        name="subhalo[1]_[grid]/038d/cell_a",
+        unique_tag="obj",
+        path_prefix="obj/fixed",
+    )
+    assert hook.variant_of(prefixed) == "fixed/038d/cell_a"
+
+    parent = _record(
+        output_path="/r/output/obj/subhalo[1]_[grid]/038d",
+        name="subhalo[1]_[grid]",
+        unique_tag="obj",
+        path_prefix="obj",
+    )
+    assert hook.stage_of(parent) == "subhalo[1]_[grid]"
+    assert hook.variant_of(parent) == ""
+
+
+def test_flat_name_stage_and_variant_unchanged():
+    hook = SiteHook()
+    flat = _record(
+        output_path="/r/output/obj/fixed/stage_1/aaaa",
+        name="stage_1",
+        unique_tag="obj",
+        path_prefix="obj/fixed",
+    )
+    assert hook.stage_of(flat) == "stage_1"
+    assert hook.variant_of(flat) == "fixed"
+    bare = _record(output_path="/r/output/obj/stage_1/aaaa", unique_tag="obj")
+    assert hook.stage_of(bare) == "stage_1"
+    assert hook.variant_of(bare) == ""
+
+
+def test_grid_search_builds_one_stage_page(results_root, tmp_path):
+    grid = "subhalo[1]_[grid]"
+    parent = write_folder(results_root, prefix="obj_g", name=grid, seed=31)
+    write_status(parent, "completed", updated="2026-01-02T00:00:00+00:00")
+    cells = []
+    for i in range(4):
+        cell = write_folder(
+            results_root, prefix="obj_g", name=f"{grid}/{parent.name}/cell_{i}", seed=40 + i
+        )
+        write_status(cell, "completed", updated=f"2026-01-01T0{i}:00:00+00:00")
+        cells.append(cell)
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+
+    documents = _ids(dist)
+    assert len(documents) == 5
+    assert {entry["stage"] for entry in documents.values()} == {grid}
+    assert sorted(entry["variant"] for entry in documents.values()) == [""] + [
+        f"{parent.name}/cell_{i}" for i in range(4)
+    ]
+    assert [path.name for path in (dist / "stages").iterdir()] == [f"{slug(grid)}.html"]
+    assert sorted(path.name for path in (dist / "objects" / "obj_g").iterdir()) == sorted(
+        ["index.html", f"{slug(grid)}.html"]
+    )
+    # The gallery shows one row per object: its latest finished result, the parent.
+    gallery = (dist / "stages" / f"{slug(grid)}.html").read_text()
+    assert gallery.count("../objects/obj_g/") == 1
+    assert f"../results/{_id_of(dist, parent)}/index.html" in gallery
+    stage_page = (dist / "objects" / "obj_g" / f"{slug(grid)}.html").read_text()
+    for cell in cells:
+        assert f"../../results/{_id_of(dist, cell)}/index.html" in stage_page
