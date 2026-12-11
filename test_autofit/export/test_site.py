@@ -536,3 +536,86 @@ def test_stage_fit_gallery(results_root, tmp_path):
 
 def test_default_gallery_cap():
     assert SiteHook.gallery_max_parameters == 30
+
+
+def _superseded_pair(results_root):
+    """
+    Two fits of one key: the older is superseded, and the index's reason for it names
+    the newer one's absolute folder.
+    """
+    old = write_folder(results_root, prefix="obj_s", name="stage_1", seed=21)
+    write_status(old, "completed", updated="2026-01-01T00:00:00+00:00")
+    new = write_folder(results_root, prefix="obj_s", name="stage_1", seed=22)
+    write_status(new, "completed", updated="2026-01-02T00:00:00+00:00")
+    return old, new
+
+
+def test_superseded_reason_shows_no_absolute_path(results_root, tmp_path):
+    old, new = _superseded_pair(results_root)
+    index_dir = _index(results_root, tmp_path)
+    reasons = [r.reason for r in ResultsIndex(results_root, index_dir=index_dir).records()]
+    assert any(reason and str(new) in reason for reason in reasons)
+
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+
+    entry = _ids(dist)[_id_of(dist, old)]
+    shown_new = _ids(dist)[_id_of(dist, new)]["output_path"]
+    assert entry["state"] == "superseded"
+    assert entry["reason"] == f"a later result of the same key: {shown_new}"
+    assert shown_new.startswith("output/")
+    for path in dist.rglob("*"):
+        if path.is_file():
+            text = path.read_bytes().decode("utf-8", errors="ignore")
+            assert str(tmp_path) not in text, path
+            assert str(tmp_path.resolve()) not in text, path
+    page = (dist / "results" / _id_of(dist, old) / "index.html").read_text()
+    assert shown_new in page
+
+    # The index itself keeps the absolute path.
+    reasons = [r.reason for r in ResultsIndex(results_root, index_dir=index_dir).records()]
+    assert any(reason and str(new) in reason for reason in reasons)
+
+
+def test_scrub_text():
+    from autofit.export.site import _scrub_text
+
+    root = "/data/run/output"
+    assert _scrub_text(None, root) is None
+    assert _scrub_text("", root) == ""
+    assert _scrub_text("see https://example.org/a/b", root) == "see https://example.org/a/b"
+    assert _scrub_text("file:///c/d and rel/a/b", root) == "file:///c/d and rel/a/b"
+    assert _scrub_text("a / b and 1/2", root) == "a / b and 1/2"
+    assert (
+        _scrub_text(
+            "a: /data/run/output/x/y, then (/elsewhere/p/q/r/s/t). 'C:\\Users\\J\\w\\fit.zip'",
+            root,
+        )
+        == "a: output/x/y, then (q/r/s/t). 'Users/J/w/fit.zip'"
+    )
+    assert _scrub_text("/data/run/output/x.", root) == "output/x."
+    assert _scrub_text("key:/data/run/output/x", root) == "key:output/x"
+
+
+def test_rebuild_rewrites_results_scrubbed_before_text(results_root, tmp_path):
+    old, new = _superseded_pair(results_root)
+    index_dir = _index(results_root, tmp_path)
+    dist = tmp_path / "site"
+    site(index_dir, dist)
+    path = dist / "site.json"
+    document = json.loads(path.read_text())
+    old_id = _id_of(dist, old)
+    # As a build with marker 1 wrote it: the reason's absolute path on the page.
+    for entry in document["results"].values():
+        entry["scrubbed"] = 1
+    path.write_text(json.dumps(document))
+    page = dist / "results" / old_id / "index.html"
+    page.write_text(page.read_text() + str(new))
+
+    report = site(index_dir, dist)
+    assert sorted(report.written) == sorted(document["results"])
+    assert report.kept == []
+    assert str(tmp_path) not in page.read_text()
+
+    report = site(index_dir, dist)
+    assert report.written == []
