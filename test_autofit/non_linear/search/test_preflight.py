@@ -379,3 +379,84 @@ def test_preflight_still_rejects_an_untraceable_likelihood_of_a_jitted_search():
         preflight.trace_preflight(
             af.DynestyStatic(use_jax_jit=True), NumpyCastAnalysis(), _model()
         )
+
+
+# The preflight traces the search's real `Fitness`, at the shapes the backend calls it
+# with, and the backend takes that `Fitness` over, so its first call compiles without
+# tracing the likelihood again (PyAutoFit#1852).
+
+
+class CountingTraceAnalysis(TraceableAnalysis):
+    def __init__(self):
+        super().__init__()
+        self.trace_count = 0
+
+    def log_likelihood_function(self, instance):
+        self.trace_count += 1
+        return super().log_likelihood_function(instance)
+
+
+def test_preflight_trace_is_reused_by_the_backends_first_batch(monkeypatch):
+    monkeypatch.delenv("PYAUTO_TEST_MODE", raising=False)
+    search = af.Nautilus(n_batch=16)
+    analysis = CountingTraceAnalysis()
+    model = _model()
+
+    preflight.trace_preflight(search, analysis, model)
+    assert analysis.trace_count == 1
+
+    fitness = preflight.take_preflight_fitness(search, analysis, model)
+    assert fitness is not None
+    assert "_preflight_fitness" not in search.__dict__
+
+    batch = np.tile(np.asarray(model.physical_values_from_prior_medians), (16, 1))
+    fitness.call_wrap(batch)
+
+    # Lowered and compiled from the preflight's trace: the likelihood body never ran again.
+    assert analysis.trace_count == 1
+
+
+def test_preflight_fitness_is_only_taken_for_its_own_fit():
+    search = af.Nautilus()
+    analysis = CountingTraceAnalysis()
+    model = _model()
+
+    preflight.trace_preflight(search, analysis, model)
+
+    assert preflight.take_preflight_fitness(search, analysis, _model()) is None
+    # Taking it removes it, whether or not it matched.
+    assert preflight.take_preflight_fitness(search, analysis, model) is None
+
+
+def test_fit_traces_the_likelihood_once(monkeypatch, tmp_path):
+    """
+    End to end: a short JAX Nautilus fit traces its likelihood once — the preflight's
+    trace, reused by the first batch — where it used to trace it three times (preflight,
+    first batch, summary timing).
+    """
+    pytest.importorskip("nautilus")
+    monkeypatch.delenv("PYAUTO_TEST_MODE", raising=False)
+
+    analysis = af.ex.Analysis(
+        data=np.ones(20), noise_map=np.ones(20) * 0.1, use_jax=True
+    )
+    traces = []
+    original = type(analysis).log_likelihood_function
+
+    def counting(self, instance, **kwargs):
+        traces.append(True)
+        return original(self, instance=instance, **kwargs)
+
+    monkeypatch.setattr(type(analysis), "log_likelihood_function", counting)
+
+    search = af.Nautilus(
+        name="trace_once",
+        path_prefix=str(tmp_path),
+        n_live=20,
+        n_batch=10,
+        n_like_max=100,
+    )
+    search.fit(model=af.Model(af.ex.Gaussian), analysis=analysis)
+
+    assert len(traces) == 1
+    assert "_preflight_fitness" not in search.__dict__
