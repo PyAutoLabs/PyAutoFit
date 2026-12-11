@@ -716,6 +716,11 @@ class Fitness:
 
         figure_of_merit = self._call(parameters)
 
+        if self._is_jax:
+            # The input shape the jitted objective now holds a compiled program for, so
+            # `time_figure_of_merit` can time the likelihood without a new compile.
+            self._compiled_width = parameters.shape[0] if self.batched else 0
+
         if self._is_jax and not self.batched:
             figure_of_merit = float(figure_of_merit)
 
@@ -727,6 +732,64 @@ class Fitness:
         self._record(parameters=parameters, figure_of_merit=figure_of_merit)
 
         return figure_of_merit
+
+    def time_figure_of_merit(self, parameters) -> Optional[float]:
+        """
+        The seconds one likelihood evaluation takes, measured at ``parameters`` for the
+        search summary, without compiling anything new on JAX.
+
+        Whichever branch times it, the bookkeeping of `call_wrap` (fallback rescue, quick
+        update, history) runs once for ``parameters``, as for any other call, so the search
+        sees the same side effects as before.
+
+        - **numpy**, or a `Fitness` that stores its history (whose history the search may
+          turn into samples): one `call_wrap`, timed, as before.
+        - **JAX, scalar objective**: one `call_wrap`, timed, if the search has already
+          called the scalar objective (so its one input shape is compiled).
+        - **JAX, batched objective**: ``parameters`` is tiled to the batch width the
+          search last called with, the already-compiled batched objective is called once
+          and the time is divided by the width. A batch of one would be a new input shape,
+          so a full retrace and XLA compile of the likelihood, and the compile would be
+          timed as the "evaluation" (PyAutoFit#1852).
+
+        Returns `None` on JAX when the objective has not been compiled by a search call
+        (e.g. a device-loop search that drives the objectives directly): timing it would
+        compile it, so the caller should fall back to the sampler's own timing.
+        """
+        if not self._is_jax or self.store_history:
+            start = time.time()
+            figure_of_merit = self.call_wrap(parameters)
+            # account for asynchronous JAX calls
+            np.array(figure_of_merit)
+            return time.time() - start
+
+        width = self.__dict__.get("_compiled_width")
+
+        if width is None:
+            return None
+
+        if not self.batched:
+            start = time.time()
+            self.call_wrap(parameters)
+            return time.time() - start
+
+        import jax
+
+        row = np.asarray(parameters, dtype=float).reshape(1, -1)
+        batch = np.tile(row, (width, 1))
+
+        start = time.time()
+        figure_of_merit = jax.block_until_ready(self._call(batch))
+        seconds = time.time() - start
+
+        figure_of_merit = figure_of_merit[:1]
+
+        if self._fallback_analysis() is not None:
+            figure_of_merit = self._rescue(parameters=row, figure_of_merit=figure_of_merit)
+
+        self._record(parameters=row, figure_of_merit=figure_of_merit)
+
+        return seconds / width
 
     def call_wrap_value_and_grad(self, parameters):
         """
@@ -1195,8 +1258,9 @@ class Fitness:
         state = self.__dict__.copy()
         # Strip JAX-compiled callables: jax.jit / jax.vmap / jax.grad return
         # functions tied to C++ XLA state that can't roundtrip through pickle.
-        # The objective cache and `_grad` are rebuilt lazily on first use after unpickle.
-        for attr in ("_call", "_objectives", "_jit", "_vmap", "_grad"):
+        # The objective cache and `_grad` are rebuilt lazily on first use after unpickle,
+        # so nothing is compiled any more (`_compiled_width`).
+        for attr in ("_call", "_objectives", "_jit", "_vmap", "_grad", "_compiled_width"):
             state.pop(attr, None)
         # The fallback `Fitness` holds compiled objectives too, and the fallback analysis is
         # asked for again after unpickling (in each worker, or after a resume).
