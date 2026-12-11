@@ -56,6 +56,7 @@ How results map onto objects and stages is a ``SiteHook``: the defaults read the
 search's ``unique_tag`` / ``name``; a library built on PyAutoFit (e.g. a pipeline with
 a fixed stage order, or extra per-object pages) passes its own.
 """
+import dataclasses
 import hashlib
 import importlib
 import json
@@ -174,24 +175,32 @@ class SiteHook:
 
     def stage_of(self, record: ResultRecord) -> str:
         """
-        The pipeline stage a result belongs to: by default the search's ``name``.
+        The pipeline stage a result belongs to: by default the first ``/`` segment of
+        the search's ``name``, so the cells of a grid search (named
+        ``<grid>/<grid id>/<cell>``) sit at their grid's stage.
         """
-        return record.name or Path(record.output_path).parent.name
+        if record.name:
+            return record.name.split("/")[0] or record.name
+        return Path(record.output_path).parent.name
 
     def variant_of(self, record: ResultRecord) -> str:
         """
         What tells apart fits of one stage of one object: by default the
-        ``path_prefix`` without the object's own segment.
+        ``path_prefix`` without the object's own segment, then the rest of a nested
+        ``name`` (a grid search's cell).
         """
         obj = self.object_of(record)
-        parts = [
-            part
-            for part in PurePosixPath(record.path_prefix or "").parts
-            if part != obj
-        ]
         if record.path_prefix == obj:
-            return ""
-        return "/".join(parts)
+            parts = []
+        else:
+            parts = [
+                part
+                for part in PurePosixPath(record.path_prefix or "").parts
+                if part != obj
+            ]
+        if record.name and "/" in record.name:
+            parts += record.name.split("/")[1:]
+        return "/".join(part for part in parts if part)
 
     def stage_order(self, stages: Sequence[str]) -> List[str]:
         """
@@ -320,8 +329,9 @@ def _image_name(name: str) -> str:
     return f"{slug(stem)}.png"
 
 
-_SCRUBBED = 1
-"""The path-scrubbing version a kept result must have been written with."""
+_SCRUBBED = 2
+"""The path-scrubbing version a kept result must have been written with (2: paths
+inside free text, such as a superseded result's reason, are scrubbed too)."""
 
 
 def _sources(record: ResultRecord) -> Dict[str, Callable[[], bytes]]:
@@ -402,6 +412,48 @@ def _scrub_paths(value, record: ResultRecord):
     if isinstance(value, str) and _is_absolute_path(value):
         return _shown(value, record.root)
     return value
+
+
+_TEXT_PATH = re.compile(
+    r"""(?:^|(?<=[\s('":]))(?:/[^\s/]|[A-Za-z]:[\\/])\S*"""
+)
+"""An absolute path inside free text: a POSIX path (``/`` then neither ``/`` nor
+whitespace, so a URL's ``//`` never matches) or a Windows drive path, at the start or
+after whitespace, ``(``, a quote or ``:``."""
+
+_TRAILING = ".,;:!?)'\""
+"""Punctuation that ends a sentence, not a path: kept, but not shortened."""
+
+
+def _scrub_text(text: Optional[str], root) -> Optional[str]:
+    """
+    ``text`` with every absolute path inside it shown as ``_shown`` shows it (relative
+    to ``root``, else its last parts). URLs and relative paths are left alone, and
+    trailing punctuation stays outside the shortened path.
+    """
+    if not text:
+        return text
+
+    def shorten(match) -> str:
+        token = match.group(0)
+        path = token.rstrip(_TRAILING)
+        if not _is_absolute_path(path):
+            return token
+        shown = _shown(path, root)
+        return f"{shown}{token[len(path):]}" if shown else token
+
+    return _TEXT_PATH.sub(shorten, text)
+
+
+def _for_site(record: ResultRecord) -> ResultRecord:
+    """
+    A copy of ``record`` as the site shows it: its free text scrubbed of absolute
+    paths. The index's own record is never changed.
+    """
+    reason = _scrub_text(record.reason, record.root)
+    if reason == record.reason:
+        return record
+    return dataclasses.replace(record, reason=reason)
 
 
 def _scrubbed_status(status: Path, record: ResultRecord) -> bytes:
@@ -672,7 +724,10 @@ def site(
     dist = Path(dist)
     index = _load_index(index_dir)
     hook = load_hook(hook)
-    records = index.records()
+    # Every page, site.json and the completeness check read these copies, so no
+    # absolute path inside a record's text (a superseded result's reason names the
+    # result that replaced it) reaches the site.
+    records = [_for_site(record) for record in index.records()]
 
     completeness = None
     if library is not None:
