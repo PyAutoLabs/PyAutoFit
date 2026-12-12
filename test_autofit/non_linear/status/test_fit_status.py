@@ -166,7 +166,11 @@ def test_cadence_writes_while_running(tmp_path):
     assert _writer(search).read()["state"] == "running"
 
 
-def test_update_takes_progress_and_a_signal_flushes_the_checkpoint():
+def test_update_takes_progress_and_a_signal_flushes_the_checkpoint(monkeypatch):
+    # The history event and the document's "updated" stamp are separate one-second
+    # clock reads; pin the clock so a second boundary between them cannot fail the test.
+    monkeypatch.setattr(record, "_now", lambda: "2026-01-01T00:00:00Z")
+
     saved = []
 
     class ResumeState:
