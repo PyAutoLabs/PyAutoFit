@@ -23,7 +23,11 @@ analysis is JAX (``Analysis.is_jax``):
   ``np.asarray`` or ``float()`` on a parameter-dependent value, a Python ``if`` on an
   array) fails here, naming the search and chaining the original tracer error, instead
   of deep inside the backend after its state exists. It is a **trace check, not a
-  validity certificate**: a likelihood that traces can still return NaN.
+  validity certificate**: a likelihood that traces can still return NaN. The trace is
+  not thrown away: it is made on the search's real ``Fitness``, through its jitted
+  objectives and at the batch width the backend calls them with, and the backend takes
+  that ``Fitness`` over (``take_preflight_fitness``), so its first call lowers and
+  compiles from this trace instead of tracing the likelihood again (PyAutoFit#1852).
 - the optional numerical probe (``PYAUTO_JAX_PREFLIGHT_PROBE=1``, off by default):
   evaluate the scalar objective once, eagerly, at the prior medians and warn when it
   returns the search's invalid value. It executes the likelihood, so it is never on by
@@ -42,6 +46,8 @@ import os
 import warnings
 from dataclasses import dataclass, field
 from typing import Optional
+
+import numpy as np
 
 from autofit import exc
 from autofit.non_linear.objective import (
@@ -227,25 +233,6 @@ def preflight_kinds(search, analysis=None) -> tuple:
     ).kinds
 
 
-def _preflight_fitness(search, analysis, model, settings: ExecutionSettings):
-    """
-    A throwaway ``Fitness`` built from the search's resolved execution settings, without
-    paths (so no resume sanity check evaluates the likelihood) and without quick
-    updates.
-    """
-    return search.make_fitness(
-        analysis=analysis,
-        model=model,
-        **{
-            **settings.fitness_overrides,
-            "paths": None,
-            "iterations_per_quick_update": None,
-            "background_quick_update": False,
-            "live_visual_update": False,
-        },
-    )
-
-
 def trace_preflight(search, analysis, model):
     """
     Trace the objective kind(s) the search resolves for ``analysis``
@@ -268,15 +255,30 @@ def trace_preflight(search, analysis, model):
 
     settings = search.execution_settings(analysis)
 
-    fitness = _preflight_fitness(search, analysis, model, settings)
+    # The search's real `Fitness`, built exactly as `SearchExecutionMixin._run_bridge`
+    # builds it, which takes it over (`take_preflight_fitness`). Tracing its jitted
+    # objectives at the shapes the backend calls them with fills JAX's trace cache, so
+    # the backend's first call lowers and compiles without tracing the likelihood again.
+    fitness = search.make_fitness(
+        analysis=analysis, model=model, **settings.fitness_overrides
+    )
 
-    vector = jnp.asarray(model.physical_values_from_prior_medians)
+    # The dtype and container `Fitness.call_wrap` hands the objective, so the trace is
+    # keyed on the same abstract input as the backend's first call.
+    vector = np.asarray(model.physical_values_from_prior_medians, dtype=float)
+    batch = np.tile(vector, (fitness.batch_size or 1, 1))
 
     for kind in settings.kinds:
         if kind == SCALAR and not settings.compile:
             continue
-        objective = fitness.objective(kind, compile=False)
-        argument = vector[None, :] if kind in (BATCHED, BATCHED_VALUE_AND_GRAD) else vector
+        if settings.compile:
+            objective = fitness.objective(kind)
+            # The raw `jax.jit`, so the compile log of `log_on_first_compile` stays with
+            # the backend's first call, where the lowering and compile happen.
+            objective = getattr(objective, "__wrapped__", objective)
+        else:
+            objective = fitness.objective(kind, compile=False)
+        argument = batch if kind in (BATCHED, BATCHED_VALUE_AND_GRAD) else vector
         try:
             jax.eval_shape(objective, argument)
         except Exception as error:
@@ -292,7 +294,23 @@ def trace_preflight(search, analysis, model):
             ) from error
 
     if _env_flag(PROBE_ENV, default=False):
-        numerical_probe(search, fitness, vector)
+        numerical_probe(search, fitness, jnp.asarray(vector))
+
+    search._preflight_fitness = fitness
+
+
+def take_preflight_fitness(search, analysis, model):
+    """
+    The `Fitness` ``trace_preflight`` built and traced for this fit, removed from
+    ``search``, or `None` when there is none for this ``analysis`` and ``model`` (a numpy
+    analysis, ``PYAUTO_JAX_PREFLIGHT=0``, or a backend reached without the gates).
+    """
+    fitness = search.__dict__.pop("_preflight_fitness", None)
+
+    if fitness is None or fitness.analysis is not analysis or fitness.model is not model:
+        return None
+
+    return fitness
 
 
 def numerical_probe(search, fitness, vector) -> float:

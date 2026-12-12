@@ -89,11 +89,18 @@ class SearchExecutionMixin:
         # any `Fitness` or backend state exists (`fit` has already run it).
         cap.check_jax_required(self, analysis)
 
-        fitness = self.make_fitness(
-            analysis=analysis,
-            model=model,
-            **self.execution_settings(analysis).fitness_overrides,
-        )
+        from autofit.non_linear.search.preflight import take_preflight_fitness
+
+        # The `Fitness` the JAX trace preflight already traced, if any: its jitted
+        # objectives then compile without tracing the likelihood a second time.
+        fitness = take_preflight_fitness(self, analysis, model)
+
+        if fitness is None:
+            fitness = self.make_fitness(
+                analysis=analysis,
+                model=model,
+                **self.execution_settings(analysis).fitness_overrides,
+            )
 
         pools = self._pools(analysis)
         # Every `pools(...)` pool then warms this fitness up before it forks

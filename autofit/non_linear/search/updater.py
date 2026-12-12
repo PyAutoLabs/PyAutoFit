@@ -4,7 +4,6 @@ import logging
 import time
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-import numpy as np
 import psutil
 
 from autonerves import conf
@@ -376,13 +375,12 @@ class SearchUpdater:
         try:
             parameters = samples.max_log_likelihood(as_instance=False)
 
-            start = time.time()
-            figure_of_merit = fitness.call_wrap(parameters)
+            # Timed on the objective the search already compiled: a JAX likelihood is
+            # never retraced or recompiled just to be timed (PyAutoFit#1852).
+            log_likelihood_function_time = fitness.time_figure_of_merit(parameters)
 
-            # account for asynchronous JAX calls
-            np.array(figure_of_merit)
-
-            log_likelihood_function_time = time.time() - start
+            if log_likelihood_function_time is None:
+                log_likelihood_function_time = self._sampler_time_per_sample(samples)
 
             self._paths.save_summary(
                 samples=samples,
@@ -392,3 +390,14 @@ class SearchUpdater:
             )
         except exc.FitException:
             pass
+
+    @staticmethod
+    def _sampler_time_per_sample(samples: Samples) -> Optional[float]:
+        """
+        The search's own wall time per sample, the summary's likelihood timing when the
+        objective has not been compiled at a shape `Fitness.time_figure_of_merit` can reuse.
+        `None` when the samples carry no time.
+        """
+        if samples.time is None or not samples.total_samples:
+            return None
+        return float(samples.time) / samples.total_samples
