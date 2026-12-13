@@ -15,7 +15,11 @@ import numpy as np
 
 from autonerves import conf
 from autonerves.test_mode import is_test_mode
-from autofit.mapper.identifier import Identifier, IdentifierField
+from autofit.mapper.identifier import (
+    CUSTOM_IDENTIFIER_FILE,
+    Identifier,
+    IdentifierField,
+)
 from autofit.non_linear.samples.summary import SamplesSummary
 
 from autofit.text import text_util
@@ -454,10 +458,17 @@ class AbstractPaths(ABC):
     def save_identifier(self):
         """
         Write ``.identifier``, the description the identifier is the md5 of, so the
-        aggregator can recover it (``SearchOutput.persisted_identifier``). A custom
-        ``identifier=`` string has no description, so nothing is written for it and
-        readers fall back as for an output without the file.
+        aggregator can recover it (``SearchOutput.persisted_identifier``).
+
+        A custom ``identifier=`` string has no description: the literal string is
+        written to ``.custom_identifier`` instead, and readers prefer it, so two
+        outputs with different custom identifiers but the same search, model and
+        tags keep distinct ids when scraped.
         """
+        if self.__custom_identifier is not None:
+            with open_(self.output_path / CUSTOM_IDENTIFIER_FILE, "w+") as f:
+                f.write(str(self.__custom_identifier))
+            return
         if not isinstance(self._identifier, Identifier):
             return
         with open_(self.output_path / ".identifier", "w+") as f:

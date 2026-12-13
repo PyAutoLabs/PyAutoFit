@@ -729,7 +729,8 @@ def test__database__untagged_row_holding_a_fit__refused_for_tagged_analysis(sess
 def test__custom_identifier__fit_completes_save_all(tag, monkeypatch):
     """
     ``save_identifier`` expected an ``Identifier``; a custom ``identifier=`` string
-    failed in ``save_all``. It has no description, so no ``.identifier`` is written.
+    failed in ``save_all``. It has no description, so no ``.identifier`` is written;
+    the literal string is recorded in ``.custom_identifier`` instead.
     """
     monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
     search = af.DynestyStatic(name="custom_identifier_fit")
@@ -740,3 +741,64 @@ def test__custom_identifier__fit_completes_save_all(tag, monkeypatch):
 
     assert search.paths.is_complete
     assert not (Path(search.paths.output_path) / ".identifier").exists()
+    import zipfile
+
+    with zipfile.ZipFile(search.paths._zip_path) as f:
+        assert ".identifier" not in f.namelist()
+        assert f.read(".custom_identifier").decode() == f"custom_{tag}"
+
+
+def test__custom_identifiers__same_search_and_model__scrape_to_two_rows(
+    session, monkeypatch
+):
+    """
+    Two custom ``identifier=`` strings with the same search, model and tags: each
+    output keeps its literal identifier (``.custom_identifier``), so the aggregator
+    and the scraper give two outputs and two rows, not one shared fallback hash.
+    """
+    from autofit.aggregator.aggregator import Aggregator
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    outputs = []
+    for identifier in ("custom_scrape_one", "custom_scrape_two"):
+        search = af.DynestyStatic(name="custom_scrape")
+        search.paths = af.DirectoryPaths(
+            name="custom_scrape", path_prefix="custom_scrape", identifier=identifier
+        )
+        search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis())
+        outputs.append(Path(search.paths.output_path))
+
+    root = outputs[0].parent
+    ids = sorted(output.id for output in Aggregator.from_directory(root))
+    assert ids == ["custom_scrape_one", "custom_scrape_two"]
+
+    Scraper(root, session).scrape()
+    session.flush()
+    assert sorted(row.id for row in session.query(Fit).all()) == ids
+
+
+def test__database__pending_untagged_row_holding_a_fit__refused_for_tagged_analysis(
+    session,
+):
+    """
+    A completed untagged ``Fit`` staged in the session (``session.new``) under the
+    incoming tagged identifier, not yet flushed, is seen by the check: the query
+    suppresses autoflush, so pending rows are inspected first.
+    """
+    from autofit.database.model import Fit
+
+    paths = af.DatabasePaths(session, name="pending_untagged_db")
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    paths.analysis_tag = "tag_a"
+
+    pending = Fit(id=paths.identifier, is_complete=True)
+    session.add(pending)
+    assert pending in session.new
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        paths.check_analysis_tag(archive=True)
+
+    assert pending in session.new

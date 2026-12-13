@@ -24,7 +24,11 @@ from autofit.aggregator.file_output import (
     FileOutput,
 )
 from autofit.aggregator.zip_member import ZipMember
-from autofit.mapper.identifier import Identifier, identifier_from_description
+from autofit.mapper.identifier import (
+    CUSTOM_IDENTIFIER_FILE,
+    Identifier,
+    identifier_from_description,
+)
 from autofit.non_linear.samples.sample import samples_from_iterator
 from autonerves.dictable import from_dict
 from autofit.non_linear.samples.summary import SamplesSummary
@@ -224,8 +228,15 @@ class AbstractSearchOutput(ABC):
         the output has none (``DirectoryPaths.save_identifier`` writes
         ``"\\n".join(hash_list)``; ``Identifier.__str__`` is the md5 of
         ``".".join(hash_list)``; a tagged identifier's description is a JSON document,
-        see ``Identifier``).
+        see ``Identifier``). A custom ``identifier=`` string, recorded literally in
+        ``.custom_identifier``, is preferred: it is the identifier.
         """
+        try:
+            custom = (self.directory / CUSTOM_IDENTIFIER_FILE).read_text().strip()
+        except (FileNotFoundError, NotADirectoryError):
+            custom = None
+        if custom:
+            return custom
         try:
             description = (self.directory / ".identifier").read_text()
         except (FileNotFoundError, NotADirectoryError):

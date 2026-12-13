@@ -109,6 +109,13 @@ def _tagged_description(description: str) -> bool:
     return isinstance(document, dict) and document.get("encoding") == TAGGED_ENCODING
 
 
+CUSTOM_IDENTIFIER_FILE = ".custom_identifier"
+"""
+The file an output with a custom ``identifier=`` string records that literal string
+in (``AbstractPaths.save_identifier``); readers prefer it to ``.identifier``.
+"""
+
+
 def identifier_from_description(description: str) -> str:
     """
     The identifier (``str(Identifier)``) whose ``description`` is ``description``,

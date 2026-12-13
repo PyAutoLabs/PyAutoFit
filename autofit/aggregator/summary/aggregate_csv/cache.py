@@ -113,8 +113,8 @@ def row_fingerprint(output_path: Path) -> List:
     """
     What a cached row of the result at ``output_path`` is valid for: the zip's size and
     modification time, or for a folder every file a row can read — everything under
-    ``files/`` but the search's internal checkpoint, plus ``.identifier`` and
-    ``.completed`` — since rewriting a file in place does not touch its folder.
+    ``files/`` but the search's internal checkpoint, plus ``.identifier``,
+    ``.custom_identifier`` and ``.completed`` — since rewriting a file in place does not touch its folder.
     """
     zip_path = Path(f"{output_path}.zip")
     entries = []
@@ -122,7 +122,7 @@ def row_fingerprint(output_path: Path) -> List:
         stat = zip_path.stat()
         entries.append(["zip", stat.st_size, stat.st_mtime_ns])
     if output_path.is_dir():
-        for name in (".identifier", ".completed"):
+        for name in (".identifier", ".custom_identifier", ".completed"):
             path = output_path / name
             if path.exists():
                 stat = path.stat()

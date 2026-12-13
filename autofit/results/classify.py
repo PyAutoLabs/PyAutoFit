@@ -164,7 +164,10 @@ def _read_metadata(record: ResultRecord, contents: _Contents, output_path: Path)
     class_path = search.get("class_path")
     record.search = class_path.rsplit(".", 1)[-1] if class_path else None
 
-    record.identifier = _identifier_of(contents.text(".identifier")) or (
+    custom = (contents.text(".custom_identifier") or "").strip()
+    record.identifier = (
+        custom or _identifier_of(contents.text(".identifier"))
+    ) or (
         output_path.name if len(output_path.name) == 32 else None
     )
 
@@ -253,7 +256,8 @@ def _read_zip(zip_path: Path, verify: bool):
             if name.startswith("files/search_internal"):
                 continue
             if f.getinfo(name).file_size <= 1 << 20 and (
-                name in (".identifier", ".completed") or name.endswith(".json")
+                name in (".identifier", ".custom_identifier", ".completed")
+                or name.endswith(".json")
             ):
                 small[name] = f.read(name)
         completed_at = None

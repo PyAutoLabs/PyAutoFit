@@ -152,12 +152,19 @@ class DatabasePaths(AbstractPaths):
     def _existing_fit(self) -> Optional["Fit"]:
         """
         The row stored under the current identifier, or ``None`` when there is none.
+
+        A row added to the session but not yet flushed (``session.new``) is found
+        first: the query below suppresses autoflush (checking must not write), so
+        it cannot see pending rows.
         """
         from autofit.database.model import Fit
 
         identifier = self.identifier
         if self._fit is not None and self._fit.id == identifier:
             return self._fit
+        for pending in self.session.new:
+            if isinstance(pending, Fit) and pending.id == identifier:
+                return pending
         with self.session.no_autoflush:
             return self.session.query(Fit).filter(Fit.id == identifier).one_or_none()
 
