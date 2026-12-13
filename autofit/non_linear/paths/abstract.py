@@ -276,6 +276,22 @@ class AbstractPaths(ABC):
             return NOT_RECORDED
         return json.loads(data)["analysis_tag"]
 
+    def holds_prior_fit(self) -> bool:
+        """
+        Whether this output already holds a fit (samples, a search's internal state
+        or a completed marker), as opposed to being absent, empty or holding only the
+        metadata a fit writes before its search starts. Paths without output hold
+        none.
+        """
+        return False
+
+    def holds_prior_fit_in_archive(self) -> bool:
+        """
+        Whether this output's ``.zip`` exists: a zip is only written once a fit has
+        run, so it always holds one.
+        """
+        return Path(self._zip_path).exists()
+
     def check_analysis_tag(
         self, analysis_tag: Optional[str] = NOT_RECORDED, archive: bool = False
     ):
@@ -291,19 +307,34 @@ class AbstractPaths(ABC):
         all before any pre-fit output is written, so a refused resume leaves the
         output (directory and zip) exactly as it was. The identifier already separates
         tagged fits, but a custom ``identifier=`` or ``is_identifier_in_paths=False``
-        bypasses it, so this check is what protects those. An output with no record
-        is not checked (it was untagged, or predates the tag).
+        bypasses it, so this check is what protects those.
+
+        An output with no record was untagged, or predates the tag. An untagged
+        analysis resumes it as before; a tagged analysis is refused when it already
+        holds a fit (``holds_prior_fit``), because the fit continued would mix an
+        untagged and a tagged fit in one output labelled tagged. An absent, empty or
+        metadata-only output is not a fit, so a tagged analysis may start in it.
         """
         if analysis_tag is NOT_RECORDED:
             analysis_tag = self.analysis_tag
 
-        stores = [(self.output_path, self.recorded_analysis_tag)]
+        stores = [(self.output_path, self.recorded_analysis_tag, self.holds_prior_fit)]
         if archive:
-            stores.append((self._zip_path, self.recorded_analysis_tag_in_archive))
+            stores.append(
+                (
+                    self._zip_path,
+                    self.recorded_analysis_tag_in_archive,
+                    self.holds_prior_fit_in_archive,
+                )
+            )
 
-        for where, recorded_of in stores:
+        for where, recorded_of, holds_fit_of in stores:
             recorded = recorded_of()
-            if recorded is NOT_RECORDED or recorded == analysis_tag:
+            if recorded is NOT_RECORDED:
+                if analysis_tag is None or not holds_fit_of():
+                    continue
+                recorded = None
+            elif recorded == analysis_tag:
                 continue
 
             from autofit import exc
@@ -421,6 +452,14 @@ class AbstractPaths(ABC):
         return str(self._identifier)
 
     def save_identifier(self):
+        """
+        Write ``.identifier``, the description the identifier is the md5 of, so the
+        aggregator can recover it (``SearchOutput.persisted_identifier``). A custom
+        ``identifier=`` string has no description, so nothing is written for it and
+        readers fall back as for an output without the file.
+        """
+        if not isinstance(self._identifier, Identifier):
+            return
         with open_(self.output_path / ".identifier", "w+") as f:
             f.write(self._identifier.description)
 

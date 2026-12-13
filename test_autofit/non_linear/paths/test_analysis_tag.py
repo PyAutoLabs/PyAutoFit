@@ -618,3 +618,125 @@ def test__check__creates_no_folder(tag):
     paths.check_analysis_tag(archive=True)
     assert not Path(paths.output_path).exists()
     assert not Path(paths.output_path).parent.exists()
+
+
+# --- untagged output resumed by a tagged analysis (2b, PyAutoGalaxy#851) ---------------
+
+
+def _untagged_fit_marker(output: Path, marker: str):
+    """
+    Give the untagged output at ``output`` the trace of a fit named by ``marker``.
+    """
+    files = output / "files"
+    files.mkdir(parents=True, exist_ok=True)
+    (files / "model.json").write_text('{"sentinel": "untagged fit"}')
+    if marker == ".completed":
+        (output / ".completed").write_text("")
+    elif marker == "samples.csv":
+        (files / "samples.csv").write_text("log_likelihood\n1.0\n")
+    elif marker == "search_internal":
+        (files / "search_internal").mkdir()
+
+
+@pytest.mark.parametrize("marker", [".completed", "samples.csv", "search_internal"])
+@pytest.mark.parametrize(
+    "paths_kwargs",
+    [{"identifier": "untagged_custom"}, {"is_identifier_in_paths": False}],
+    ids=["custom_identifier", "identifier_not_in_paths"],
+)
+def test__untagged_output_holding_a_fit__refused_for_tagged_analysis(
+    marker, paths_kwargs
+):
+    """
+    An output with no tag record that already holds a fit, resumed by a tagged
+    analysis, would become a mixed fit labelled tagged: refused, untouched.
+    """
+    search = af.m.MockSearch(name="untagged_resume")
+    search.paths = af.DirectoryPaths(name="untagged_resume", **paths_kwargs)
+    search.paths.model = af.Model(af.m.MockClassx2)
+    output = Path(search.paths.output_path)
+    _untagged_fit_marker(output, marker)
+    before = _snapshot(output)
+
+    with pytest.raises(exc.AnalysisTagMismatch, match="None"):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag="tag_a")
+        )
+
+    assert _snapshot(output) == before
+
+
+def test__untagged_zip__refused_for_tagged_analysis():
+    import zipfile
+
+    search = _search_on("untagged_zip")
+    Path(search.paths._zip_path).parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(search.paths._zip_path, "w") as f:
+        f.writestr("files/model.json", '{"sentinel": "untagged zipped fit"}')
+        f.writestr(".completed", "")
+    zip_bytes = Path(search.paths._zip_path).read_bytes()
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag="tag_a")
+        )
+
+    assert not Path(search.paths.output_path).exists()
+    assert Path(search.paths._zip_path).read_bytes() == zip_bytes
+
+
+@pytest.mark.parametrize("marker", [None, "metadata"])
+def test__untagged_empty_or_metadata_only_output__allowed_for_tagged_analysis(marker):
+    paths = af.DirectoryPaths(name="untagged_empty", identifier=f"empty_{marker}")
+    paths.analysis_tag = "tag_a"
+    if marker == "metadata":
+        _untagged_fit_marker(Path(paths.output_path), marker)
+    paths.check_analysis_tag(archive=True)
+
+
+@pytest.mark.parametrize("marker", [".completed", "samples.csv", "search_internal"])
+def test__untagged_output_holding_a_fit__still_resumes_untagged(marker):
+    paths = af.DirectoryPaths(name="untagged_untagged", identifier=f"uu_{marker}")
+    _untagged_fit_marker(Path(paths.output_path), marker)
+    paths.check_analysis_tag(None, archive=True)
+
+
+def test__database__untagged_row_holding_a_fit__refused_for_tagged_analysis(session):
+    """
+    A database row with no tag record: metadata only is allowed, a completed fit is
+    refused for a tagged analysis (and still accepted untagged).
+    """
+    paths = af.DatabasePaths(session, name="untagged_db")
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    paths.save_all(info=None)
+    session.commit()
+
+    paths.check_analysis_tag("tag_a", archive=True)
+
+    paths.completed()
+    session.commit()
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        paths.check_analysis_tag("tag_a", archive=True)
+    paths.check_analysis_tag(None, archive=True)
+
+
+# --- custom ``identifier=`` string (pre-existing, 2b) ----------------------------------
+
+
+@pytest.mark.parametrize("tag", [None, "tag_a"])
+def test__custom_identifier__fit_completes_save_all(tag, monkeypatch):
+    """
+    ``save_identifier`` expected an ``Identifier``; a custom ``identifier=`` string
+    failed in ``save_all``. It has no description, so no ``.identifier`` is written.
+    """
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    search = af.DynestyStatic(name="custom_identifier_fit")
+    search.paths = af.DirectoryPaths(
+        name="custom_identifier_fit", identifier=f"custom_{tag}"
+    )
+    search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag=tag))
+
+    assert search.paths.is_complete
+    assert not (Path(search.paths.output_path) / ".identifier").exists()
