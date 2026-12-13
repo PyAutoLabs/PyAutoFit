@@ -24,7 +24,11 @@ from autofit.aggregator.file_output import (
     FileOutput,
 )
 from autofit.aggregator.zip_member import ZipMember
-from autofit.mapper.identifier import Identifier, identifier_from_description
+from autofit.mapper.identifier import (
+    CUSTOM_IDENTIFIER_FILE,
+    Identifier,
+    identifier_from_description,
+)
 from autofit.non_linear.samples.sample import samples_from_iterator
 from autonerves.dictable import from_dict
 from autofit.non_linear.samples.summary import SamplesSummary
@@ -218,14 +222,32 @@ class AbstractSearchOutput(ABC):
             return None
 
     @property
+    def custom_identifier(self) -> Optional[str]:
+        """
+        The custom ``identifier=`` string the output recorded in
+        ``.custom_identifier``, exactly as given, or ``None`` when it has none (an
+        empty file counts as none).
+        """
+        try:
+            custom = (self.directory / CUSTOM_IDENTIFIER_FILE).read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return custom or None
+
+    @property
     def persisted_identifier(self) -> Optional[str]:
         """
         The identifier recorded in the output's ``.identifier`` file, or ``None`` when
         the output has none (``DirectoryPaths.save_identifier`` writes
         ``"\\n".join(hash_list)``; ``Identifier.__str__`` is the md5 of
         ``".".join(hash_list)``; a tagged identifier's description is a JSON document,
-        see ``Identifier``).
+        see ``Identifier``). A custom ``identifier=`` string, recorded literally in
+        ``.custom_identifier``, is preferred: it is the identifier, exactly as given
+        (not stripped, so ``"run"`` and ``" run"`` stay distinct).
         """
+        custom = self.custom_identifier
+        if custom is not None:
+            return custom
         try:
             description = (self.directory / ".identifier").read_text()
         except (FileNotFoundError, NotADirectoryError):

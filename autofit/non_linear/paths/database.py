@@ -135,15 +135,36 @@ class DatabasePaths(AbstractPaths):
         except KeyError:
             return NOT_RECORDED
 
+    def holds_prior_fit(self) -> bool:
+        """
+        Whether the database row of the current identifier holds a fit (it is
+        complete, or has samples), read without touching the session like
+        ``recorded_analysis_tag``. A row holding only pre-fit metadata is no fit.
+        """
+        fit = self._existing_fit()
+        if fit is None:
+            return False
+        return bool(fit.is_complete) or fit._samples is not None
+
+    def holds_prior_fit_in_archive(self) -> bool:
+        return False
+
     def _existing_fit(self) -> Optional["Fit"]:
         """
         The row stored under the current identifier, or ``None`` when there is none.
+
+        A row added to the session but not yet flushed (``session.new``) is found
+        first: the query below suppresses autoflush (checking must not write), so
+        it cannot see pending rows.
         """
         from autofit.database.model import Fit
 
         identifier = self.identifier
         if self._fit is not None and self._fit.id == identifier:
             return self._fit
+        for pending in self.session.new:
+            if isinstance(pending, Fit) and pending.id == identifier:
+                return pending
         with self.session.no_autoflush:
             return self.session.query(Fit).filter(Fit.id == identifier).one_or_none()
 

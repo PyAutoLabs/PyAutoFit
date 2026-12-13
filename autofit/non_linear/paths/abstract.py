@@ -15,7 +15,11 @@ import numpy as np
 
 from autonerves import conf
 from autonerves.test_mode import is_test_mode
-from autofit.mapper.identifier import Identifier, IdentifierField
+from autofit.mapper.identifier import (
+    CUSTOM_IDENTIFIER_FILE,
+    Identifier,
+    IdentifierField,
+)
 from autofit.non_linear.samples.summary import SamplesSummary
 
 from autofit.text import text_util
@@ -276,6 +280,22 @@ class AbstractPaths(ABC):
             return NOT_RECORDED
         return json.loads(data)["analysis_tag"]
 
+    def holds_prior_fit(self) -> bool:
+        """
+        Whether this output already holds a fit (samples, a search's internal state
+        or a completed marker), as opposed to being absent, empty or holding only the
+        metadata a fit writes before its search starts. Paths without output hold
+        none.
+        """
+        return False
+
+    def holds_prior_fit_in_archive(self) -> bool:
+        """
+        Whether this output's ``.zip`` exists: a zip is only written once a fit has
+        run, so it always holds one.
+        """
+        return Path(self._zip_path).exists()
+
     def check_analysis_tag(
         self, analysis_tag: Optional[str] = NOT_RECORDED, archive: bool = False
     ):
@@ -291,19 +311,34 @@ class AbstractPaths(ABC):
         all before any pre-fit output is written, so a refused resume leaves the
         output (directory and zip) exactly as it was. The identifier already separates
         tagged fits, but a custom ``identifier=`` or ``is_identifier_in_paths=False``
-        bypasses it, so this check is what protects those. An output with no record
-        is not checked (it was untagged, or predates the tag).
+        bypasses it, so this check is what protects those.
+
+        An output with no record was untagged, or predates the tag. An untagged
+        analysis resumes it as before; a tagged analysis is refused when it already
+        holds a fit (``holds_prior_fit``), because the fit continued would mix an
+        untagged and a tagged fit in one output labelled tagged. An absent, empty or
+        metadata-only output is not a fit, so a tagged analysis may start in it.
         """
         if analysis_tag is NOT_RECORDED:
             analysis_tag = self.analysis_tag
 
-        stores = [(self.output_path, self.recorded_analysis_tag)]
+        stores = [(self.output_path, self.recorded_analysis_tag, self.holds_prior_fit)]
         if archive:
-            stores.append((self._zip_path, self.recorded_analysis_tag_in_archive))
+            stores.append(
+                (
+                    self._zip_path,
+                    self.recorded_analysis_tag_in_archive,
+                    self.holds_prior_fit_in_archive,
+                )
+            )
 
-        for where, recorded_of in stores:
+        for where, recorded_of, holds_fit_of in stores:
             recorded = recorded_of()
-            if recorded is NOT_RECORDED or recorded == analysis_tag:
+            if recorded is NOT_RECORDED:
+                if analysis_tag is None or not holds_fit_of():
+                    continue
+                recorded = None
+            elif recorded == analysis_tag:
                 continue
 
             from autofit import exc
@@ -421,8 +456,32 @@ class AbstractPaths(ABC):
         return str(self._identifier)
 
     def save_identifier(self):
-        with open_(self.output_path / ".identifier", "w+") as f:
+        """
+        Write ``.identifier``, the description the identifier is the md5 of, so the
+        aggregator can recover it (``SearchOutput.persisted_identifier``).
+
+        A custom ``identifier=`` string has no description: the literal string is
+        written to ``.custom_identifier`` instead, and readers prefer it, so two
+        outputs with different custom identifiers but the same search, model and
+        tags keep distinct ids when scraped.
+
+        Only the file of the current mode is kept: a run in an output (e.g. an
+        identifier-free one) that an earlier run of the other mode wrote removes that
+        run's marker, so a stale custom identifier cannot outrank the new description
+        (or a stale description sit beside a custom identifier).
+        """
+        custom_path = self.output_path / CUSTOM_IDENTIFIER_FILE
+        description_path = self.output_path / ".identifier"
+        if self.__custom_identifier is not None:
+            with open_(custom_path, "w+") as f:
+                f.write(str(self.__custom_identifier))
+            description_path.unlink(missing_ok=True)
+            return
+        if not isinstance(self._identifier, Identifier):
+            return
+        with open_(description_path, "w+") as f:
             f.write(self._identifier.description)
+        custom_path.unlink(missing_ok=True)
 
     @property
     def search_internal_path(self) -> Path:

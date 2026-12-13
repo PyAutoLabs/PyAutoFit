@@ -618,3 +618,322 @@ def test__check__creates_no_folder(tag):
     paths.check_analysis_tag(archive=True)
     assert not Path(paths.output_path).exists()
     assert not Path(paths.output_path).parent.exists()
+
+
+# --- untagged output resumed by a tagged analysis (2b, PyAutoGalaxy#851) ---------------
+
+
+def _untagged_fit_marker(output: Path, marker: str):
+    """
+    Give the untagged output at ``output`` the trace of a fit named by ``marker``.
+    """
+    files = output / "files"
+    files.mkdir(parents=True, exist_ok=True)
+    (files / "model.json").write_text('{"sentinel": "untagged fit"}')
+    if marker == ".completed":
+        (output / ".completed").write_text("")
+    elif marker == "samples.csv":
+        (files / "samples.csv").write_text("log_likelihood\n1.0\n")
+    elif marker == "search_internal":
+        (files / "search_internal").mkdir()
+
+
+@pytest.mark.parametrize("marker", [".completed", "samples.csv", "search_internal"])
+@pytest.mark.parametrize(
+    "paths_kwargs",
+    [{"identifier": "untagged_custom"}, {"is_identifier_in_paths": False}],
+    ids=["custom_identifier", "identifier_not_in_paths"],
+)
+def test__untagged_output_holding_a_fit__refused_for_tagged_analysis(
+    marker, paths_kwargs
+):
+    """
+    An output with no tag record that already holds a fit, resumed by a tagged
+    analysis, would become a mixed fit labelled tagged: refused, untouched.
+    """
+    search = af.m.MockSearch(name="untagged_resume")
+    search.paths = af.DirectoryPaths(name="untagged_resume", **paths_kwargs)
+    search.paths.model = af.Model(af.m.MockClassx2)
+    output = Path(search.paths.output_path)
+    _untagged_fit_marker(output, marker)
+    before = _snapshot(output)
+
+    with pytest.raises(exc.AnalysisTagMismatch, match="None"):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag="tag_a")
+        )
+
+    assert _snapshot(output) == before
+
+
+def test__untagged_zip__refused_for_tagged_analysis():
+    import zipfile
+
+    search = _search_on("untagged_zip")
+    Path(search.paths._zip_path).parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(search.paths._zip_path, "w") as f:
+        f.writestr("files/model.json", '{"sentinel": "untagged zipped fit"}')
+        f.writestr(".completed", "")
+    zip_bytes = Path(search.paths._zip_path).read_bytes()
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag="tag_a")
+        )
+
+    assert not Path(search.paths.output_path).exists()
+    assert Path(search.paths._zip_path).read_bytes() == zip_bytes
+
+
+@pytest.mark.parametrize("marker", [None, "metadata"])
+def test__untagged_empty_or_metadata_only_output__allowed_for_tagged_analysis(marker):
+    paths = af.DirectoryPaths(name="untagged_empty", identifier=f"empty_{marker}")
+    paths.analysis_tag = "tag_a"
+    if marker == "metadata":
+        _untagged_fit_marker(Path(paths.output_path), marker)
+    paths.check_analysis_tag(archive=True)
+
+
+@pytest.mark.parametrize("marker", [".completed", "samples.csv", "search_internal"])
+def test__untagged_output_holding_a_fit__still_resumes_untagged(marker):
+    paths = af.DirectoryPaths(name="untagged_untagged", identifier=f"uu_{marker}")
+    _untagged_fit_marker(Path(paths.output_path), marker)
+    paths.check_analysis_tag(None, archive=True)
+
+
+def test__database__untagged_row_holding_a_fit__refused_for_tagged_analysis(session):
+    """
+    A database row with no tag record: metadata only is allowed, a completed fit is
+    refused for a tagged analysis (and still accepted untagged).
+    """
+    paths = af.DatabasePaths(session, name="untagged_db")
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    paths.save_all(info=None)
+    session.commit()
+
+    paths.check_analysis_tag("tag_a", archive=True)
+
+    paths.completed()
+    session.commit()
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        paths.check_analysis_tag("tag_a", archive=True)
+    paths.check_analysis_tag(None, archive=True)
+
+
+# --- custom ``identifier=`` string (pre-existing, 2b) ----------------------------------
+
+
+@pytest.mark.parametrize("tag", [None, "tag_a"])
+def test__custom_identifier__fit_completes_save_all(tag, monkeypatch):
+    """
+    ``save_identifier`` expected an ``Identifier``; a custom ``identifier=`` string
+    failed in ``save_all``. It has no description, so no ``.identifier`` is written;
+    the literal string is recorded in ``.custom_identifier`` instead.
+    """
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    search = af.DynestyStatic(name="custom_identifier_fit")
+    search.paths = af.DirectoryPaths(
+        name="custom_identifier_fit", identifier=f"custom_{tag}"
+    )
+    search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag=tag))
+
+    assert search.paths.is_complete
+    assert not (Path(search.paths.output_path) / ".identifier").exists()
+    import zipfile
+
+    with zipfile.ZipFile(search.paths._zip_path) as f:
+        assert ".identifier" not in f.namelist()
+        assert f.read(".custom_identifier").decode() == f"custom_{tag}"
+
+
+def test__custom_identifiers__same_search_and_model__scrape_to_two_rows(
+    session, monkeypatch
+):
+    """
+    Two custom ``identifier=`` strings with the same search, model and tags: each
+    output keeps its literal identifier (``.custom_identifier``), so the aggregator
+    and the scraper give two outputs and two rows, not one shared fallback hash.
+    """
+    from autofit.aggregator.aggregator import Aggregator
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    outputs = []
+    for identifier in ("custom_scrape_one", "custom_scrape_two"):
+        search = af.DynestyStatic(name="custom_scrape")
+        search.paths = af.DirectoryPaths(
+            name="custom_scrape", path_prefix="custom_scrape", identifier=identifier
+        )
+        search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis())
+        outputs.append(Path(search.paths.output_path))
+
+    root = outputs[0].parent
+    ids = sorted(output.id for output in Aggregator.from_directory(root))
+    assert ids == ["custom_scrape_one", "custom_scrape_two"]
+
+    Scraper(root, session).scrape()
+    session.flush()
+    assert sorted(row.id for row in session.query(Fit).all()) == ids
+
+
+def test__database__pending_untagged_row_holding_a_fit__refused_for_tagged_analysis(
+    session,
+):
+    """
+    A completed untagged ``Fit`` staged in the session (``session.new``) under the
+    incoming tagged identifier, not yet flushed, is seen by the check: the query
+    suppresses autoflush, so pending rows are inspected first.
+    """
+    from autofit.database.model import Fit
+
+    paths = af.DatabasePaths(session, name="pending_untagged_db")
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    paths.analysis_tag = "tag_a"
+
+    pending = Fit(id=paths.identifier, is_complete=True)
+    session.add(pending)
+    assert pending in session.new
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        paths.check_analysis_tag(archive=True)
+
+    assert pending in session.new
+
+
+# --- custom identifier markers (re-review) ---------------------------------------------
+
+
+def _mode_paths(identifier=None):
+    paths = af.DirectoryPaths(
+        name="identifier_mode", is_identifier_in_paths=False, identifier=identifier
+    )
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    return paths
+
+
+def test__identifier_mode_switch__removes_the_other_marker():
+    """
+    Runs in one identifier-free output that switch between a custom ``identifier=``
+    and automatic identification keep only the current mode's marker, so a stale
+    ``.custom_identifier`` cannot outrank the new ``.identifier`` (and the reverse).
+    """
+    from autofit.aggregator.search_output import SearchOutput
+
+    custom = _mode_paths(identifier="mode_custom")
+    custom.save_identifier()
+    output = Path(custom.output_path)
+    assert (output / ".custom_identifier").read_text() == "mode_custom"
+
+    automatic = _mode_paths()
+    assert Path(automatic.output_path) == output
+    automatic.save_identifier()
+    assert not (output / ".custom_identifier").exists()
+    assert SearchOutput(output).persisted_identifier == automatic.identifier
+
+    _mode_paths(identifier="mode_custom").save_identifier()
+    assert not (output / ".identifier").exists()
+    assert SearchOutput(output).persisted_identifier == "mode_custom"
+
+
+def test__create_child__custom_identifier__writes_marker():
+    """
+    ``create_child(identifier=...)`` passes the identifier through the constructor,
+    so ``save_identifier`` records it in ``.custom_identifier``.
+    """
+    parent = _paths()
+    child = parent.create_child(name="custom_child", identifier="child_custom")
+    child.model = parent.model
+    child.save_identifier()
+
+    assert child.identifier == "child_custom"
+    assert (
+        Path(child.output_path) / ".custom_identifier"
+    ).read_text() == "child_custom"
+
+
+def test__custom_identifier__literal_not_stripped(tmp_path):
+    """
+    A custom identifier is read back exactly as given: ``" run"`` is not ``"run"``.
+    """
+    from autofit.aggregator.search_output import SearchOutput
+    from autofit.results import classify
+
+    output = tmp_path / "results" / "literal"
+    (output / "files").mkdir(parents=True)
+    (output / ".custom_identifier").write_text(" run ")
+
+    assert SearchOutput(output).persisted_identifier == " run "
+    assert classify(output, root=tmp_path / "results").identifier == " run "
+
+
+def test__results_fingerprint__sees_identifier_marker_edits(tmp_path):
+    """
+    Rewriting ``.identifier`` or ``.custom_identifier`` in place touches neither
+    ``files/`` nor the zip, so both files are fingerprinted for the results index.
+    """
+    from autofit.results.classify import stat_fingerprint
+
+    output = tmp_path / "fingerprint"
+    (output / "files").mkdir(parents=True)
+    for name in (".identifier", ".custom_identifier"):
+        (output / name).write_text("a")
+        before = stat_fingerprint(output)
+        (output / name).write_text("ab")
+        assert stat_fingerprint(output) != before
+
+
+def _custom_output(identifier, monkeypatch, name="custom_collide"):
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    search = af.DynestyStatic(name=name)
+    search.paths = af.DirectoryPaths(
+        name=name, path_prefix="custom_collide", identifier=identifier
+    )
+    search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis())
+    return Path(search.paths.output_path).parent
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        lambda Fit: [Fit(id="collide_run", name="other_fit")],
+        # Child ``0`` of the fit ``collide``, the row a custom ``collide_run`` meets
+        # when the generated id is ``collide_0``: here named for the custom id.
+        lambda Fit: [Fit(id="collide", children=[Fit(id="collide_run")])],
+    ],
+    ids=["other_named_row", "generated_child_row"],
+)
+def test__scrape__custom_identifier_colliding_with_other_row__raises(
+    session, monkeypatch, rows
+):
+    """
+    A custom identifier already naming a different database fit (another search, or
+    a generated child row) is refused rather than merged into that row.
+    """
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    root = _custom_output("collide_run", monkeypatch)
+    for row in rows(Fit):
+        session.add(row)
+    session.flush()
+
+    with pytest.raises(exc.AggregatorException, match="collide_run"):
+        Scraper(root, session).scrape()
+
+
+def test__scrape__custom_identifier__rescrape_reuses_own_row(session, monkeypatch):
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    root = _custom_output("rescrape_run", monkeypatch)
+    Scraper(root, session).scrape()
+    session.flush()
+    Scraper(root, session).scrape()
+    session.flush()
+
+    assert [row.id for row in session.query(Fit).all()] == ["rescrape_run"]

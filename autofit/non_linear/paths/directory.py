@@ -441,6 +441,20 @@ class DirectoryPaths(AbstractPaths):
         with open_atomic(path) as f:
             json.dump({"analysis_tag": self.analysis_tag}, f, indent=4)
 
+    def holds_prior_fit(self) -> bool:
+        """
+        Whether the output directory holds a fit: a ``.completed`` marker, samples
+        (``files/samples.csv``) or a search's internal state
+        (``files/search_internal/``). Paths are tested directly, never through
+        ``_files_path`` (which creates the folder): checking must not write.
+        """
+        files = self.output_path / "files"
+        return (
+            self._has_completed_path.exists()
+            or (files / "samples.csv").exists()
+            or (files / "search_internal").is_dir()
+        )
+
     def recorded_analysis_tag(self):
         # The builtin ``open``, not ``open_``, which creates the parent directory:
         # checking an output must not create it.
@@ -505,11 +519,13 @@ class DirectoryPaths(AbstractPaths):
                 else self.is_identifier_in_paths
             ),
             parent=self,
+            # Through the constructor, so a custom ``identifier`` is recorded like any
+            # other (``save_identifier`` writes its ``.custom_identifier``).
+            identifier=identifier,
         )
         child.model = self.model
         child.search = self.search
         child.analysis_tag = self.analysis_tag
-        child._identifier = identifier
         return child
 
     def for_sub_analysis(self, analysis_name: str):
