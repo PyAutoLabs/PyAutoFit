@@ -442,10 +442,12 @@ class DirectoryPaths(AbstractPaths):
             json.dump({"analysis_tag": self.analysis_tag}, f, indent=4)
 
     def recorded_analysis_tag(self):
+        # The builtin ``open``, not ``open_``, which creates the parent directory:
+        # checking an output must not create it.
         try:
-            with open_(self._analysis_tag_path) as f:
+            with open(self._analysis_tag_path) as f:
                 return json.load(f)["analysis_tag"]
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return NOT_RECORDED
 
     def save_unique_tag(self, is_grid_search=False):

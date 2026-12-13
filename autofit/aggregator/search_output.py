@@ -7,7 +7,6 @@ import weakref
 import zipfile
 from abc import ABC
 from datetime import datetime, timezone
-from hashlib import md5
 from pathlib import Path
 from shutil import rmtree
 from typing import Generator, Tuple, Optional, List, cast, Type
@@ -25,7 +24,7 @@ from autofit.aggregator.file_output import (
     FileOutput,
 )
 from autofit.aggregator.zip_member import ZipMember
-from autofit.mapper.identifier import Identifier
+from autofit.mapper.identifier import Identifier, identifier_from_description
 from autofit.non_linear.samples.sample import samples_from_iterator
 from autonerves.dictable import from_dict
 from autofit.non_linear.samples.summary import SamplesSummary
@@ -217,6 +216,35 @@ class AbstractSearchOutput(ABC):
             return (self.directory / ".parent_identifier").read_text()
         except FileNotFoundError:
             return None
+
+    @property
+    def persisted_identifier(self) -> Optional[str]:
+        """
+        The identifier recorded in the output's ``.identifier`` file, or ``None`` when
+        the output has none (``DirectoryPaths.save_identifier`` writes
+        ``"\\n".join(hash_list)``; ``Identifier.__str__`` is the md5 of
+        ``".".join(hash_list)``; a tagged identifier's description is a JSON document,
+        see ``Identifier``).
+        """
+        try:
+            description = (self.directory / ".identifier").read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not description:
+            return None
+        return identifier_from_description(description)
+
+    @property
+    def recorded_analysis_tag(self) -> Optional[str]:
+        """
+        The analysis tag (``Analysis.identifier_tag``) recorded in the output's
+        ``files/analysis_tag.json``, or ``None`` for an untagged output.
+        """
+        try:
+            text = (self.directory / "files" / "analysis_tag.json").read_text()
+        except (FileNotFoundError, NotADirectoryError, KeyError):
+            return None
+        return json.loads(text)["analysis_tag"]
 
     @property
     def files_path(self):
@@ -493,23 +521,12 @@ class SearchOutput(AbstractSearchOutput, fit_interface.Fit):
         persisted = self.persisted_identifier
         if persisted is not None:
             return persisted
-        return str(Identifier([self.search, self.model, self.unique_tag]))
-
-    @property
-    def persisted_identifier(self) -> Optional[str]:
-        """
-        The identifier recorded in the output's ``.identifier`` file, or ``None`` when
-        the output has none (``DirectoryPaths.save_identifier`` writes
-        ``"\\n".join(hash_list)``; ``Identifier.__str__`` is the md5 of
-        ``".".join(hash_list)``).
-        """
-        try:
-            description = (self.directory / ".identifier").read_text()
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        if not description:
-            return None
-        return md5(".".join(description.split("\n")).encode("utf-8")).hexdigest()
+        return str(
+            Identifier(
+                [self.search, self.model, self.unique_tag],
+                analysis_tag=self.recorded_analysis_tag,
+            )
+        )
 
     @property
     def model(self):
@@ -716,8 +733,18 @@ class GridSearchOutput(AbstractSearchOutput):
     def id(self) -> str:
         """
         Use the unique tag of the grid search as an identifier.
+
+        A grid whose analysis was tagged (``Analysis.identifier_tag``) uses its
+        persisted identifier instead (the ``.parent_identifier`` of its cells), so two
+        grids sharing a ``unique_tag`` but not a tag do not share a database row.
         """
-        return self.unique_tag
+        analysis_tag = self.recorded_analysis_tag
+        if analysis_tag is None:
+            return self.unique_tag
+        persisted = self.persisted_identifier
+        if persisted is not None:
+            return persisted
+        return str(Identifier([self.unique_tag], analysis_tag=analysis_tag))
 
 
 class GridSearch:

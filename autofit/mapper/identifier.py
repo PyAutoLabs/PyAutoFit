@@ -1,4 +1,5 @@
 import inspect
+import json
 from collections.abc import Iterable
 from hashlib import md5
 from typing import Optional
@@ -88,20 +89,74 @@ def _assertion_operands(assertion) -> list:
     return []
 
 
+TAGGED_ENCODING = "autofit.identifier.analysis_tag/1"
+"""
+The ``encoding`` of a tagged identifier's description (``Identifier.description``).
+"""
+
+
+def _tagged_description(description: str) -> bool:
+    """
+    Whether ``description`` is a tagged identifier's description (a JSON object
+    naming ``TAGGED_ENCODING``) rather than an untagged one (``hash_list`` lines).
+    """
+    if not description.startswith("{"):
+        return False
+    try:
+        document = json.loads(description)
+    except ValueError:
+        return False
+    return isinstance(document, dict) and document.get("encoding") == TAGGED_ENCODING
+
+
+def identifier_from_description(description: str) -> str:
+    """
+    The identifier (``str(Identifier)``) whose ``description`` is ``description``,
+    e.g. as persisted in an output's ``.identifier`` file.
+    """
+    if _tagged_description(description):
+        return md5(description.encode("utf-8")).hexdigest()
+    return md5(".".join(description.split("\n")).encode("utf-8")).hexdigest()
+
+
 class Identifier:
-    def __init__(self, obj):
+    def __init__(self, obj, analysis_tag: Optional[str] = None):
         """
         Wraps an object and recursively generates an identifier
 
         The version can be set in general.ini (output/identifier_version). It can
         be overridden by specifying it explicitly in the constructor.
+
+        Parameters
+        ----------
+        obj
+            The object hashed into the identifier.
+        analysis_tag
+            An ``Analysis.identifier_tag``. ``None`` (the default) hashes exactly as
+            before the tag existed: the md5 of the ``hash_list`` joined by ``.``. A tag
+            switches to a structured encoding instead, the md5 of a JSON document
+            holding the ``hash_list`` and the tag separately (``description``). Joining
+            the tag into the ``hash_list`` would let an untagged ``unique_tag`` such as
+            ``"analysis_tag.north"`` hash like the tag ``"north"``; the JSON document
+            starts with ``{`` where every untagged preimage starts with a class name,
+            so no untagged identifier can equal a tagged one.
         """
         self.hash_list = list()
+        self.analysis_tag = analysis_tag
         self._add_value_to_hash_list(obj)
 
     @property
     def description(self):
-        return "\n".join(self.hash_list)
+        if self.analysis_tag is None:
+            return "\n".join(self.hash_list)
+        return json.dumps(
+            {
+                "encoding": TAGGED_ENCODING,
+                "hash_list": self.hash_list,
+                "analysis_tag": self.analysis_tag,
+            },
+            sort_keys=True,
+        )
 
     def _add_value_to_hash_list(self, value):
         """
@@ -260,6 +315,8 @@ class Identifier:
         self._add_value_to_hash_list(value)
 
     def __str__(self):
+        if self.analysis_tag is not None:
+            return md5(self.description.encode("utf-8")).hexdigest()
         return md5(".".join(self.hash_list).encode("utf-8")).hexdigest()
 
     def __repr__(self):

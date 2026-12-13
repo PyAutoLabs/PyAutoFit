@@ -97,6 +97,17 @@ class ModelAnalysis(Analysis):
         """
         return self.analysis.setup_is_default
 
+    def identifier_tag(self) -> Optional[str]:
+        """
+        The wrapped analysis's ``identifier_tag`` (``Analysis.identifier_tag``). The
+        base ``Analysis.identifier_tag`` (which returns ``None``) would otherwise shadow
+        ``__getattr__`` forwarding, so a tagged analysis wrapped by ``with_model`` would
+        share an untagged fit's identifier and skip the resume check.
+        """
+        from .analysis import identifier_tag_of
+
+        return identifier_tag_of(self.analysis)
+
     def adopt_backend(self, use_jax: bool):
         """
         Forward ``adopt_backend`` to the wrapped analysis, then refresh this wrapper's

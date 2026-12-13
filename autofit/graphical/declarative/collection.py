@@ -123,18 +123,20 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         from autofit import exc
         from autofit.non_linear.analysis.analysis import identifier_tag_of
 
-        tags = {}
+        # A list of (name, tag), not a dict keyed by name: factors may share a name,
+        # and every factor's tag must be compared.
+        tags = []
         for factor in self._flat_factors():
             if isinstance(factor, AnalysisFactor):
-                tags[factor.name] = identifier_tag_of(factor.analysis)
+                tags.append((factor.name, identifier_tag_of(factor.analysis)))
             elif isinstance(factor, FactorGraphModel):
-                tags[factor.name] = factor.identifier_tag()
+                tags.append((factor.name, factor.identifier_tag()))
 
-        distinct = set(tags.values())
+        distinct = {tag for _, tag in tags}
         if len(distinct) <= 1:
             return next(iter(distinct), None)
 
-        listing = "; ".join(f"{name}: {tag!r}" for name, tag in tags.items())
+        listing = "; ".join(f"{name}: {tag!r}" for name, tag in tags)
         raise exc.SearchException(
             f"The FactorGraphModel {self.name} is fitted as one analysis, but its "
             f"analyses return different identifier tags (Analysis.identifier_tag): "

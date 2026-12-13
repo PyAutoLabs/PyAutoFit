@@ -1,6 +1,7 @@
 import datetime as dt
 import logging
 import os
+import json
 import re
 import shutil
 import zipfile
@@ -255,35 +256,66 @@ class AbstractPaths(ABC):
         """
         return NOT_RECORDED
 
-    def check_analysis_tag(self, analysis_tag: Optional[str] = NOT_RECORDED):
+    def recorded_analysis_tag_in_archive(self):
         """
-        Raise ``SearchException`` when this output records an analysis tag that differs
-        from ``analysis_tag`` (by default this paths' ``analysis_tag``), the tag of the
-        analysis about to resume or reload it.
+        The analysis tag recorded in this output's ``.zip`` (its
+        ``files/analysis_tag.json`` member), or ``NOT_RECORDED`` when there is no zip,
+        it holds no record or it cannot be read (``restore`` quarantines an unreadable
+        zip). Reads the archive only: nothing is extracted or written.
+        """
+        zip_path = Path(self._zip_path)
+        if not zip_path.exists():
+            return NOT_RECORDED
+        try:
+            with zipfile.ZipFile(zip_path, "r") as f:
+                try:
+                    data = f.read(f"files/{ANALYSIS_TAG_FILE}.json")
+                except KeyError:
+                    return NOT_RECORDED
+        except (zipfile.BadZipFile, OSError):
+            return NOT_RECORDED
+        return json.loads(data)["analysis_tag"]
 
-        Called by the search right after ``restore`` and before any pre-fit output is
-        written, so a refused resume leaves the output exactly as it was. The identifier
-        already separates tagged fits, but a custom ``identifier=`` or
-        ``is_identifier_in_paths=False`` bypasses it, so this check is what protects
-        those. An output with no record is not checked (it was untagged, or predates
-        the tag).
+    def check_analysis_tag(
+        self, analysis_tag: Optional[str] = NOT_RECORDED, archive: bool = False
+    ):
+        """
+        Raise ``AnalysisTagMismatch`` (a ``SearchException``) when this output records
+        an analysis tag that differs from ``analysis_tag`` (by default this paths'
+        ``analysis_tag``), the tag of the analysis about to resume or reload it.
+
+        With ``archive`` the output's ``.zip`` is checked too
+        (``recorded_analysis_tag_in_archive``). The search does this before
+        ``restore``, which may replace an incomplete output directory with the zip's
+        contents or delete the zip, and checks the restored output again afterwards,
+        all before any pre-fit output is written, so a refused resume leaves the
+        output (directory and zip) exactly as it was. The identifier already separates
+        tagged fits, but a custom ``identifier=`` or ``is_identifier_in_paths=False``
+        bypasses it, so this check is what protects those. An output with no record
+        is not checked (it was untagged, or predates the tag).
         """
         if analysis_tag is NOT_RECORDED:
             analysis_tag = self.analysis_tag
-        recorded = self.recorded_analysis_tag()
-        if recorded is NOT_RECORDED or recorded == analysis_tag:
-            return
 
-        from autofit import exc
+        stores = [(self.output_path, self.recorded_analysis_tag)]
+        if archive:
+            stores.append((self._zip_path, self.recorded_analysis_tag_in_archive))
 
-        raise exc.SearchException(
-            f"The output at {self.output_path} was written by a fit whose analysis "
-            f"tag (Analysis.identifier_tag) is {recorded!r}, but the analysis now "
-            f"resuming or reloading it has tag {analysis_tag!r}. Resuming would mix "
-            f"two kinds of fit in one output, so it is refused and nothing was "
-            f"written. Fit with an analysis whose tag matches, or use another output "
-            f"path."
-        )
+        for where, recorded_of in stores:
+            recorded = recorded_of()
+            if recorded is NOT_RECORDED or recorded == analysis_tag:
+                continue
+
+            from autofit import exc
+
+            raise exc.AnalysisTagMismatch(
+                f"The output at {where} was written by a fit whose analysis "
+                f"tag (Analysis.identifier_tag) is {recorded!r}, but the analysis now "
+                f"resuming or reloading it has tag {analysis_tag!r}. Resuming would "
+                f"mix two kinds of fit in one output, so it is refused and nothing "
+                f"was written. Fit with an analysis whose tag matches, or use another "
+                f"output path."
+            )
 
     def __str__(self):
         return str(self.output_path)
@@ -372,10 +404,11 @@ class AbstractPaths(ABC):
 
             if self.unique_tag is not None:
                 identifier_list.append(self.unique_tag)
-            if self.analysis_tag is not None:
-                # Keyed, so a tag can never hash like a ``unique_tag`` of the same text.
-                identifier_list.append({"analysis_tag": self.analysis_tag})
-            self.__identifier = Identifier(identifier_list)
+            # Not in the ``hash_list``: a tag switches the identifier to its own
+            # encoding (``Identifier``), so it never hashes like any ``unique_tag``.
+            self.__identifier = Identifier(
+                identifier_list, analysis_tag=self.analysis_tag
+            )
 
         return self.__identifier
 

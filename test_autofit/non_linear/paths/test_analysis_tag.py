@@ -306,3 +306,315 @@ def test__database_paths__carry_record_and_check_tag(session):
 
     untagged.save_all(info=None)
     assert untagged.recorded_analysis_tag() is NOT_RECORDED
+
+
+# --- review fixes (PyAutoFit#1857) -----------------------------------------------------
+
+
+def test__with_model__forwards_tag():
+    """
+    ``with_model`` wraps the analysis in a ``ModelAnalysis``, whose inherited
+    ``identifier_tag`` must not shadow the wrapped analysis's tag.
+    """
+    model = af.Model(af.m.MockClassx2)
+
+    wrapped = TaggedAnalysis(tag="north").with_model(model)
+    assert wrapped.identifier_tag() == "north"
+    assert identifier_tag_of(wrapped) == "north"
+
+    assert identifier_tag_of(TaggedAnalysis(tag=None).with_model(model)) is None
+
+
+def test__with_model__wrapped_in_a_graph_is_checked():
+    model = af.Model(af.m.MockClassx2)
+    graph = af.FactorGraphModel(
+        af.AnalysisFactor(model, TaggedAnalysis(tag="north").with_model(model)),
+        af.AnalysisFactor(af.Model(af.m.MockClassx2), TaggedAnalysis(tag=None)),
+    )
+    with pytest.raises(exc.SearchException, match="different identifier tags"):
+        graph.identifier_tag()
+
+    with pytest.raises(exc.SearchException, match="different identifier tags"):
+        identifier_tag_of(graph.with_model(graph.global_prior_model))
+
+
+def test__with_model__tagged_fit_gets_tagged_identifier():
+    model = af.Model(af.m.MockClassx2)
+
+    def identifier(analysis):
+        search = af.m.MockSearch(name="tag_with_model")
+        search.paths = af.DirectoryPaths(name="tag_with_model")
+        search.fit(model=model, analysis=analysis)
+        return search.paths.identifier
+
+    assert identifier(TaggedAnalysis(tag="north").with_model(model)) == identifier(
+        TaggedAnalysis(tag="north")
+    )
+    assert identifier(TaggedAnalysis(tag="north").with_model(model)) != identifier(
+        TaggedAnalysis(tag=None)
+    )
+
+
+def test__factor_graph__duplicate_names_are_all_compared():
+    graph = af.FactorGraphModel(
+        af.AnalysisFactor(
+            af.Model(af.m.MockClassx2), TaggedAnalysis(tag="north"), name="same"
+        ),
+        af.AnalysisFactor(
+            af.Model(af.m.MockClassx2), TaggedAnalysis(tag=None), name="same"
+        ),
+    )
+    with pytest.raises(exc.SearchException, match="different identifier tags"):
+        graph.identifier_tag()
+
+
+def test__tagged_hash__unambiguous_with_unique_tag_text():
+    """
+    A ``unique_tag`` spelling the tagged hash input must not produce the tagged
+    identifier (dot-joining a keyed tag would flatten it into ordinary text).
+    """
+    tagged = _paths()
+    tagged.analysis_tag = "north"
+
+    for unique_tag in ("analysis_tag.north", "north", "analysis_tag"):
+        assert _paths(unique_tag=unique_tag).identifier != tagged.identifier
+
+    tagged_unique = _paths(unique_tag="obj")
+    tagged_unique.analysis_tag = "north"
+    assert tagged_unique.identifier != _paths(unique_tag="obj.analysis_tag.north").identifier
+    assert tagged_unique.identifier != _paths(unique_tag="obj.north").identifier
+
+
+def test__persisted_identifier__reconstructs_tagged_and_untagged():
+    from autofit.aggregator.search_output import SearchOutput
+    from autofit.mapper.identifier import identifier_from_description
+
+    for tag in (None, "north"):
+        paths = _paths(unique_tag="obj")
+        paths.analysis_tag = tag
+        paths.save_all()
+        assert identifier_from_description(paths._identifier.description) == (
+            paths.identifier
+        )
+        assert SearchOutput(Path(paths.output_path)).persisted_identifier == (
+            paths.identifier
+        )
+
+
+def _fit_completed(name, tag, monkeypatch):
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    search = af.DynestyStatic(name=name)
+    search.paths = af.DirectoryPaths(name=name, is_identifier_in_paths=False)
+    search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag=tag))
+    assert search.paths.is_complete
+    return search
+
+
+def test__refusal__is_not_recorded_as_a_failed_attempt(monkeypatch):
+    """
+    The status record, its history and traceback sit beside the output: a refused
+    reload must leave every one of them (and the output) as it was.
+    """
+    first = _fit_completed("tag_status", "tag_a", monkeypatch)
+    parent = Path(first.paths.output_path).parent
+    before = _snapshot(parent)
+    assert any(name.endswith(".status.json") for name in before)
+
+    search = af.DynestyStatic(name="tag_status")
+    search.paths = af.DirectoryPaths(name="tag_status", is_identifier_in_paths=False)
+    with pytest.raises(exc.AnalysisTagMismatch):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag="tag_b")
+        )
+
+    assert _snapshot(parent) == before
+
+
+def _zip_tagged(paths, tag):
+    """
+    A completed zip at ``paths``'s zip path recording ``tag``.
+    """
+    import zipfile
+
+    Path(paths._zip_path).parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(paths._zip_path, "w") as f:
+        f.writestr("files/analysis_tag.json", json.dumps({"analysis_tag": tag}))
+        f.writestr("files/model.json", '{"sentinel": "zipped fit"}')
+        f.writestr(".completed", "")
+
+
+def _search_on(identifier):
+    search = af.m.MockSearch(name="tag_stores")
+    search.paths = af.DirectoryPaths(name="tag_stores", identifier=identifier)
+    search.paths.model = af.Model(af.m.MockClassx2)
+    return search
+
+
+@pytest.mark.parametrize("resume_tag", ["tag_a", "tag_b"])
+def test__stale_zip_beside_interrupted_output__refused_untouched(resume_tag):
+    """
+    An interrupted output tagged A beside a stale zip tagged B: whichever tag
+    resumes, one store disagrees, and the refusal happens before ``restore`` could
+    replace A's folder with the zip's contents or delete the zip.
+    """
+    search = _search_on("stores_both")
+    output = _incomplete_tagged_output(search.paths, tag="tag_a")
+    _zip_tagged(search.paths, "tag_b")
+    parent = output.parent
+    before = _snapshot(parent)
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag=resume_tag)
+        )
+
+    assert _snapshot(parent) == before
+
+
+def test__refused_reload_of_zip__leaves_no_extracted_directory():
+    search = _search_on("stores_zip_only")
+    output = Path(search.paths.output_path)
+    _zip_tagged(search.paths, "tag_b")
+    zip_bytes = Path(search.paths._zip_path).read_bytes()
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        search.fit(
+            model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis(tag="tag_a")
+        )
+
+    assert not output.exists()
+    assert Path(search.paths._zip_path).read_bytes() == zip_bytes
+
+
+def test__database__check_creates_no_row(session):
+    from autofit.database.model import Fit
+
+    for tag in (None, "tag_a"):
+        parent = af.DatabasePaths(session, name="tag_db_parent")
+        parent.model = af.Model(af.ex.Gaussian)
+        parent.search = af.DynestyStatic()
+
+        paths = af.DatabasePaths(session, name="tag_db_check", parent=parent)
+        paths.model = af.Model(af.ex.Gaussian)
+        paths.search = af.DynestyStatic()
+        paths.analysis_tag = tag
+
+        paths.check_analysis_tag()
+
+        assert paths._fit is None
+        assert parent._fit is None
+        assert not session.new
+        assert session.query(Fit).count() == 0
+
+
+def test__database__stale_cached_row_is_not_checked_or_reused(session):
+    paths = af.DatabasePaths(session, name="tag_db_stale")
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    paths.analysis_tag = "tag_a"
+    paths.save_all(info=None)
+    row_a = paths.fit
+    assert paths.recorded_analysis_tag() == "tag_a"
+
+    paths.analysis_tag = "tag_b"
+    assert paths.recorded_analysis_tag() is NOT_RECORDED
+    paths.check_analysis_tag()
+    assert paths.fit is not row_a
+    assert paths.fit.id == paths.identifier
+
+    paths.analysis_tag = None
+    assert paths.fit is not row_a
+    assert paths.fit.id == paths.identifier
+
+
+# --- grid search -----------------------------------------------------------------------
+
+
+def _grid(paths):
+    from autofit import Sample
+    from autofit.non_linear.mock.mock_samples_summary import MockSamplesSummary
+
+    model = af.Collection(component=af.Model(af.m.MockClassx2Tuple))
+    grid_search = af.SearchGridSearch(
+        search=af.m.MockMLE(
+            samples_summary=MockSamplesSummary(
+                model=model,
+                median_pdf_sample=Sample(
+                    log_likelihood=1.0,
+                    log_prior=0.0,
+                    weight=0.0,
+                    kwargs={
+                        "component.one_tuple.one_tuple_0": 0,
+                        "component.one_tuple.one_tuple_1": 1,
+                    },
+                ),
+            )
+        ),
+        number_of_steps=2,
+    )
+    grid_search.search.paths = paths
+    return grid_search, model
+
+
+def _fit_grid(paths, tag):
+    grid_search, model = _grid(paths)
+    grid_search.fit(
+        model=model,
+        analysis=TaggedAnalysis(tag=tag),
+        grid_priors=[model.component.one_tuple.one_tuple_0],
+    )
+    return grid_search
+
+
+def test__grid__parent_with_other_tag_refused_before_jobs():
+    paths = af.DirectoryPaths(name="tag_grid_refuse", identifier="shared_grid")
+    output = _incomplete_tagged_output(paths, tag="tag_a")
+    before = _snapshot(output)
+
+    with pytest.raises(exc.AnalysisTagMismatch):
+        _fit_grid(paths, "tag_b")
+
+    assert _snapshot(output) == before
+    assert sorted(p.name for p in output.iterdir()) == ["files"]
+
+
+def test__grid__tagged_parent_records_tag_and_scrapes_by_identifier(session):
+    from autofit.aggregator.aggregator import Aggregator
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    grids = {
+        tag: _fit_grid(af.DirectoryPaths(name="tag_grid", unique_tag="obj"), tag)
+        for tag in ("tag_a", "tag_b", None)
+    }
+
+    for tag, grid_search in grids.items():
+        record = Path(grid_search.paths.output_path) / "files" / "analysis_tag.json"
+        assert record.exists() == (tag is not None)
+    assert not (Path(grids[None].paths.output_path) / ".identifier").exists()
+
+    root = Path(grids["tag_a"].paths.output_path).parent
+    outputs = Aggregator.from_directory(root).grid_search_outputs
+    ids = {output.recorded_analysis_tag: output.id for output in outputs}
+
+    assert ids[None] == "obj"
+    for tag in ("tag_a", "tag_b"):
+        assert ids[tag] == grids[tag].paths.identifier
+    assert len(set(ids.values())) == 3
+
+    Scraper(root, session).scrape()
+    session.flush()
+    rows = session.query(Fit).filter(Fit.is_grid_search == True).all()  # noqa: E712
+    assert sorted(row.id for row in rows) == sorted(ids.values())
+
+
+@pytest.mark.parametrize("tag", [None, "tag_a"])
+def test__check__creates_no_folder(tag):
+    """
+    Checking an output that does not exist yet (tagged or untagged) creates nothing.
+    """
+    paths = af.DirectoryPaths(name="tag_no_folder", identifier=f"no_folder_{tag}")
+    paths.analysis_tag = tag
+    paths.check_analysis_tag(archive=True)
+    assert not Path(paths.output_path).exists()
+    assert not Path(paths.output_path).parent.exists()

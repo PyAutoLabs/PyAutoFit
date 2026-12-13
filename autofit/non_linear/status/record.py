@@ -247,7 +247,13 @@ class FitStatus:
 
         An exception raised before ``fit`` set its model on the paths (e.g. a model
         with no free parameters) has no output path of its own and is not recorded.
+        Neither is an ``AnalysisTagMismatch``: the output belongs to a fit of another
+        analysis tag, which this refusal must leave exactly as it was.
         """
+        from autofit.exc import AnalysisTagMismatch
+
+        if isinstance(exception, AnalysisTagMismatch):
+            return
         if self.writer is None and (
             getattr(self.paths, "model", None) is self._model_at_entry
         ):

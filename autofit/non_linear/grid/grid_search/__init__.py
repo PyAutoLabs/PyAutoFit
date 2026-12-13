@@ -7,9 +7,11 @@ from typing import List, Tuple, Union, Type, Optional, Dict
 from autonerves.dictable import to_dict
 from autofit import exc
 from autofit.mapper import prior as p
+from autofit.mapper.identifier import Identifier
 from autofit.non_linear.analysis.analysis import identifier_tag_of
 from autofit.non_linear.parallel import Process, effective_number_of_cores
 from autofit.non_linear.paths.database import DatabasePaths
+from autofit.non_linear.paths.directory import DirectoryPaths
 from autofit.text.formatter import write_table
 from .job import Job
 from .result import GridSearchResult
@@ -193,8 +195,11 @@ class GridSearch:
         self.paths.model = model
         self.paths.search = self
         # In the grid's identifier, which names every cell's folder; each cell's
-        # paths inherit it (``create_child``) and its fit checks it.
+        # paths inherit it (``create_child``) and its fit checks it. The grid's own
+        # output is checked here, before any job or metadata is created, so a grid
+        # sharing a folder with a grid of another tag is refused untouched.
         self.paths.analysis_tag = identifier_tag_of(analysis)
+        self.paths.check_analysis_tag()
 
         self.logger.info("Running grid search...")
 
@@ -315,6 +320,15 @@ class GridSearch:
 
     def save_metadata(self):
         self.paths.save_unique_tag(is_grid_search=True)
+        if self.paths.analysis_tag is not None:
+            # A tagged grid records its tag (checked when the grid is rerun) and its
+            # identifier, which the aggregator uses as the grid's id in place of the
+            # ``unique_tag`` (``GridSearchOutput.id``). Untagged grids write neither.
+            self.paths.save_analysis_tag()
+            if isinstance(self.paths, DirectoryPaths) and isinstance(
+                self.paths._identifier, Identifier
+            ):
+                self.paths.save_identifier()
 
     def make_jobs(self, model, analysis, grid_priors, info: Optional[Dict] = None):
         grid_priors = model.sort_priors_alphabetically(set(grid_priors))
