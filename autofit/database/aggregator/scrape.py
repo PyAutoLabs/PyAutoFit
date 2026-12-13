@@ -1,5 +1,5 @@
 import logging
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Optional, Union
 
 from .. import model as m
@@ -74,8 +74,11 @@ class Scraper:
                 f"{item.id} "
             )
 
+            custom = item.custom_identifier is not None
             try:
                 fit = self._retrieve_model_fit(item)
+                if custom:
+                    _check_custom_identity(fit, item)
                 logger.warning(f"Fit already existed with identifier {item.id}")
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
@@ -89,6 +92,10 @@ class Scraper:
                     max_log_likelihood=item.max_log_likelihood,
                     parent_id=item.parent_identifier,
                 )
+                if custom:
+                    # Recorded so a later output reusing this custom identifier can be
+                    # told apart (``_check_custom_identity``).
+                    fit.path_prefix = _path_prefix_of(item)
 
             _add_files_fit(fit, item)
             for i, child_analysis in enumerate(item.children):
@@ -145,6 +152,34 @@ class Scraper:
             If no fit is found with the identifier
         """
         return self.session.query(m.Fit).filter(m.Fit.id == item.id).one()
+
+
+def _path_prefix_of(item: SearchOutput) -> str:
+    prefix = item.path_prefix or ""
+    return prefix.as_posix() if isinstance(prefix, PurePath) else str(prefix)
+
+
+def _check_custom_identity(fit: m.Fit, item: SearchOutput):
+    """
+    Raise an ``AggregatorException`` when ``item``, an output with a custom
+    ``identifier=`` string, would reuse the row ``fit`` stored under that identifier
+    by a different search (another name, unique tag or path prefix, or a generated
+    row such as child ``0`` of the fit ``run``, which a custom ``run_0`` collides
+    with). A custom identifier is not a hash of the search, so the same literal can
+    name two different fits; merging the second into the first row would mix them.
+    Rescraping the same output finds its own row and passes.
+    """
+    from autofit import exc
+
+    stored = (fit.name, fit.unique_tag, fit.path_prefix or "")
+    incoming = (item.name, item.unique_tag, _path_prefix_of(item))
+    if stored != incoming:
+        raise exc.AggregatorException(
+            f"The custom identifier {item.id!r} of the output at {item.directory} is "
+            f"already the identifier of a different database fit (name, unique_tag, "
+            f"path_prefix {stored} against {incoming}). Give the fit a different "
+            f"identifier, or scrape it into another database."
+        )
 
 
 def _add_files_fit(fit: m.Fit, item: SearchOutput):

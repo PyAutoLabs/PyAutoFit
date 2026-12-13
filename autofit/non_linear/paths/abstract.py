@@ -464,15 +464,24 @@ class AbstractPaths(ABC):
         written to ``.custom_identifier`` instead, and readers prefer it, so two
         outputs with different custom identifiers but the same search, model and
         tags keep distinct ids when scraped.
+
+        Only the file of the current mode is kept: a run in an output (e.g. an
+        identifier-free one) that an earlier run of the other mode wrote removes that
+        run's marker, so a stale custom identifier cannot outrank the new description
+        (or a stale description sit beside a custom identifier).
         """
+        custom_path = self.output_path / CUSTOM_IDENTIFIER_FILE
+        description_path = self.output_path / ".identifier"
         if self.__custom_identifier is not None:
-            with open_(self.output_path / CUSTOM_IDENTIFIER_FILE, "w+") as f:
+            with open_(custom_path, "w+") as f:
                 f.write(str(self.__custom_identifier))
+            description_path.unlink(missing_ok=True)
             return
         if not isinstance(self._identifier, Identifier):
             return
-        with open_(self.output_path / ".identifier", "w+") as f:
+        with open_(description_path, "w+") as f:
             f.write(self._identifier.description)
+        custom_path.unlink(missing_ok=True)
 
     @property
     def search_internal_path(self) -> Path:

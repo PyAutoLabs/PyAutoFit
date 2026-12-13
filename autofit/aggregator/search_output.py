@@ -222,6 +222,19 @@ class AbstractSearchOutput(ABC):
             return None
 
     @property
+    def custom_identifier(self) -> Optional[str]:
+        """
+        The custom ``identifier=`` string the output recorded in
+        ``.custom_identifier``, exactly as given, or ``None`` when it has none (an
+        empty file counts as none).
+        """
+        try:
+            custom = (self.directory / CUSTOM_IDENTIFIER_FILE).read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return custom or None
+
+    @property
     def persisted_identifier(self) -> Optional[str]:
         """
         The identifier recorded in the output's ``.identifier`` file, or ``None`` when
@@ -229,13 +242,11 @@ class AbstractSearchOutput(ABC):
         ``"\\n".join(hash_list)``; ``Identifier.__str__`` is the md5 of
         ``".".join(hash_list)``; a tagged identifier's description is a JSON document,
         see ``Identifier``). A custom ``identifier=`` string, recorded literally in
-        ``.custom_identifier``, is preferred: it is the identifier.
+        ``.custom_identifier``, is preferred: it is the identifier, exactly as given
+        (not stripped, so ``"run"`` and ``" run"`` stay distinct).
         """
-        try:
-            custom = (self.directory / CUSTOM_IDENTIFIER_FILE).read_text().strip()
-        except (FileNotFoundError, NotADirectoryError):
-            custom = None
-        if custom:
+        custom = self.custom_identifier
+        if custom is not None:
             return custom
         try:
             description = (self.directory / ".identifier").read_text()

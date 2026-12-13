@@ -802,3 +802,138 @@ def test__database__pending_untagged_row_holding_a_fit__refused_for_tagged_analy
         paths.check_analysis_tag(archive=True)
 
     assert pending in session.new
+
+
+# --- custom identifier markers (re-review) ---------------------------------------------
+
+
+def _mode_paths(identifier=None):
+    paths = af.DirectoryPaths(
+        name="identifier_mode", is_identifier_in_paths=False, identifier=identifier
+    )
+    paths.model = af.Model(af.ex.Gaussian)
+    paths.search = af.DynestyStatic()
+    return paths
+
+
+def test__identifier_mode_switch__removes_the_other_marker():
+    """
+    Runs in one identifier-free output that switch between a custom ``identifier=``
+    and automatic identification keep only the current mode's marker, so a stale
+    ``.custom_identifier`` cannot outrank the new ``.identifier`` (and the reverse).
+    """
+    from autofit.aggregator.search_output import SearchOutput
+
+    custom = _mode_paths(identifier="mode_custom")
+    custom.save_identifier()
+    output = Path(custom.output_path)
+    assert (output / ".custom_identifier").read_text() == "mode_custom"
+
+    automatic = _mode_paths()
+    assert Path(automatic.output_path) == output
+    automatic.save_identifier()
+    assert not (output / ".custom_identifier").exists()
+    assert SearchOutput(output).persisted_identifier == automatic.identifier
+
+    _mode_paths(identifier="mode_custom").save_identifier()
+    assert not (output / ".identifier").exists()
+    assert SearchOutput(output).persisted_identifier == "mode_custom"
+
+
+def test__create_child__custom_identifier__writes_marker():
+    """
+    ``create_child(identifier=...)`` passes the identifier through the constructor,
+    so ``save_identifier`` records it in ``.custom_identifier``.
+    """
+    parent = _paths()
+    child = parent.create_child(name="custom_child", identifier="child_custom")
+    child.model = parent.model
+    child.save_identifier()
+
+    assert child.identifier == "child_custom"
+    assert (
+        Path(child.output_path) / ".custom_identifier"
+    ).read_text() == "child_custom"
+
+
+def test__custom_identifier__literal_not_stripped(tmp_path):
+    """
+    A custom identifier is read back exactly as given: ``" run"`` is not ``"run"``.
+    """
+    from autofit.aggregator.search_output import SearchOutput
+    from autofit.results import classify
+
+    output = tmp_path / "results" / "literal"
+    (output / "files").mkdir(parents=True)
+    (output / ".custom_identifier").write_text(" run ")
+
+    assert SearchOutput(output).persisted_identifier == " run "
+    assert classify(output, root=tmp_path / "results").identifier == " run "
+
+
+def test__results_fingerprint__sees_identifier_marker_edits(tmp_path):
+    """
+    Rewriting ``.identifier`` or ``.custom_identifier`` in place touches neither
+    ``files/`` nor the zip, so both files are fingerprinted for the results index.
+    """
+    from autofit.results.classify import stat_fingerprint
+
+    output = tmp_path / "fingerprint"
+    (output / "files").mkdir(parents=True)
+    for name in (".identifier", ".custom_identifier"):
+        (output / name).write_text("a")
+        before = stat_fingerprint(output)
+        (output / name).write_text("ab")
+        assert stat_fingerprint(output) != before
+
+
+def _custom_output(identifier, monkeypatch, name="custom_collide"):
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "3")
+    search = af.DynestyStatic(name=name)
+    search.paths = af.DirectoryPaths(
+        name=name, path_prefix="custom_collide", identifier=identifier
+    )
+    search.fit(model=af.Model(af.m.MockClassx2), analysis=TaggedAnalysis())
+    return Path(search.paths.output_path).parent
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        lambda Fit: [Fit(id="collide_run", name="other_fit")],
+        # Child ``0`` of the fit ``collide``, the row a custom ``collide_run`` meets
+        # when the generated id is ``collide_0``: here named for the custom id.
+        lambda Fit: [Fit(id="collide", children=[Fit(id="collide_run")])],
+    ],
+    ids=["other_named_row", "generated_child_row"],
+)
+def test__scrape__custom_identifier_colliding_with_other_row__raises(
+    session, monkeypatch, rows
+):
+    """
+    A custom identifier already naming a different database fit (another search, or
+    a generated child row) is refused rather than merged into that row.
+    """
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    root = _custom_output("collide_run", monkeypatch)
+    for row in rows(Fit):
+        session.add(row)
+    session.flush()
+
+    with pytest.raises(exc.AggregatorException, match="collide_run"):
+        Scraper(root, session).scrape()
+
+
+def test__scrape__custom_identifier__rescrape_reuses_own_row(session, monkeypatch):
+    from autofit.database.aggregator.scrape import Scraper
+    from autofit.database.model import Fit
+
+    root = _custom_output("rescrape_run", monkeypatch)
+    Scraper(root, session).scrape()
+    session.flush()
+    Scraper(root, session).scrape()
+    session.flush()
+
+    assert [row.id for row in session.query(Fit).all()] == ["rescrape_run"]

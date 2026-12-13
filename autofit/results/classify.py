@@ -66,8 +66,10 @@ def _parse_time(value: Optional[str]) -> Optional[datetime]:
 def stat_fingerprint(output_path: Path) -> List:
     """
     The (size, mtime) of each file a result's record depends on: the zip, the status
-    record, the folder's ``.completed`` and its ``files/`` and ``search_internal/``
-    folders. A result whose fingerprint is unchanged is not classified again.
+    record, the folder's ``.completed``, its identifier files (``.identifier`` and
+    ``.custom_identifier``, rewritten in place without touching ``files/``) and its
+    ``files/`` and ``search_internal/`` folders. A result whose fingerprint is
+    unchanged is not classified again.
     """
     output_path = Path(output_path)
     fingerprint = []
@@ -75,6 +77,8 @@ def stat_fingerprint(output_path: Path) -> List:
         Path(f"{output_path}{Product.ZIP}"),
         Path(f"{output_path}{Product.STATUS}"),
         output_path / str(Product.COMPLETED),
+        output_path / ".identifier",
+        output_path / ".custom_identifier",
         output_path / "files",
         output_path / "files" / "search_internal",
     ):
@@ -164,7 +168,9 @@ def _read_metadata(record: ResultRecord, contents: _Contents, output_path: Path)
     class_path = search.get("class_path")
     record.search = class_path.rsplit(".", 1)[-1] if class_path else None
 
-    custom = (contents.text(".custom_identifier") or "").strip()
+    # The custom identifier exactly as given, not stripped (``"run"`` and ``" run"``
+    # are different identifiers).
+    custom = contents.text(".custom_identifier")
     record.identifier = (
         custom or _identifier_of(contents.text(".identifier"))
     ) or (

@@ -519,11 +519,13 @@ class DirectoryPaths(AbstractPaths):
                 else self.is_identifier_in_paths
             ),
             parent=self,
+            # Through the constructor, so a custom ``identifier`` is recorded like any
+            # other (``save_identifier`` writes its ``.custom_identifier``).
+            identifier=identifier,
         )
         child.model = self.model
         child.search = self.search
         child.analysis_tag = self.analysis_tag
-        child._identifier = identifier
         return child
 
     def for_sub_analysis(self, analysis_name: str):
