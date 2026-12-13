@@ -254,6 +254,29 @@ def log_fit_start(search, analysis):
     logger.info(search.quick_update_message)
 
 
+def restore_output(search, analysis):
+    """
+    Point ``search.paths`` at this fit's output and make it resumable: set the
+    identifier's ``unique_tag`` and ``analysis_tag`` (``Analysis.identifier_tag``),
+    refuse an output recorded with another analysis tag
+    (``AbstractPaths.check_analysis_tag``), ``restore`` a zipped output, then check
+    the restored output again.
+
+    The first check reads both stores, the output directory and its zip, before
+    ``restore`` may replace an incomplete directory with the zip's contents or delete
+    the zip; the second covers whatever ``restore`` put in place. Both run before
+    ``modify_before_fit`` and ``pre_fit_output``, which write to the output, so a
+    refused resume or reload leaves it untouched.
+    """
+    from autofit.non_linear.analysis import identifier_tag_of
+
+    search.paths.unique_tag = search.unique_tag
+    search.paths.analysis_tag = identifier_tag_of(analysis)
+    search.paths.check_analysis_tag(archive=True)
+    search.paths.restore()
+    search.paths.check_analysis_tag()
+
+
 def resolve_fit_parallel(search, analysis, model=None):
     """
     Resolve a fit's worker count once ``modify_before_fit`` has resolved the analysis's

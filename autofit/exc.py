@@ -62,6 +62,14 @@ class SearchException(Exception):
     pass
 
 
+class AnalysisTagMismatch(SearchException):
+    """
+    A fit refused to resume or reload an output recorded with another analysis tag
+    (``Analysis.identifier_tag``). The refusal leaves the output untouched, so it is
+    not recorded as a failed attempt of that output's fit.
+    """
+
+
 class SearchBudgetExceeded(SearchException):
     """A search reached its budget before it produced any posterior samples."""
 

@@ -22,7 +22,6 @@ import os
 import zipfile
 import zlib
 from datetime import datetime, timezone
-from hashlib import md5
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional
 
@@ -139,7 +138,9 @@ def _identifier_of(description: Optional[str]) -> Optional[str]:
     """
     if not description:
         return None
-    return md5(".".join(description.split("\n")).encode("utf-8")).hexdigest()
+    from autofit.mapper.identifier import identifier_from_description
+
+    return identifier_from_description(description)
 
 
 def _path_of(value) -> Optional[str]:

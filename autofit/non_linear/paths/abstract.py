@@ -1,6 +1,7 @@
 import datetime as dt
 import logging
 import os
+import json
 import re
 import shutil
 import zipfile
@@ -113,6 +114,17 @@ def zip_is_complete(zip_path) -> bool:
     _zip_complete_cache[zip_path] = (key, complete)
 
     return complete
+
+
+NOT_RECORDED = object()
+"""
+``AbstractPaths.recorded_analysis_tag`` when the output holds no analysis tag record.
+"""
+
+ANALYSIS_TAG_FILE = "analysis_tag"
+"""
+The name of the analysis tag record, ``files/analysis_tag.json``.
+"""
 
 
 class AbstractPaths(ABC):
@@ -230,6 +242,81 @@ class AbstractPaths(ABC):
     def save_unique_tag(self, is_grid_search=False):
         pass
 
+    def save_analysis_tag(self):
+        """
+        Record ``analysis_tag`` in the output (``files/analysis_tag.json``) when it is
+        set, so a later fit at the same output can be checked against it
+        (``check_analysis_tag``). Paths without output record nothing.
+        """
+
+    def recorded_analysis_tag(self):
+        """
+        The analysis tag recorded in this output, or ``NOT_RECORDED`` when the output
+        holds no record (an untagged fit, or output written before the tag existed).
+        """
+        return NOT_RECORDED
+
+    def recorded_analysis_tag_in_archive(self):
+        """
+        The analysis tag recorded in this output's ``.zip`` (its
+        ``files/analysis_tag.json`` member), or ``NOT_RECORDED`` when there is no zip,
+        it holds no record or it cannot be read (``restore`` quarantines an unreadable
+        zip). Reads the archive only: nothing is extracted or written.
+        """
+        zip_path = Path(self._zip_path)
+        if not zip_path.exists():
+            return NOT_RECORDED
+        try:
+            with zipfile.ZipFile(zip_path, "r") as f:
+                try:
+                    data = f.read(f"files/{ANALYSIS_TAG_FILE}.json")
+                except KeyError:
+                    return NOT_RECORDED
+        except (zipfile.BadZipFile, OSError):
+            return NOT_RECORDED
+        return json.loads(data)["analysis_tag"]
+
+    def check_analysis_tag(
+        self, analysis_tag: Optional[str] = NOT_RECORDED, archive: bool = False
+    ):
+        """
+        Raise ``AnalysisTagMismatch`` (a ``SearchException``) when this output records
+        an analysis tag that differs from ``analysis_tag`` (by default this paths'
+        ``analysis_tag``), the tag of the analysis about to resume or reload it.
+
+        With ``archive`` the output's ``.zip`` is checked too
+        (``recorded_analysis_tag_in_archive``). The search does this before
+        ``restore``, which may replace an incomplete output directory with the zip's
+        contents or delete the zip, and checks the restored output again afterwards,
+        all before any pre-fit output is written, so a refused resume leaves the
+        output (directory and zip) exactly as it was. The identifier already separates
+        tagged fits, but a custom ``identifier=`` or ``is_identifier_in_paths=False``
+        bypasses it, so this check is what protects those. An output with no record
+        is not checked (it was untagged, or predates the tag).
+        """
+        if analysis_tag is NOT_RECORDED:
+            analysis_tag = self.analysis_tag
+
+        stores = [(self.output_path, self.recorded_analysis_tag)]
+        if archive:
+            stores.append((self._zip_path, self.recorded_analysis_tag_in_archive))
+
+        for where, recorded_of in stores:
+            recorded = recorded_of()
+            if recorded is NOT_RECORDED or recorded == analysis_tag:
+                continue
+
+            from autofit import exc
+
+            raise exc.AnalysisTagMismatch(
+                f"The output at {where} was written by a fit whose analysis "
+                f"tag (Analysis.identifier_tag) is {recorded!r}, but the analysis now "
+                f"resuming or reloading it has tag {analysis_tag!r}. Resuming would "
+                f"mix two kinds of fit in one output, so it is refused and nothing "
+                f"was written. Fit with an analysis whose tag matches, or use another "
+                f"output path."
+            )
+
     def __str__(self):
         return str(self.output_path)
 
@@ -287,6 +374,12 @@ class AbstractPaths(ABC):
     search = IdentifierField()
     model = IdentifierField()
     unique_tag = IdentifierField()
+    analysis_tag = IdentifierField()
+    """
+    The opaque tag the fitted ``Analysis`` contributes to the identifier
+    (``Analysis.identifier_tag``). ``None`` (the default) adds nothing, so the
+    identifier is exactly what it was before the tag existed.
+    """
 
     @property
     def non_linear_name(self):
@@ -311,7 +404,11 @@ class AbstractPaths(ABC):
 
             if self.unique_tag is not None:
                 identifier_list.append(self.unique_tag)
-            self.__identifier = Identifier(identifier_list)
+            # Not in the ``hash_list``: a tag switches the identifier to its own
+            # encoding (``Identifier``), so it never hashes like any ``unique_tag``.
+            self.__identifier = Identifier(
+                identifier_list, analysis_tag=self.analysis_tag
+            )
 
         return self.__identifier
 

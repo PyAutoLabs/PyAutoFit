@@ -18,6 +18,21 @@ from .latent import Latent, latent_samples_from
 logger = logging.getLogger(__name__)
 
 
+def identifier_tag_of(analysis) -> Optional[str]:
+    """
+    The ``identifier_tag`` of ``analysis`` (``None`` for an object without the hook),
+    checked to be a string or ``None``.
+    """
+    hook = getattr(analysis, "identifier_tag", None)
+    tag = hook() if callable(hook) else None
+    if tag is not None and not isinstance(tag, str):
+        raise TypeError(
+            f"{type(analysis).__name__}.identifier_tag() must return a str or None, "
+            f"not {type(tag).__name__} ({tag!r})."
+        )
+    return tag
+
+
 class Analysis(ABC):
     """
     Protocol for an analysis. Defines methods that can or
@@ -318,6 +333,35 @@ class Analysis(ABC):
         ``inputs`` (a dict of name to the path of each input file, which are hashed)
         and ``centre`` (a sequence of numbers, e.g. a cutout centre). The default,
         ``None``, records only the search's ``unique_tag`` as the ``object_id``.
+
+        No library built on PyAutoFit overrides this yet, so fits record only the
+        ``object_id`` unless a user's own ``Analysis`` overrides it.
+        """
+        return None
+
+    def identifier_tag(self) -> Optional[str]:
+        """
+        An opaque tag this analysis contributes to the fit's identifier, or ``None``
+        (the default) for none.
+
+        Override to return a short string when fits of the same model and search must
+        not share an output folder because of something the analysis knows and the
+        model does not (e.g. a convention its data follows). When it is not ``None``:
+
+        - the tag is hashed into the identifier, after ``unique_tag``, so tagged and
+          untagged fits (and fits with different tags) get different output folders;
+          with ``None`` the identifier is exactly as it would be without this hook;
+        - it is recorded in ``files/analysis_tag.json``, and a fit that resumes or
+          reloads an output recording a different tag raises before writing anything.
+          This also protects a custom ``identifier=`` and
+          ``is_identifier_in_paths=False``, which bypass the hash;
+        - it is echoed into ``files/dataset_identity.json`` for the results index.
+
+        Every factor of a ``FactorGraphModel`` must return the same tag.
+
+        Not checked: a model loaded on its own with ``af.Model.from_json`` and fitted
+        with an analysis of another tag. Converting results between tags is the job of
+        a dedicated migration helper, not of this check.
         """
         return None
 

@@ -11,8 +11,10 @@ results index (``autofit.results``) joins on it, so duplicate fits of one object
 fits of the wrong input become detectable.
 
 The inputs come from ``Analysis.dataset_identity()``, which returns ``None`` by default;
-the record then carries only the ``object_id`` (the search's ``unique_tag``). Datasets
-that know their input files (PyAutoArray / PyAutoLens) fill it in.
+the record then carries only the ``object_id`` (the search's ``unique_tag``). No library
+built on PyAutoFit overrides it yet; a user's ``Analysis`` can. When the analysis has an
+``identifier_tag`` the record also carries it as ``analysis_tag``, for the index only:
+the check that refuses a resume across tags reads ``files/analysis_tag.json``.
 
 ``general.output.dataset_identity: false`` turns the record off and
 ``general.output.dataset_identity_sha256: false`` skips the hashing (paths and sizes
@@ -113,7 +115,10 @@ def _input_entry(path, sha256: bool) -> Dict:
 
 
 def dataset_identity_document(
-    identity: Optional[Dict], unique_tag: Optional[str], sha256: bool = True
+    identity: Optional[Dict],
+    unique_tag: Optional[str],
+    sha256: bool = True,
+    analysis_tag: Optional[str] = None,
 ) -> Dict:
     """
     The ``dataset_identity.json`` document (``schema`` 1) for the identity an
@@ -130,6 +135,9 @@ def dataset_identity_document(
         none.
     sha256
         Whether to hash each input.
+    analysis_tag
+        The fit's ``Analysis.identifier_tag``, recorded as ``analysis_tag`` when not
+        ``None`` (left out otherwise, so untagged records are unchanged).
     """
     identity = dict(identity or {})
 
@@ -141,7 +149,7 @@ def dataset_identity_document(
     if centre is not None:
         centre = [float(value) for value in centre]
 
-    return {
+    document = {
         "schema": SCHEMA,
         "object_id": identity.get("object_id") or unique_tag,
         "external_ids": dict(identity.get("external_ids") or {}),
@@ -153,6 +161,9 @@ def dataset_identity_document(
         "versions": library_versions(),
         "written": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if analysis_tag is not None:
+        document["analysis_tag"] = analysis_tag
+    return document
 
 
 def _differences(old: Dict, new: Dict):
@@ -191,6 +202,7 @@ def write_dataset_identity(search, analysis) -> Optional[Path]:
             identity,
             unique_tag=getattr(paths, "unique_tag", None),
             sha256=dataset_identity_sha256(),
+            analysis_tag=getattr(paths, "analysis_tag", None),
         )
         path = Path(paths._files_path) / str(Product.DATASET_IDENTITY)
 

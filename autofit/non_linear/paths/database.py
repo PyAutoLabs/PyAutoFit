@@ -4,7 +4,7 @@ import shutil
 from typing import Optional, Union, TYPE_CHECKING
 
 from autonerves.output import conditional_output, should_output
-from .abstract import AbstractPaths
+from .abstract import ANALYSIS_TAG_FILE, NOT_RECORDED, AbstractPaths
 import numpy as np
 
 from autonerves.dictable import to_dict, from_dict
@@ -36,6 +36,8 @@ class DatabasePaths(AbstractPaths):
         )
         self.session = session
         self._fit = None
+        # The ``analysis_tag`` when ``_fit`` was cached (see ``fit``).
+        self._fit_analysis_tag = None
         self.save_all_samples = save_all_samples
         self.unique_tag = unique_tag
 
@@ -106,8 +108,44 @@ class DatabasePaths(AbstractPaths):
         )
         child.model = self.model
         child.search = self.search
+        child.analysis_tag = self.analysis_tag
         child._identifier = identifier
         return child
+
+    def save_analysis_tag(self):
+        """
+        Record ``analysis_tag`` as the fit's ``analysis_tag`` json when it is set
+        (directly, not through ``save_json``, so ``output.yaml`` cannot switch it off).
+        """
+        if self.analysis_tag is not None:
+            self.fit.set_json(ANALYSIS_TAG_FILE, {"analysis_tag": self.analysis_tag})
+
+    def recorded_analysis_tag(self):
+        """
+        The tag recorded on the database row of the current identifier, read without
+        touching the session: no row is created or staged, no parent is assigned and
+        nothing is flushed, so checking an output (tagged or not) never writes to the
+        database. A cached row of another identifier is not consulted.
+        """
+        fit = self._existing_fit()
+        if fit is None:
+            return NOT_RECORDED
+        try:
+            return fit.get_json(ANALYSIS_TAG_FILE)["analysis_tag"]
+        except KeyError:
+            return NOT_RECORDED
+
+    def _existing_fit(self) -> Optional["Fit"]:
+        """
+        The row stored under the current identifier, or ``None`` when there is none.
+        """
+        from autofit.database.model import Fit
+
+        identifier = self.identifier
+        if self._fit is not None and self._fit.id == identifier:
+            return self._fit
+        with self.session.no_autoflush:
+            return self.session.query(Fit).filter(Fit.id == identifier).one_or_none()
 
     def zip_remove(self):
         """
@@ -244,7 +282,21 @@ class DatabasePaths(AbstractPaths):
         from autofit.database.model import Fit
         from autofit.database.sqlalchemy_ import sa
 
+        if (
+            self._fit is not None
+            and (
+                self.analysis_tag is not None
+                or getattr(self, "_fit_analysis_tag", None) is not None
+            )
+            and self._fit.id != self.identifier
+        ):
+            # The identifier changed since the row was cached and a tag is involved
+            # (e.g. the search was reused for an analysis of another tag): the cached
+            # row belongs to the other fit. Untagged fits keep the cached row, as
+            # before the tag existed.
+            self._fit = None
         if self._fit is None:
+            self._fit_analysis_tag = self.analysis_tag
             try:
                 self._fit = (
                     self.session.query(Fit).filter(Fit.id == self.identifier).one()
@@ -350,6 +402,7 @@ class DatabasePaths(AbstractPaths):
             self.save_json("info", info)
         self.save_json("search", to_dict(self.search))
         self.save_json("model", to_dict(self.model))
+        self.save_analysis_tag()
 
         from autofit.database.aggregator.info import Info
 
