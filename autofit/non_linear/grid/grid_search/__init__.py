@@ -7,6 +7,7 @@ from typing import List, Tuple, Union, Type, Optional, Dict
 from autonerves.dictable import to_dict
 from autofit import exc
 from autofit.mapper import prior as p
+from autofit.non_linear.analysis.analysis import identifier_tag_of
 from autofit.non_linear.parallel import Process, effective_number_of_cores
 from autofit.non_linear.paths.database import DatabasePaths
 from autofit.text.formatter import write_table
@@ -191,6 +192,9 @@ class GridSearch:
         """
         self.paths.model = model
         self.paths.search = self
+        # In the grid's identifier, which names every cell's folder; each cell's
+        # paths inherit it (``create_child``) and its fit checks it.
+        self.paths.analysis_tag = identifier_tag_of(analysis)
 
         self.logger.info("Running grid search...")
 

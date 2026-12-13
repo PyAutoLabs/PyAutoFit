@@ -31,6 +31,7 @@ from autofit.non_linear.search.runtime import (  # noqa: F401
     log_fit_start,
     number_of_cores_request,
     resolve_fit_parallel,
+    restore_output,
     quick_update_message,
     warn_deprecated_jax_knob,
     warn_if_threads_unpinned,
@@ -310,9 +311,7 @@ class NonLinearSearch(
 
         model = analysis.modify_model(model)
         self.paths.model = model
-        self.paths.unique_tag = self.unique_tag
-
-        self.paths.restore()
+        restore_output(self, analysis)
 
         model.freeze()
         analysis = analysis.modify_before_fit(paths=self.paths, model=model)

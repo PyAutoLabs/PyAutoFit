@@ -4,7 +4,7 @@ import shutil
 from typing import Optional, Union, TYPE_CHECKING
 
 from autonerves.output import conditional_output, should_output
-from .abstract import AbstractPaths
+from .abstract import ANALYSIS_TAG_FILE, NOT_RECORDED, AbstractPaths
 import numpy as np
 
 from autonerves.dictable import to_dict, from_dict
@@ -106,8 +106,23 @@ class DatabasePaths(AbstractPaths):
         )
         child.model = self.model
         child.search = self.search
+        child.analysis_tag = self.analysis_tag
         child._identifier = identifier
         return child
+
+    def save_analysis_tag(self):
+        """
+        Record ``analysis_tag`` as the fit's ``analysis_tag`` json when it is set
+        (directly, not through ``save_json``, so ``output.yaml`` cannot switch it off).
+        """
+        if self.analysis_tag is not None:
+            self.fit.set_json(ANALYSIS_TAG_FILE, {"analysis_tag": self.analysis_tag})
+
+    def recorded_analysis_tag(self):
+        try:
+            return self.fit.get_json(ANALYSIS_TAG_FILE)["analysis_tag"]
+        except KeyError:
+            return NOT_RECORDED
 
     def zip_remove(self):
         """
@@ -350,6 +365,7 @@ class DatabasePaths(AbstractPaths):
             self.save_json("info", info)
         self.save_json("search", to_dict(self.search))
         self.save_json("model", to_dict(self.model))
+        self.save_analysis_tag()
 
         from autofit.database.aggregator.info import Info
 

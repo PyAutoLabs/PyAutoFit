@@ -109,6 +109,14 @@ class AnalysisFactor(AbstractModelFactor):
         if isinstance(factor, FactorCallable):
             factor.analysis = analysis
 
+    def identifier_tag(self):
+        """
+        The wrapped analysis's ``identifier_tag`` (``Analysis.identifier_tag``).
+        """
+        from autofit.non_linear.analysis.analysis import identifier_tag_of
+
+        return identifier_tag_of(self.analysis)
+
     @property
     def setup_is_default(self) -> bool:
         """

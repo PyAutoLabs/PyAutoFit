@@ -109,6 +109,38 @@ class FactorGraphModel(AbstractDeclarativeFactor):
                 model_factors.append(model_factor)
         return model_factors
 
+    def identifier_tag(self) -> Optional[str]:
+        """
+        The one ``identifier_tag`` of the analyses this graph wraps
+        (``Analysis.identifier_tag``), or ``None`` when none sets one.
+
+        The graph is fitted, and its output identified, as one analysis, so its
+        analyses must agree: a ``SearchException`` names the factors when they return
+        different tags (``None`` counts as a tag here, so a mix of tagged and untagged
+        analyses also raises). Factors that wrap no analysis (hierarchical and prior
+        factors) are not consulted.
+        """
+        from autofit import exc
+        from autofit.non_linear.analysis.analysis import identifier_tag_of
+
+        tags = {}
+        for factor in self._flat_factors():
+            if isinstance(factor, AnalysisFactor):
+                tags[factor.name] = identifier_tag_of(factor.analysis)
+            elif isinstance(factor, FactorGraphModel):
+                tags[factor.name] = factor.identifier_tag()
+
+        distinct = set(tags.values())
+        if len(distinct) <= 1:
+            return next(iter(distinct), None)
+
+        listing = "; ".join(f"{name}: {tag!r}" for name, tag in tags.items())
+        raise exc.SearchException(
+            f"The FactorGraphModel {self.name} is fitted as one analysis, but its "
+            f"analyses return different identifier tags (Analysis.identifier_tag): "
+            f"{listing}. Every analysis in the graph must return the same tag."
+        )
+
     def factors_disagreeing_on_backend(self) -> List[str]:
         """
         The names of the factors whose ``is_jax`` differs from the graph's.

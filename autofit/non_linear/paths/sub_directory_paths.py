@@ -69,6 +69,7 @@ class SubDirectoryPathsDirectory(
             self.parent = parent.parent
         else:
             self.parent = parent
+        self.analysis_tag = getattr(parent, "analysis_tag", None)
 
     @property
     def output_path(self) -> Path:
@@ -118,6 +119,7 @@ class SubDirectoryPathsDatabase(
             )
         else:
             self.parent = parent
+        self.analysis_tag = getattr(parent, "analysis_tag", None)
 
     @property
     def output_path(self) -> Path:

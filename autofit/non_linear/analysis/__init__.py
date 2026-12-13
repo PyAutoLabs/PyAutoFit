@@ -1,1 +1,1 @@
-from .analysis import Analysis
+from .analysis import Analysis, identifier_tag_of

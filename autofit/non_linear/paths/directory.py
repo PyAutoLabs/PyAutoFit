@@ -19,7 +19,13 @@ from autofit.non_linear.samples.samples import Samples
 from autofit.model_figure.config import model_figure_enabled
 from autofit.non_linear.test_mode import skip_visualization
 
-from .abstract import AbstractPaths, _test_mode_segment, zip_is_complete
+from .abstract import (
+    ANALYSIS_TAG_FILE,
+    NOT_RECORDED,
+    AbstractPaths,
+    _test_mode_segment,
+    zip_is_complete,
+)
 from ..checkpoint import load_legacy_search_internal
 
 from ..samples import load_from_table
@@ -384,6 +390,7 @@ class DirectoryPaths(AbstractPaths):
 
         self.save_identifier()
         self.save_parent_identifier()
+        self.save_analysis_tag()
         self._save_model_info(model=self.model)
         # VisualiseGraph(
         #     model=self.model,
@@ -414,6 +421,32 @@ class DirectoryPaths(AbstractPaths):
             with open_(self._parent_identifier_path, "w+") as f:
                 f.write(self.parent.identifier)
             self.parent.save_unique_tag()
+
+    @property
+    def _analysis_tag_path(self) -> Path:
+        # Not ``_files_path``, which creates ``files/``: reading the record must not
+        # write to an output it may refuse.
+        return self.output_path / "files" / f"{ANALYSIS_TAG_FILE}.json"
+
+    def save_analysis_tag(self):
+        """
+        Write ``files/analysis_tag.json`` when ``analysis_tag`` is set. Written
+        directly rather than through ``save_json``, so ``output.yaml`` cannot switch
+        off the record the resume check depends on.
+        """
+        if self.analysis_tag is None:
+            return
+        path = self._analysis_tag_path
+        os.makedirs(path.parent, exist_ok=True)
+        with open_atomic(path) as f:
+            json.dump({"analysis_tag": self.analysis_tag}, f, indent=4)
+
+    def recorded_analysis_tag(self):
+        try:
+            with open_(self._analysis_tag_path) as f:
+                return json.load(f)["analysis_tag"]
+        except FileNotFoundError:
+            return NOT_RECORDED
 
     def save_unique_tag(self, is_grid_search=False):
         if is_grid_search:
@@ -473,6 +506,7 @@ class DirectoryPaths(AbstractPaths):
         )
         child.model = self.model
         child.search = self.search
+        child.analysis_tag = self.analysis_tag
         child._identifier = identifier
         return child
 
