@@ -12,6 +12,7 @@ from autonerves.jax_wrapper import register_pytree_node, register_pytree_node_cl
 _ENABLED = False
 _REGISTERED_INSTANCE_CLASSES: set = set()
 _CLASS_FIELD_CLASSIFIERS: dict = {}
+_CLASS_SUB_MODEL_FIELDS: dict = {}
 _CLASS_CONSTRUCTOR_ARGS: dict = {}
 
 
@@ -106,12 +107,27 @@ def register_model(model) -> bool:
         if isinstance(node, Model):
             cls = node.cls
             classifier = _CLASS_FIELD_CLASSIFIERS.setdefault(cls, {})
+            sub_model_fields = _CLASS_SUB_MODEL_FIELDS.setdefault(cls, set())
             for name, value in node.items():
-                is_dynamic = isinstance(value, (Prior, AbstractPriorModel, TuplePrior))
-                # setdefault: earliest classification wins. Different models
-                # sharing the same cls (e.g. lens vs source Galaxy) may
-                # declare different attribute sets; we accumulate them all.
-                classifier.setdefault(name, is_dynamic)
+                # Different models sharing the same cls (e.g. lens vs source
+                # Galaxy) may declare different attribute sets; we accumulate
+                # them all.
+                if isinstance(value, Collection) or (
+                    isinstance(value, Model) and _instances_carry_dict(value.cls)
+                ):
+                    # A sub-model in any model counts, whatever the order.
+                    sub_model_fields.add(name)
+                elif value is not None:
+                    # setdefault: earliest classification wins, so a fixed
+                    # redshift stays constant if a later model frees it. None
+                    # says nothing about the attribute, so it is not recorded.
+                    # AbstractPriorModel here covers those resolving to numbers
+                    # or arrays (``af.Model(int)``, ``af.Array``, compound
+                    # priors).
+                    classifier.setdefault(
+                        name,
+                        isinstance(value, (Prior, AbstractPriorModel, TuplePrior)),
+                    )
             _CLASS_CONSTRUCTOR_ARGS.setdefault(
                 cls, tuple(node.constructor_argument_names)
             )
@@ -165,9 +181,15 @@ def _build_instance_pytree_funcs(cls):
       (``sorted(..., key=lambda g: g.redshift)``) and for ``isinstance``
       dispatch on concrete kwargs (``isinstance(obj, Pixelization)``).
 
-    Classification is read from the shared ``_CLASS_FIELD_CLASSIFIERS`` dict,
-    which is updated by every ``register_model`` call. Attributes unknown to
-    the classifier (never declared on any walked model) default to constant —
+    Classification is read from the shared ``_CLASS_FIELD_CLASSIFIERS`` and
+    ``_CLASS_SUB_MODEL_FIELDS`` dicts, which are updated by every
+    ``register_model`` call. An attribute that is a sub-model (of a class whose
+    instances are objects, not numbers or arrays) in any registered model is
+    dynamic whenever its value is a model instance, regardless of registration
+    order; a ``None`` or an object of an unregistered class in the same
+    attribute stays constant. An attribute that is a fixed number in one model
+    and a prior in another keeps its earliest classification. Attributes unknown
+    to both (never declared on any walked model) default to constant —
     safer than tracing an unknown object — with one override: an attribute
     whose *value* is a JAX array or tracer is always a dynamic child,
     whatever the classifier says. Such values arise from attributes derived
@@ -189,8 +211,17 @@ def _build_instance_pytree_funcs(cls):
             return any(_is_jax_value(v) for v in value)
         return False
 
+    def _is_model_instance(value):
+        from autofit.mapper.model import ModelInstance
+
+        return (
+            isinstance(value, ModelInstance)
+            or type(value) in _REGISTERED_INSTANCE_CLASSES
+        )
+
     def _partition(instance):
         classifier = _CLASS_FIELD_CLASSIFIERS.get(cls, {})
+        sub_model_fields = _CLASS_SUB_MODEL_FIELDS.get(cls, ())
         ctor_dyn: list = []
         ctor_const: list = []
         attr_dyn: list = []
@@ -198,7 +229,11 @@ def _build_instance_pytree_funcs(cls):
         for name, value in vars(instance).items():
             if name.startswith("_") or name in ("cls", "id"):
                 continue
-            is_dynamic = classifier.get(name, False) or _is_jax_value(value)
+            is_dynamic = (
+                classifier.get(name, False)
+                or _is_jax_value(value)
+                or (name in sub_model_fields and _is_model_instance(value))
+            )
             in_ctor = name in constructor_arg_set
             if in_ctor and is_dynamic:
                 ctor_dyn.append((name, value))
