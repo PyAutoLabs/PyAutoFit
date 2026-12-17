@@ -331,9 +331,41 @@ class TransformedMessage(MessageInterface):
     def invert_sufficient_statistics(self, sufficient_statistics):
         return self.base_message.invert_sufficient_statistics(sufficient_statistics)
 
-    @inverse_transform
-    def value_for(self, unit):
-        return self.base_message.value_for(unit)
+    def value_for(self, unit, xp=np):
+        """
+        The physical value at a unit value: the base message's inverse CDF, carried
+        base -> physical through the transform stack.
+
+        Parameters
+        ----------
+        unit
+            A unit value between 0 and 1.
+        xp
+            Array-module to dispatch on (``numpy`` or ``jax.numpy``). Default ``numpy``.
+        """
+        if xp is np:
+            return self._inverse_transform(self.base_message.value_for(unit))
+        value = self.base_message.value_for(unit, xp=xp)
+        for _transform in self.transforms:
+            value = _transform.inv_transform_jax(value)
+        return value
+
+    def log_prior_from_value(self, value, xp=np):
+        """
+        The log density at a physical value, up to the additive constant the base
+        message's own ``log_prior_from_value`` drops.
+
+        The log Jacobian of the transform stack is kept in full, constants included.
+        ``value`` must lie inside the support; the caller enforces the bounds.
+        """
+        if xp is np:
+            base, log_det = self._transform_det(value)
+            return self.base_message.log_prior_from_value(base) + log_det
+        log_det = 0.0
+        for _transform in reversed(self.transforms):
+            value, _log_det = _transform.transform_det_jax(value)
+            log_det = log_det + _log_det
+        return self.base_message.log_prior_from_value(value, xp=xp) + log_det
 
     @transform
     def calc_log_base_measure(self, x, xp=np) -> np.ndarray:

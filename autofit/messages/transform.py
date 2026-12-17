@@ -114,6 +114,22 @@ class AbstractDensityTransform(ABC):
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, LinearOperator]:
         return (self.transform(x), *self.log_det_grad(x), self.jacobian(x))
 
+    def inv_transform_jax(self, x):
+        """
+        `inv_transform` in JAX-traceable operations.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no JAX implementation"
+        )
+
+    def transform_det_jax(self, x):
+        """
+        `transform` and the log of its Jacobian in JAX-traceable operations.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} has no JAX implementation"
+        )
+
     def transform_func(self, func):
         @wraps(func)
         def transformed_func(*args, **kwargs):
@@ -200,21 +216,60 @@ class LinearShiftTransform(LinearTransform):
             warnings.simplefilter("ignore")
             return x * self.scale + self.shift
 
+    def inv_transform_jax(self, x):
+        return x * self.scale + self.shift
+
     def transform(self, x: np.ndarray) -> np.ndarray:
         return (x - self.shift) / self.scale
+
+    def transform_det_jax(self, x):
+        return (x - self.shift) / self.scale, -np.log(self.scale)
 
     def log_det(self, x: np.ndarray) -> np.ndarray:
         return -np.log(self.scale) * np.ones_like(x)
 
 
 class FunctionTransform(AbstractDensityTransform):
-    def __init__(self, func, inv_func, grad, hess=None, args=(), func_grad_hess=None):
+    # Class defaults, for a transform unpickled from a version without them.
+    jax_inv_func = None
+    jax_func_log_det = None
+
+    def __init__(
+        self,
+        func,
+        inv_func,
+        grad,
+        hess=None,
+        args=(),
+        func_grad_hess=None,
+        jax_inv_func=None,
+        jax_func_log_det=None,
+    ):
+        """
+        A transform given by a function, its inverse and its derivatives.
+
+        The two `jax_` functions are the JAX-traceable counterparts of `inv_func` and
+        of `func` with its log Jacobian. They are optional: a transform without them
+        raises `NotImplementedError` when a JAX value is asked of it.
+        """
         self.func = func
         self.inv_func = inv_func
         self.grad = grad
         self.hess = hess
         self.args = args
         self.func_grad_hess = func_grad_hess
+        self.jax_inv_func = jax_inv_func
+        self.jax_func_log_det = jax_func_log_det
+
+    def inv_transform_jax(self, x):
+        if self.jax_inv_func is None:
+            return super().inv_transform_jax(x)
+        return self.jax_inv_func(x, *self.args)
+
+    def transform_det_jax(self, x):
+        if self.jax_func_log_det is None:
+            return super().transform_det_jax(x)
+        return self.jax_func_log_det(x, *self.args)
 
     def transform(self, x):
 
@@ -273,7 +328,27 @@ def log3(x):
     return np.log(x), ix, -np.square(ix)
 
 
-log_transform = FunctionTransform(np.log, np.exp, np.reciprocal, func_grad_hess=log3)
+def _exp_jax(x):
+    import jax.numpy as jnp
+
+    return jnp.exp(x)
+
+
+def _log_det_jax(x):
+    import jax.numpy as jnp
+
+    log_x = jnp.log(x)
+    return log_x, -log_x
+
+
+log_transform = FunctionTransform(
+    np.log,
+    np.exp,
+    np.reciprocal,
+    func_grad_hess=log3,
+    jax_inv_func=_exp_jax,
+    jax_func_log_det=_log_det_jax,
+)
 
 
 def _log_10_inv(x):
@@ -288,7 +363,21 @@ def log10_3(x):
     return np.log10(x), ix, -ix/x
 
 # TODO: what should func_grad_hess look like? np.log10, ... ?
-log_10_transform = FunctionTransform(np.log10, _log_10_inv, _log10_recip, func_grad_hess=log10_3)
+def _log10_det_jax(x):
+    import jax.numpy as jnp
+
+    log_x = jnp.log(x)
+    return log_x / LOG10, -log_x - np.log(LOG10)
+
+
+log_10_transform = FunctionTransform(
+    np.log10,
+    _log_10_inv,
+    _log10_recip,
+    func_grad_hess=log10_3,
+    jax_inv_func=_log_10_inv,
+    jax_func_log_det=_log10_det_jax,
+)
 
 
 def sigmoid(x, scale=1, shift=0):
@@ -358,8 +447,26 @@ def lazy_ndtri(x):
     from scipy.special import ndtri
     return ndtri(x)
 
+def _ndtr_jax(x):
+    from jax.scipy.special import ndtr
+
+    return ndtr(x)
+
+
+def _ndtri_det_jax(x):
+    from jax.scipy.special import ndtri
+
+    z = ndtri(x)
+    return z, 0.5 * z**2 + 0.5 * np.log(2 * np.pi)
+
+
 phi_transform = FunctionTransform(
-    lazy_ndtri, lazy_ndtr, ndtri_grad, func_grad_hess=ndtri_grad_hess
+    lazy_ndtri,
+    lazy_ndtr,
+    ndtri_grad,
+    func_grad_hess=ndtri_grad_hess,
+    jax_inv_func=_ndtr_jax,
+    jax_func_log_det=_ndtri_det_jax,
 )
 
 

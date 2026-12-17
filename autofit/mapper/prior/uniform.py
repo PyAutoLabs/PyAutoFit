@@ -71,7 +71,7 @@ class UniformPrior(Prior):
         tuple
             A (children, aux_data) pair where children are (lower_limit, upper_limit, id).
         """
-        return (self.lower_limit, self.upper_limit, self.id), ()
+        return (self.lower_limit, self.upper_limit, self.id), self._tree_aux_data
 
     @property
     def width(self):
@@ -152,7 +152,8 @@ class UniformPrior(Prior):
             Array-module to dispatch on (``numpy`` or ``jax.numpy``). Default ``numpy``.
             The NumPy path preserves the historical ``float(round(..., 14))`` snap
             (used as a hash key in ``model.priors``); the JAX path uses the
-            closed-form ``lower + (upper - lower) * unit`` so the trace stays symbolic.
+            closed-form ``lower + (upper - lower) * unit`` so the trace stays symbolic,
+            or the message's own inverse CDF if the message has been replaced.
 
         Returns
         -------
@@ -170,6 +171,8 @@ class UniformPrior(Prior):
             return float(
                 round(super().value_for(unit), 14)
             )
+        if not self.has_constructor_message:
+            return self.message.value_for(unit, xp=xp)
         return self.lower_limit + (self.upper_limit - self.lower_limit) * unit
 
     def log_prior_from_value(self, value, xp=np):
@@ -190,7 +193,12 @@ class UniformPrior(Prior):
         the NumPy-path searches that form a log posterior (Emcee, Zeus, Drawer, LBFGS) —
         see PyAutoFit#1489. The ``-inf`` is what makes an out-of-box MCMC proposal a
         rejected move.
+
+        If the prior's message has been replaced (see ``has_constructor_message``) the
+        density is that message's, with the same bounds.
         """
+        if not self.has_constructor_message:
+            return self._message_log_prior_from_value(value, xp=xp)
         if xp is np and np.ndim(value) == 0:
             return 0.0 if self.lower_limit <= value <= self.upper_limit else -np.inf
         in_bounds = (value >= self.lower_limit) & (value <= self.upper_limit)
@@ -199,4 +207,6 @@ class UniformPrior(Prior):
     def log_normalisation(self, xp=np) -> float:
         """The constant ``-log(upper - lower)`` dropped from ``log_prior_from_value``
         (which returns ``0.0``). See ``Prior.log_normalisation``."""
+        if not self.has_constructor_message:
+            return self._message_log_normalisation(xp=xp)
         return -xp.log(self.upper_limit - self.lower_limit)
