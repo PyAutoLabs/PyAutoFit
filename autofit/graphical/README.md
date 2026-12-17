@@ -133,12 +133,16 @@ tilted distribution is then *fitted* by the factor's optimiser:
   outer node `s_j` by a conditional Laplace approximation (mode
   `m_j` by quasi-Newton warm-started from the previous node, polished
   by Newton steps on central differences of the tilted log-density
-  *values*, covariance `Σ_j = (−H_j)⁻¹`), which is exact when the
-  conditional is Gaussian — the hierarchical-Gaussian case. Each node
-  carries
+  *values*, covariance `Σ_j = (−H_j)⁻¹`, both in the base coordinate),
+  which is exact when the conditional is Gaussian — the
+  hierarchical-Gaussian case. Each node carries
 
-      log w_j = log w_GL,j + log|dx/du|_j + log p̂ₐ(m_j, s_j)
+      log w_j = log w_GL,j + log p̂ₐ(m_j, s_j)
                 + (d/2) log 2π − ½ log det(−H_j)                     (6a)
+
+  with no Jacobian: the cavity message of a transformed variable is already
+  a density in `u` (its `logpdf` omits `|du/dx|`, PyAutoFit#1498), and both
+  integrals run over `u`.
 
   and `logsumexp(log w)` is the tilted normalisation `Ẑₐ` (§5). Moments
   go through each message's own `project` (Eq. 9, via
@@ -204,8 +208,8 @@ rather than samples: `log w_s` are the node weights of Eq. (6a), the
 outer variables sit at their Gauss–Legendre nodes `s_j`, and each inner
 conditional `N(m_j, Σ_j)` is expanded into the 3^d points
 `m_j + L_j z`, `z ∈ {−√3, 0, √3}^d`, `L_j L_jᵀ = Σ_j`, with the order-3
-Gauss–Hermite weights `{1/6, 2/3, 1/6}` — exact for `E[x]` and
-`E[x xᵀ]`, so the matched variance is the law of total variance
+Gauss–Hermite weights `{1/6, 2/3, 1/6}` — all in the base coordinate, and
+exact there for the first two moments, so the matched variance is the law of total variance
 `E[Σ_j] + Var[m_j]`. The weights are shifted so every projected message
 has `log_norm` 0 and the projection carries `log_norm = log Ẑₐ`
 (`MeanField.from_weighted_nodes`). A `TruncatedNormalMessage` takes the

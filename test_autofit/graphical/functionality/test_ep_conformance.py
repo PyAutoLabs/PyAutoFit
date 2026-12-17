@@ -289,16 +289,6 @@ def test_ep_finds_the_exact_posterior(prior_cls, n_factors):
         assert sigma == pytest.approx(OWN_SIGMA, rel=0.05)
 
 
-def _known_failure(*values, prompt):
-    """
-    A case that is wrong today: ``prompt`` is its bug prompt in PyAutoMind.
-    """
-    return pytest.param(
-        *values,
-        marks=pytest.mark.xfail(strict=True, reason=f"PyAutoFit#1868, {prompt}"),
-    )
-
-
 @lru_cache(maxsize=None)
 def _laplace(prior_cls, projection):
     return run_ep(af.LaplaceOptimiser(projection=projection), prior_cls)
@@ -322,18 +312,8 @@ def test_laplace_finds_the_posterior(prior_cls, projection):
         assert sigma == pytest.approx(OWN_SIGMA, rel=0.08)
 
 
-@pytest.mark.parametrize(
-    "prior_cls, projection",
-    [(cls, "mode") for cls in PRIORS]
-    + [(cls, "moments") for cls in PRIORS if cls is not af.TruncatedGaussianPrior]
-    + [
-        _known_failure(
-            af.TruncatedGaussianPrior,
-            "moments",
-            prompt="ep_moments_inner_transform_jacobian",
-        )
-    ],
-)
+@pytest.mark.parametrize("projection", ["mode", "moments"])
+@pytest.mark.parametrize("prior_cls", PRIOR_PARAMS)
 def test_laplace_evidence(prior_cls, projection):
     assert _laplace(prior_cls, projection).log_evidence == pytest.approx(
         exact_from(prior_cls).log_evidence, abs=0.15

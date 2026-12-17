@@ -26,20 +26,24 @@ This module computes those moments directly, INLA-style:
 - **Inner** variables — everything else — are integrated at each outer node
   s_j by a conditional Laplace approximation: the conditional mode m_j
   (quasi-Newton, warm-started from the previous node, polished by Newton steps
-  on the finite-difference Hessian H_j) and covariance Σ_j = (−H_j)⁻¹. For a
-  hierarchical Gaussian model the conditional density is exactly Gaussian, so
-  this step is exact.
+  on the finite-difference Hessian H_j) and covariance Σ_j = (−H_j)⁻¹, both in
+  the message's base coordinate. For a hierarchical Gaussian model the
+  conditional density is exactly Gaussian, so this step is exact.
+
+Both integrals run over base coordinates because the cavity is a density there:
+``TransformedMessage.logpdf`` takes a physical value but returns the base
+density, without |du/dx| (PyAutoFit#1498). No Jacobian therefore appears below.
 
 Each outer node carries the log weight
 
-    log w_j = log w_GL,j + log |dx/du|_j + ℓ(m_j, s_j) + (d/2) log 2π − ½ log det(−H_j)
+    log w_j = log w_GL,j + ℓ(m_j, s_j) + (d/2) log 2π − ½ log det(−H_j)
 
 where ℓ is the tilted log-density (factor plus cavity) and d the number of inner
 parameters, so that ``logsumexp(log w)`` is the tilted normalisation
 Ẑ = ∫ f q_cavity. Moments are then handed to each message's own ``project``
 (`MeanField.from_weighted_nodes`) with the outer nodes at s_j and the inner
 nodes an order-3 Gauss–Hermite expansion of each conditional N(m_j, Σ_j) in
-whitened coordinates (3^d points, exact for E[x] and E[x xᵀ]), which reproduces
+whitened base coordinates (3^d points, exact for E[u] and E[u uᵀ]), which reproduces
 the law of total variance.
 
 No random numbers are drawn: the projection is bit-for-bit deterministic.
@@ -86,7 +90,11 @@ MAX_PASSES = 4
 #: Newton polish of the conditional mode stops once the predicted increase of
 #: the log-density, ½ gᵀ(−H)⁻¹g, is below this (nats).
 NEWTON_DECREMENT_TOL = 1e-12
-MAX_NEWTON_POLISH = 5
+MAX_NEWTON_POLISH = 20
+
+#: Largest finite-difference step of a transformed inner variable, as a fraction
+#: of its conditional width.
+MAX_STEP_FRACTION = 0.05
 
 # Order-3 (probabilists') Gauss–Hermite rule: exact to the fifth moment of N(0, 1)
 _GH_NODES = np.array([-math.sqrt(3.0), 0.0, math.sqrt(3.0)])
@@ -174,6 +182,20 @@ def gauss_legendre(n: int, lo: float, hi: float) -> Tuple[np.ndarray, np.ndarray
     return lo + half * (x + 1.0), np.log(half * w)
 
 
+def _base_message(message):
+    return message.base_message if isinstance(message, TransformedMessage) else message
+
+
+def _to_base(message, x):
+    return message._transform(x) if isinstance(message, TransformedMessage) else x
+
+
+def _to_physical(message, u):
+    if isinstance(message, TransformedMessage):
+        return message._inverse_transform(u)
+    return u
+
+
 class _OuterAxis:
     def __init__(self, variable: Variable, message, cavity, is_scale: bool):
         """
@@ -204,7 +226,7 @@ class _OuterAxis:
 
         self.mean = self.std = math.nan
         if cavity is not None and hasattr(cavity, "variance"):
-            base = cavity.base_message if isinstance(cavity, TransformedMessage) else cavity
+            base = _base_message(cavity)
             try:
                 mean = float(base.mean)
                 variance = float(base.variance)
@@ -240,13 +262,9 @@ class _OuterAxis:
             return None
         return g_lo, g_hi, lo_is_support, hi_is_support
 
-    def to_physical(self, u: float) -> Tuple[float, float]:
-        """The physical value at base coordinate u and log |dx/du|."""
-        if not self.transformed:
-            return u, 0.0
-        x = float(self.message._inverse_transform(np.asarray(u, dtype=float)))
-        _, log_du_dx = self.message._transform_det(np.asarray(x, dtype=float))
-        return x, -float(log_du_dx)
+    def to_physical(self, u: float) -> float:
+        """The physical value at base coordinate u."""
+        return float(_to_physical(self.message, np.asarray(u, dtype=float)))
 
 
 class _Conditional:
@@ -308,6 +326,20 @@ class MomentProjection:
         self.n_inner = int(sum(np.size(self.start[v]) for v in self.inner))
 
         if self.inner:
+            self.transformed = np.concatenate(
+                [
+                    np.full(
+                        np.size(self.start[v]),
+                        isinstance(mean_field[v], TransformedMessage),
+                    )
+                    for v in self.shapes
+                ]
+            )
+            # The widths of the base messages set the finite-difference steps of
+            # the conditional Laplace approximation, which is made in base space
+            self.base_mean_field = MeanField(
+                {v: _base_message(mean_field[v]) for v in self.inner}
+            )
             self.hessian0 = optimiser.make_hessian(
                 mean_field, self.inner, **optimiser.hessian_kws
             )
@@ -362,8 +394,12 @@ class MomentProjection:
         # indefinite there. Value differences on the `fd_steps` scale carry
         # ~1e-9 noise and are exact for the (Gaussian) conditional of a
         # hierarchical Gaussian model.
-        h = self.shapes.flatten(self.optimiser.fd_steps(best, self.mean_field))
-        x = self.shapes.flatten(best.parameters)
+        #
+        # From here the inner parameters are in base coordinates. The conditional
+        # mode is the same point in both, the curvature is not.
+        h = self.shapes.flatten(self.optimiser.fd_steps(best, self.base_mean_field))
+        with np.errstate(all="ignore"):
+            x = self._flatten_to_base(best.parameters)
         f0 = float(best.value)
         converged = False
         chol = None
@@ -371,21 +407,34 @@ class MomentProjection:
         for _ in range(MAX_NEWTON_POLISH + 1):
             with np.errstate(all="ignore"):
                 f0, g, H = self._value_derivatives(conditional, x, f0, h)
+                narrowed = self._narrowed_steps(h, H)
+                if np.any(narrowed < h):
+                    h = narrowed
+                    f0, g, H = self._value_derivatives(conditional, x, f0, h)
             if not (np.isfinite(f0) and np.all(np.isfinite(H)) and np.all(np.isfinite(g))):
                 chol, reason = None, "non-finite inner Hessian"
                 break
             try:
                 chol = np.linalg.cholesky(-H)
             except np.linalg.LinAlgError:
-                min_eig = np.linalg.eigvalsh(-H).min()
+                # A transform can make the log-density convex away from its mode,
+                # so climb on along the curvature's magnitude. Only a point with
+                # no way up fails for not being concave.
                 chol = None
-                reason = f"inner tilted log-density not concave (min eig {min_eig:.3g})"
-                break
-            step = _cho_solve(chol, g)
-            decrement = 0.5 * float(g @ step)
-            if decrement < NEWTON_DECREMENT_TOL:
-                converged = True
-                break
+                eigenvalues, vectors = np.linalg.eigh(-H)
+                reason = (
+                    "inner tilted log-density not concave "
+                    f"(min eig {eigenvalues.min():.3g})"
+                )
+                scale = np.abs(eigenvalues)
+                scale = np.maximum(scale, 1e-8 * scale.max())
+                step = vectors @ ((vectors.T @ g) / scale)
+            else:
+                step = _cho_solve(chol, g)
+                decrement = 0.5 * float(g @ step)
+                if decrement < NEWTON_DECREMENT_TOL:
+                    converged = True
+                    break
             for _halving in range(20):
                 f1 = float(conditional(self._unflatten(x + step)))
                 if f1 > f0:
@@ -393,8 +442,8 @@ class MomentProjection:
                 step = 0.5 * step
             else:
                 # No further increase is available at this resolution
-                converged = decrement < 1e-6
-                if not converged:
+                converged = chol is not None and decrement < 1e-6
+                if chol is not None and not converged:
                     reason = "Newton polish of the conditional mode stalled"
                 break
             x, f0 = x + step, f1
@@ -428,13 +477,41 @@ class MomentProjection:
             chol_cov=chol_cov,
         )
 
+    def _flatten_to_base(self, parameters):
+        """The flat base coordinates of the inner variables' physical values."""
+        return self.shapes.flatten(
+            VariableData(
+                {v: _to_base(self.mean_field[v], parameters[v]) for v in self.inner}
+            )
+        )
+
     def _unflatten(self, x):
-        return VariableData(self.shapes.unflatten(x))
+        """The inner variables' physical values at flat base coordinates ``x``."""
+        values = self.shapes.unflatten(x)
+        return VariableData(
+            {v: _to_physical(self.mean_field[v], values[v]) for v in self.inner}
+        )
+
+    def _narrowed_steps(self, h, H):
+        """
+        The steps ``h``, with those of transformed variables held to
+        ``MAX_STEP_FRACTION`` of the conditional width that ``H`` implies.
+
+        A step scaled to the message is too long once the factor constrains the
+        variable much more tightly. That is harmless for a quadratic, whose
+        differences are exact, but a transform makes the log-density
+        non-quadratic, and the error left in the gradient stalls the polish.
+        """
+        curvature = -np.diag(H)
+        width = np.where(
+            self.transformed & (curvature > 0), np.abs(curvature) ** -0.5, np.inf
+        )
+        return np.minimum(h, MAX_STEP_FRACTION * width)
 
     def _value_derivatives(self, conditional, x, f0, h):
         """
         The value, gradient and Hessian of the conditional tilted log-density
-        at flat parameters ``x`` by central differences of its values with
+        at flat base coordinates ``x`` by central differences of its values with
         per-parameter steps ``h``: 1 + 2d + 2d(d-1) evaluations.
         """
         d = x.size
@@ -467,15 +544,12 @@ class MomentProjection:
         results = []
         start = self.start
         for index, u, log_w in grid:
-            outer_values = {}
-            log_j = 0.0
-            for axis, u_k in zip(self.axes, u):
-                x, lj = axis.to_physical(u_k)
-                outer_values[axis.variable] = x
-                log_j += lj
-            result = self._solve_node(outer_values, log_w + log_j, start)
+            outer_values = {
+                axis.variable: axis.to_physical(u_k) for axis, u_k in zip(self.axes, u)
+            }
+            result = self._solve_node(outer_values, log_w, start)
             if result.ok and result.mode is not None:
-                start = VariableData(self.shapes.unflatten(result.mode))
+                start = self._unflatten(result.mode)
             results.append((index, u, outer_values, result))
 
         self.n_passes += 1
@@ -652,7 +726,8 @@ class MomentProjection:
     def _expand_nodes(self, results):
         """
         Outer nodes at s_j; each inner conditional N(m_j, Σ_j) expanded into the
-        3^d order-3 Gauss–Hermite points m_j + L_j z in whitened coordinates.
+        3^d order-3 Gauss–Hermite points m_j + L_j z in whitened base coordinates,
+        returned as physical values.
         """
         good = [(outer_values, r) for _, _, outer_values, r in results if r.ok]
         d = self.n_inner
@@ -677,7 +752,8 @@ class MomentProjection:
             flat = np.concatenate([r.mode[None, :] + z @ r.chol_cov.T for _, r in good])
             n_nodes = flat.shape[0]
             for v, (_, s) in zip(self.inner, self._slices()):
-                nodes[v] = flat[:, s].reshape((n_nodes,) + self.shapes[v])
+                values = flat[:, s].reshape((n_nodes,) + self.shapes[v])
+                nodes[v] = _to_physical(self.mean_field[v], values)
         return VariableData(nodes), log_weights
 
     def _slices(self):
