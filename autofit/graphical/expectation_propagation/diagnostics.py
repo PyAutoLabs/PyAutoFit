@@ -39,7 +39,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from autofit.graphical.expectation_propagation.ep_mean_field import (
-    NONFINITE_EVIDENCE_CAUSES,
+    _NONFINITE_EVIDENCE_CAUSES,
 )
 
 logger = logging.getLogger(__name__)
@@ -292,7 +292,7 @@ def check_evidence_nonfinite(diagnostics: EPDiagnostics) -> List[str]:
     return [
         f"evidence_nonfinite: {names} — the EP log evidence is NaN from that "
         f"step on (ep_history.csv log_evidence column). "
-        f"{NONFINITE_EVIDENCE_CAUSES} The mean field and its posteriors are "
+        f"{_NONFINITE_EVIDENCE_CAUSES} The mean field and its posteriors are "
         f"unaffected, only the evidence readout is (PyAutoFit#1713, "
         f"PyAutoFit#1874)."
     ]

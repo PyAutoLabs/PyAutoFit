@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 _reported_nonfinite = weakref.WeakKeyDictionary()
 
 #: Why an evidence term is non-finite, for the warning and ``ep_diagnostics.results``.
-NONFINITE_EVIDENCE_CAUSES = (
+_NONFINITE_EVIDENCE_CAUSES = (
     "Either a factor's search estimates no evidence (an MCMC search; use a nested "
     "sampler on every factor to compare models), or a message's log-partition is "
     "non-finite in floating point (e.g. a truncated message whose mass inside its "
@@ -469,7 +469,7 @@ class EPMeanField(FactorGraph):
         )
         logger.warning(
             f"EP log evidence is non-finite and is reported as NaN: {terms}. "
-            f"{NONFINITE_EVIDENCE_CAUSES} The mean field and its posteriors are "
+            f"{_NONFINITE_EVIDENCE_CAUSES} The mean field and its posteriors are "
             f"unaffected; only the evidence readout is. Reported once per fit; "
             f"ep_diagnostics.results names every term (PyAutoFit#1713, "
             f"PyAutoFit#1874)."
