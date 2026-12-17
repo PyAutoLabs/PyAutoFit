@@ -141,8 +141,9 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             search-driven factor update this is the sampler's log-evidence of
             the tilted-distribution fit — the per-factor ``Ẑₐ`` of README §5
             Eq. (14), which the projection is documented to carry on
-            ``MeanField.log_norm`` (#1332 F7(b)). Defaults to 0.0 for callers
-            with no evidence to record.
+            ``MeanField.log_norm`` (#1332 F7(b)); NaN when the search
+            estimates none. Defaults to 0.0, for a mean field that is not the
+            result of a fit.
 
         Returns
         -------
