@@ -2,6 +2,8 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Tuple
 
+import numpy as np
+
 from autofit.graphical.mean_field import MeanField, FactorApproximation, Status
 from autofit.graphical.utils import LogWarnings
 
@@ -45,6 +47,13 @@ class AbstractFactorOptimiser(ABC):
             if factor._calc_exact_update:
                 factor_mean_field = factor.calc_exact_update(cavity_dist)
                 new_model_dist = factor_mean_field * cavity_dist
+                # The factor is its own normalised message, so its evidence is the
+                # integral of that message times the cavity. A variable no other
+                # factor constrains has no cavity message and integrates to one.
+                new_model_dist.log_norm = sum(
+                    np.sum(factor_mean_field[v].log_normalisation(message))
+                    for v, message in factor_approx.cavity_dist.items()
+                )
             elif factor._calc_exact_projection:
                 new_model_dist = factor.calc_exact_projection(cavity_dist)
             else:

@@ -107,14 +107,9 @@ def test_healthy_evidence_unchanged(healthy, caplog):
             warnings.simplefilter("error", RuntimeWarning)
             log_evidence = healthy.log_evidence
 
-    variable_evidence = {
-        v: np.sum(logz) for v, logz in healthy.variable_evidence.items()
-    }
     expected = sum(
-        np.sum(meanfield.log_norm)
-        - sum(variable_evidence[v] for v in factor.all_variables)
-        for factor, meanfield in healthy.factor_mean_field.items()
-    ) + sum(variable_evidence.values())
+        np.sum(meanfield.log_norm) for meanfield in healthy.factor_mean_field.values()
+    ) + sum(np.sum(logz) for logz in healthy.variable_evidence.values())
 
     assert np.isfinite(log_evidence)
     assert log_evidence == expected

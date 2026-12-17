@@ -365,7 +365,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             m2 = other.get(k)
             mean_field[k] = m.update_invalid(m2) if m2 else m
 
-        return type(self)(mean_field, self.log_norm)
+        return type(self)(mean_field, log_norm=self.log_norm)
 
     def check_valid(self):
         return VariableData((v, m.check_valid()) for v, m in self.items())
@@ -536,6 +536,15 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         invalid parameters are reverted per-parameter to ``last_dist`` via
         ``update_invalid`` and the status is flagged ``BAD_PROJECTION``.
 
+        ``self.log_norm`` is ``log Ẑₐ``, the log evidence of the tilted distribution.
+        The returned distribution's ``log_norm`` is instead the log scale of the
+        factor's message, which is what ``EPMeanField.log_evidence`` sums:
+
+            log sₐ = log Ẑₐ − Σᵢ log ∫ qₐᵢ(xᵢ) q^{\\a}(xᵢ) dxᵢ
+
+        It is evaluated for the message actually kept, after any damping or revert,
+        so that ``sₐ qₐ`` integrates against this cavity to ``Ẑₐ``.
+
         Parameters
         ----------
         cavity_dist
@@ -640,6 +649,14 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                 # not: reproducing a message exactly is a fixed point, not a
                 # rejection.
                 changed = VariableData({v: True for v in factor_dist})
+
+            # `.keys()`: `in` on a `MeanField` does not test its variables.
+            with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+                factor_dist.log_norm = self.log_norm - sum(
+                    np.sum(factor_dist[v].log_normalisation(message))
+                    for v, message in cavity_dist.items()
+                    if v in factor_dist.keys()
+                )
 
         except exc.MessageException as e:
             logger.exception(e)
