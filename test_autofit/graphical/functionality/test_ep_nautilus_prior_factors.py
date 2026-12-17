@@ -1,9 +1,11 @@
 """
-Nautilus as the EP ``default_optimiser`` over a graph that includes ``PriorFactor``s.
+Nautilus as the optimiser of every factor of a graph that includes ``PriorFactor``s.
+
+EP updates a ``PriorFactor`` exactly by default, so Nautilus is named for each one here.
 
 A ``PriorFactor`` is an ``Analysis`` that never calls ``Analysis.__init__``, so it has
 no ``_use_jax`` attribute. Nautilus once read ``analysis._use_jax`` unguarded while
-setting up a fit, so an EP run with Nautilus as the default optimiser raised
+setting up a fit, so an EP run with Nautilus on every factor raised
 ``AttributeError`` on the first ``PriorFactor`` it reached. ``Analysis.is_jax`` now
 reads it through ``getattr(self, "_use_jax", False)``; these tests stop the unguarded
 read coming back.
@@ -45,9 +47,13 @@ def _run_one_ep_step(monkeypatch):
     )
     factor_graph_model = g.FactorGraphModel(factor, include_prior_factors=True)
 
+    nautilus = af.Nautilus(number_of_cores=1)
     optimiser = g.EPOptimiser(
         factor_graph_model.graph,
-        default_optimiser=af.Nautilus(number_of_cores=1),
+        default_optimiser=nautilus,
+        factor_optimisers={
+            prior_factor: nautilus for prior_factor in factor_graph_model.prior_factors
+        },
     )
     optimiser.run(factor_graph_model.mean_field_approximation(), max_steps=1)
 

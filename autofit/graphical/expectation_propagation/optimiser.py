@@ -241,8 +241,17 @@ class EPOptimiser:
                     )
                 )
         else:
+            # A `PriorFactor` is updated in closed form unless an optimiser is given
+            # for it explicitly: a numerical fit of a transformed prior (Uniform,
+            # LogUniform, LogGaussian) loses the prior (PyAutoFit#1861).
+            from autofit.graphical.declarative.factor.prior import PriorFactor
+
+            exact_fit = ExactFactorFit()
             self.factor_optimisers = {
-                factor: factor_optimisers.get(factor, default_optimiser)
+                factor: factor_optimisers.get(
+                    factor,
+                    exact_fit if isinstance(factor, PriorFactor) else default_optimiser,
+                )
                 for factor in self.factors
             }
 

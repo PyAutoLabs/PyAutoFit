@@ -159,6 +159,13 @@ tilted distribution is then *fitted* by the factor's optimiser:
   (`Factor.has_exact_projection`), the tilted distribution is conjugate
   and the update is the closed-form natural-parameter sum — no sampler.
   `EPOptimiser.from_meanfield` auto-selects this path.
+  A `PriorFactor` takes this path under every `EPOptimiser` unless an
+  optimiser is given for it explicitly: its site message is the prior's own,
+  and its `Ẑₐ` is the integral of prior times cavity. A numerical fit is not
+  equivalent for a transformed prior (Uniform, LogUniform, LogGaussian): in
+  physical space the prior's density multiplies a cavity density that already
+  carries the transform's Jacobian, and the prior's message is lost
+  (PyAutoFit#1861).
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`

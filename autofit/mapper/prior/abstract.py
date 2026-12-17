@@ -48,9 +48,28 @@ class Prior(Variable, ABC, ArithmeticMixin):
         """
         super().__init__(id_=id_)
         self.message = message
+        self._constructor_message = message
         message.id_ = self.id
 
         self.width_modifier = None
+
+    @property
+    def has_constructor_message(self) -> bool:
+        """
+        Whether this prior still carries the message its constructor built, so that
+        closed-form expressions in the constructor arguments (e.g. the limits of a
+        ``UniformPrior``) describe its distribution.
+
+        ``False`` once ``with_message`` or ``project`` has replaced the message, as
+        expectation propagation does when it passes a cavity to a factor search: the
+        distribution is then the message's, and the constructor arguments no longer
+        describe it.
+
+        A prior unpickled from a version without this record has no
+        ``_constructor_message`` and is taken to be unmodified.
+        """
+        constructor_message = self.__dict__.get("_constructor_message")
+        return constructor_message is None or self.message is constructor_message
 
     def log_normalisation(self, xp=np) -> float:
         """

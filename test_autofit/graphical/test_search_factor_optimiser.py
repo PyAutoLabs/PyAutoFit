@@ -90,11 +90,11 @@ def test_search_is_still_a_factor_optimiser():
 def test_two_ep_steps_run_one_search_per_factor_per_step(search):
     """
     The search is the graph's default optimiser, so it fits the two analysis factors
-    and the two prior factors, once per EP step each.
+    once per EP step each. The two prior factors are updated exactly, without a search.
     """
     factor_names = set(search.optimisation_counter)
 
-    assert len(factor_names) == 4
+    assert len(factor_names) == 2
     assert all(count == MAX_STEPS for count in search.optimisation_counter.values())
     assert sorted(step["analysis_name"] for step in search.steps) == sorted(
         f"{name}/optimization_{number}"
@@ -124,7 +124,7 @@ def test_visual_switches_per_step_and_restored(search):
 
 
 def test_search_internal_released_every_step(search):
-    assert len(search.results) == 4 * MAX_STEPS
+    assert len(search.results) == 2 * MAX_STEPS
     assert all(result.released for result in search.results)
 
 
