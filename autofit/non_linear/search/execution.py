@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 
 from autonerves import conf
 
+from autofit.exc import SearchException
 from autofit.non_linear.fitness import Fitness
 from autofit.non_linear.parallel import PoolFactory
 from autofit.non_linear.search import capabilities as cap
@@ -233,6 +234,38 @@ class SearchExecutionMixin:
         kwargs.update(overrides)
 
         return Fitness(**kwargs)
+
+    # Whether ``check_completed_fit`` runs. Set per factor search by EP
+    # (``SearchFactorOptimiser``); otherwise False. Class-level for the same reason as
+    # ``NonLinearSearch._visualize_fit``.
+    _check_completed_likelihood = False
+
+    def check_completed_fit(self, analysis: Analysis, model: AbstractPriorModel):
+        """
+        Raise a ``SearchException`` if a completed fit is about to be reloaded but its
+        likelihood has changed, for example because the data have.
+
+        This is the check a resumed search makes (``Fitness.check_log_likelihood``, config
+        ``check_likelihood_function``), which runs when a ``Fitness`` is built with paths.
+        Test-mode results are not real fits, so they are not checked.
+        """
+        if not self._check_completed_likelihood or test_mode_level() > 0:
+            return
+
+        try:
+            self.make_fitness(
+                analysis=analysis,
+                model=model,
+                iterations_per_quick_update=None,
+                background_quick_update=False,
+                live_visual_update=False,
+            )
+        except SearchException as e:
+            raise SearchException(
+                f"The finished fit at {self.paths.output_path} does not match the data or "
+                f"likelihood it is being reloaded for. Use another output name, or delete "
+                f"that output to fit again.\n{e}"
+            ) from e
 
     @property
     def should_plot_start_point(self) -> bool:

@@ -11,7 +11,6 @@ from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.factor_graphs.graph import FactorGraph
 from autofit.graphical.mean_field import Status, MeanField, FactorApproximation
 from autofit.graphical.utils import StatusFlag, LogWarnings
-from autofit.mapper.identifier import Identifier
 from autofit.non_linear.paths import DirectoryPaths
 from autofit.non_linear.paths.abstract import AbstractPaths
 from autofit.tools.util import IntervalCounter
@@ -22,6 +21,7 @@ from .diagnostics import (
     mean_field_summary,
 )
 from .factor_optimiser import AbstractFactorOptimiser, ExactFactorFit
+from .identity import analysis_tag_from, ep_identity_from
 from .visualise import Visualise
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,13 @@ class ApproxUpdater(ABC):
         for that factor is updated. A delta of 0 is no update and a delta of 1
         is maximum update.
         """
+
+    def identity_from(self, factors: List[Factor]) -> List[str]:
+        """
+        The settings of this updater that change the result of an EP run, as strings for
+        the identifier of its output folder. An updater with settings overrides this.
+        """
+        return [type(self).__name__]
 
     def update_model_approx(
         self,
@@ -70,6 +77,9 @@ class SimplerUpdater(ApproxUpdater):
     def delta(self, factor, model_approx):
         return self._delta
 
+    def identity_from(self, factors):
+        return [type(self).__name__, str(self._delta)]
+
 
 class FactorUpdater(SimplerUpdater):
     def __init__(self, factor_deltas: Dict[Factor, float], default=1.0):
@@ -88,6 +98,10 @@ class FactorUpdater(SimplerUpdater):
 
     def delta(self, factor, model_approx):
         return self.factor_deltas.get(factor, self._delta)
+
+    def identity_from(self, factors):
+        deltas = [self.factor_deltas.get(factor, self._delta) for factor in factors]
+        return [type(self).__name__, *map(str, deltas)]
 
 
 class DynamicUpdater(SimplerUpdater):
@@ -291,16 +305,20 @@ class EPOptimiser:
 
         self.visualiser = None
         if paths is None:
-            try:
-                paths = DirectoryPaths(identifier=str(Identifier(factor_graph)))
-            except KeyError: 
-                pass 
+            paths = DirectoryPaths()
 
         self.paths = paths
         if self.paths:
             for optimiser in self.factor_optimisers.values():
                 # optimiser.paths = optimiser_paths or self.paths
                 optimiser.paths = self.paths
+
+            # The folder is named after the whole fit, as finished factor searches in it
+            # are reloaded. Set after the optimisers, which set ``paths.search``.
+            self.paths.model = ep_identity_from(
+                self.factors, self.factor_optimisers, self.updater
+            )
+            self.paths.analysis_tag = analysis_tag_from(self.factors)
 
             with open(self.output_path / "graph.info", "w+") as f:
                 f.write(self.factor_graph.info)

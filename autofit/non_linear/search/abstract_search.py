@@ -529,6 +529,7 @@ class NonLinearSearch(
 
         """
         status_notify(self, "skipped")
+        self.check_completed_fit(analysis=analysis, model=model)
 
         model.freeze()
         samples_summary = self.paths.load_samples_summary()
