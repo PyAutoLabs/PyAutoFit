@@ -1,8 +1,10 @@
 import numpy as np
 
+from autofit import exc
 from autofit.mapper.prior.gaussian import GaussianPrior
 from autofit.mapper.prior.truncated_gaussian import TruncatedGaussianPrior
 from autofit.mapper.prior.uniform import UniformPrior
+from autofit.mapper.prior.log_gaussian import LogGaussianPrior
 from autofit.mapper.prior.log_uniform import LogUniformPrior
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 
@@ -19,10 +21,18 @@ class PriorVectorized:
         in order to make the mapping from unit cube to physical parameter space
         more efficient.
 
-        Supports Uniform, Gaussian, Truncated Gaussian, and LogUniform priors.
+        Supports Uniform, Gaussian, Truncated Gaussian, LogUniform and LogGaussian priors.
 
-        Raises exceptions if the model contains unsupported prior types.
+        The Uniform and LogUniform batches use the priors' limits, which describe a
+        prior only while it carries the message its constructor built. Expectation
+        propagation replaces that message with the cavity distribution
+        (`Prior.with_message`), and such a prior is mapped through its message
+        instead, one column at a time. LogGaussian priors always take that route.
 
+        Raises
+        ------
+        PriorException
+            If the model contains a prior type that is not supported.
 
         Parameters
         ----------
@@ -34,16 +44,43 @@ class PriorVectorized:
         self.model = model
         self.prior_list = model.priors_ordered_by_id
 
-        supported_prior_list = [
+        supported_priors = (
             UniformPrior,
             GaussianPrior,
             TruncatedGaussianPrior,
             LogUniformPrior,
+            LogGaussianPrior,
+        )
+
+        unsupported = sorted(
+            {
+                type(p).__name__
+                for p in self.prior_list
+                if not isinstance(p, supported_priors)
+            }
+        )
+        if unsupported:
+            raise exc.PriorException(
+                f"PriorVectorized does not support priors of type "
+                f"{', '.join(unsupported)}"
+            )
+
+        # 0) Priors mapped through their own message (see the docstring)
+        self.message_idx = [
+            i
+            for i, p in enumerate(self.prior_list)
+            if isinstance(p, LogGaussianPrior)
+            or (
+                isinstance(p, (UniformPrior, LogUniformPrior))
+                and not p.has_constructor_message
+            )
         ]
 
         # 1) Group UniformPriors with key info
         self.uniform_idx = [
-            i for i, p in enumerate(self.prior_list) if isinstance(p, UniformPrior)
+            i
+            for i, p in enumerate(self.prior_list)
+            if isinstance(p, UniformPrior) and p.has_constructor_message
         ]
 
         if self.uniform_idx:
@@ -104,7 +141,7 @@ class PriorVectorized:
         self.loguniform_idx = [
             i
             for i, p in enumerate(self.prior_list)
-            if isinstance(p, LogUniformPrior)
+            if isinstance(p, LogUniformPrior) and p.has_constructor_message
         ]
 
         if self.loguniform_idx:
@@ -186,6 +223,10 @@ class PriorVectorized:
                 self.loguniform_log_lowers
                 + subcube * (self.loguniform_log_uppers - self.loguniform_log_lowers)
             )
+
+        # 6) Priors mapped through their own message
+        for i in self.message_idx:
+            out[:, i] = self.prior_list[i].message.value_for(cube[:, i])
 
         if cube_reshaped:
 
