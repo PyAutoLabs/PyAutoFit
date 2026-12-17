@@ -503,8 +503,8 @@ def test__transformed_inner_variable_matches_quadrature(prior, density):
     """
     A truncated `t` puts the factor on the quadrature path, and `y`, whose prior is a
     transformed message, is integrated by the conditional Laplace approximation. That is
-    made in base space, as in the ``mode`` projection, and has its error: up to 0.26 widths
-    in the mean (LogGaussian) and 30% in the variance (LogUniform).
+    made in base space, as in the ``mode`` projection, and has its error: up to 0.27 widths
+    in the mean and 29% in the variance, both for the LogUniform prior.
     """
     t_, y_ = Variable("t"), Variable("y")
 
