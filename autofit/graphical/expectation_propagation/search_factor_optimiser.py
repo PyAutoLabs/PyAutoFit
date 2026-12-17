@@ -49,11 +49,14 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         Output directories are generated according to the factor and the number
         of the search. For example a factor called "factor" would output:
 
-        factor/optimization_0/<identifier>
-        factor/optimization_1/<identifier>
-        factor/optimization_2/<identifier>
+        factor/optimization_0
+        factor/optimization_1
+        factor/optimization_2
 
-        For the first, second and third optimizations respectively.
+        For the first, second and third optimizations respectively, in the folder
+        EPOptimiser names after the whole fit (``ep_identity_from``). A search that
+        already finished there is reloaded, after checking that its likelihood is unchanged
+        (``NonLinearSearch.check_completed_fit``).
 
         Parameters
         ----------
@@ -144,12 +147,19 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         # resolves to 1 (`autofit.non_linear.parallel.pool.resolve_number_of_cores`).
         search._ep_factor_search = True
 
+        # A factor's likelihood is the same at every step, so the first fit checks it.
+        search._check_completed_likelihood = not factor.__dict__.get(
+            "_likelihood_checked", False
+        )
+
         try:
             result = search.fit(model=model, analysis=analysis)
+            factor.__dict__["_likelihood_checked"] = True
         finally:
             search._visualize_fit = True
             search._visualize_before_fit = True
             search._ep_factor_search = False
+            search._check_completed_likelihood = False
 
         # Record the sampler's log-evidence of this tilted-distribution fit on
         # the projected mean field — the per-factor Ẑₐ that README §5 documents
