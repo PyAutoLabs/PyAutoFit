@@ -79,7 +79,7 @@ class LogGaussianPrior(Prior):
             self.mean,
             self.sigma,
             self.id,
-        ), ()
+        ), self._tree_aux_data
 
     @classmethod
     def with_limits(cls, lower_limit: float, upper_limit: float) -> "LogGaussianPrior":
@@ -142,6 +142,9 @@ class LogGaussianPrior(Prior):
         """
         if xp is np:
             return super().value_for(unit)
+
+        if not self.has_constructor_message:
+            return self.message.value_for(unit, xp=xp)
         from jax.scipy.special import erfinv
         log_value = self.mean + self.sigma * xp.sqrt(2.0) * erfinv(2.0 * unit - 1.0)
         return xp.exp(log_value)
@@ -154,6 +157,8 @@ class LogGaussianPrior(Prior):
         """The constant ``-log(sigma) - 0.5*log(2*pi)`` dropped from the Gaussian-in-log
         density in ``log_prior_from_value`` (the value-dependent ``-log(value)``
         change-of-variables Jacobian is kept). See ``Prior.log_normalisation``."""
+        if not self.has_constructor_message:
+            return self._message_log_normalisation(xp=xp)
         return -xp.log(self.sigma) - 0.5 * xp.log(2.0 * np.pi)
 
     def log_prior_from_value(self, value, xp=np):
@@ -176,5 +181,9 @@ class LogGaussianPrior(Prior):
             ) - np.log(value)
 
         log_value = xp.log(value)
-        base_log_prior = -((log_value - self.mean) ** 2) / (2 * self.sigma ** 2)
+        if self.has_constructor_message:
+            mean, sigma = self.mean, self.sigma
+        else:
+            mean, sigma = self.message.base_message.parameters
+        base_log_prior = -((log_value - mean) ** 2) / (2 * sigma ** 2)
         return xp.where(value > 0, base_log_prior - log_value, -xp.inf)

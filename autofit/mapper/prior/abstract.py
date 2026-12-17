@@ -71,6 +71,45 @@ class Prior(Variable, ABC, ArithmeticMixin):
         constructor_message = self.__dict__.get("_constructor_message")
         return constructor_message is None or self.message is constructor_message
 
+    def _message_log_prior_from_value(self, value, xp=np):
+        """
+        ``log_prior_from_value`` of a bounded prior whose message has been replaced:
+        the message's density inside the limits and ``-inf`` outside them.
+
+        A value on a limit, where a transform to base space is infinite, is evaluated
+        just inside it.
+        """
+        lower, upper = self.lower_limit, self.upper_limit
+        value = xp.asarray(value, dtype=float)
+        in_bounds = (value >= lower) & (value <= upper)
+
+        nudge = 4.0 * np.finfo(value.dtype).eps
+        inside = xp.clip(
+            value,
+            lower + nudge * max(abs(lower), upper - lower),
+            upper - nudge * max(abs(upper), upper - lower),
+        )
+        log_prior = xp.where(
+            in_bounds, self.message.log_prior_from_value(inside, xp=xp), -xp.inf
+        )
+        return log_prior[()] if xp is np else log_prior
+
+    def _message_log_normalisation(self, xp=np):
+        """
+        The constant ``log_prior_from_value`` drops when the message has been replaced:
+        that of the Gaussian base message.
+        """
+        message = getattr(self.message, "base_message", self.message)
+        return -xp.log(message.sigma) - 0.5 * xp.log(2.0 * np.pi)
+
+    @property
+    def _tree_aux_data(self) -> tuple:
+        """
+        The static part of this prior's PyTree: empty, or the replaced message, which
+        the constructor arguments that form the children do not describe.
+        """
+        return () if self.has_constructor_message else (self.message,)
+
     def log_normalisation(self, xp=np) -> float:
         """
         The additive constant dropped from :meth:`log_prior_from_value`.
@@ -109,7 +148,8 @@ class Prior(Variable, ABC, ArithmeticMixin):
         -------
         An instance of this class
         """
-        return cls(*children)
+        prior = cls(*children)
+        return prior.with_message(*aux_data) if aux_data else prior
 
     def unit_value_for(self, physical_value: float) -> float:
         """

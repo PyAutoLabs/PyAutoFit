@@ -77,7 +77,7 @@ class LogUniformPrior(Prior):
             self.lower_limit,
             self.upper_limit,
             self.id,
-        ), ()
+        ), self._tree_aux_data
 
     @classmethod
     def with_limits(cls, lower_limit: float, upper_limit: float) -> "LogUniformPrior":
@@ -135,6 +135,9 @@ class LogUniformPrior(Prior):
         ``log`` of a non-positive value is evaluated, avoiding NumPy
         ``RuntimeWarning``s.
 
+        If the prior's message has been replaced (see ``has_constructor_message``) the
+        density is that message's, with the same bounds.
+
         Parameters
         ----------
         value
@@ -143,6 +146,8 @@ class LogUniformPrior(Prior):
         xp
             Array-module to dispatch on (``numpy`` or ``jax.numpy``). Default ``numpy``.
         """
+        if not self.has_constructor_message:
+            return self._message_log_prior_from_value(value, xp=xp)
         in_bounds = (value >= self.lower_limit) & (value <= self.upper_limit)
         if xp is np:
             return xp.where(in_bounds, -xp.log(xp.where(in_bounds, value, 1.0)), -xp.inf)
@@ -152,6 +157,8 @@ class LogUniformPrior(Prior):
         """The constant ``-log(log(upper / lower))`` dropped from
         ``log_prior_from_value`` (which returns ``-log(value)``). See
         ``Prior.log_normalisation``."""
+        if not self.has_constructor_message:
+            return self._message_log_normalisation(xp=xp)
         return -xp.log(xp.log(self.upper_limit / self.lower_limit))
 
     def value_for(self, unit, xp=np):
@@ -165,7 +172,8 @@ class LogUniformPrior(Prior):
         xp
             Array-module to dispatch on (``numpy`` or ``jax.numpy``). Default ``numpy``.
             The NumPy path delegates to the message stack (scipy-backed); the JAX
-            path uses the closed-form ``lower * (upper / lower) ** unit``.
+            path uses the closed-form ``lower * (upper / lower) ** unit``, or the
+            message's own inverse CDF if the message has been replaced.
 
         Returns
         -------
@@ -181,6 +189,8 @@ class LogUniformPrior(Prior):
         """
         if xp is np:
             return super().value_for(unit)
+        if not self.has_constructor_message:
+            return self.message.value_for(unit, xp=xp)
         return self.lower_limit * (self.upper_limit / self.lower_limit) ** unit
 
     def dict(self) -> dict:
