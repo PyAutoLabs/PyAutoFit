@@ -63,7 +63,9 @@ class AbstractDeclarativeFactor(Analysis, ABC):
         """
         counter = Counter()
         for factor in self.model_factors:
-            for prior in factor.prior_model.priors:
+            # `priors` lists a prior once per path, but one tied across several paths
+            # of a model is still in a single factor.
+            for prior in dict.fromkeys(factor.prior_model.priors):
                 counter[prior] += 1
         return [
             (prior, count + 1 if self._include_prior_factors else count)
