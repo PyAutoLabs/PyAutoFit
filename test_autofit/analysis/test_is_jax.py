@@ -200,13 +200,13 @@ def test_mixed_factor_graph_still_runs_per_factor_ep(monkeypatch):
         g.AnalysisFactor(
             af.Model(af.ex.Gaussian),
             analysis=NumpyAnalysis(),
-            optimiser=af.Drawer(total_draws=3),
+            optimiser=af.DynestyStatic(nlive=20, maxcall=60, seed=1),
             name="numpy_factor",
         ),
         g.AnalysisFactor(
             af.Model(af.ex.Gaussian),
             analysis=NumpyAnalysis(use_jax=True),
-            optimiser=af.Drawer(total_draws=3),
+            optimiser=af.DynestyStatic(nlive=20, maxcall=60, seed=1),
             name="jax_factor",
         ),
     )

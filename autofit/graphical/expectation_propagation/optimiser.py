@@ -13,6 +13,7 @@ from autofit.graphical.mean_field import Status, MeanField, FactorApproximation
 from autofit.graphical.utils import StatusFlag, LogWarnings
 from autofit.non_linear.paths import DirectoryPaths
 from autofit.non_linear.paths.abstract import AbstractPaths
+from autofit.non_linear.search.capabilities import PosteriorKind
 from autofit.tools.util import IntervalCounter
 from .diagnostics import (
     EPDiagnostics,
@@ -269,7 +270,8 @@ class EPOptimiser:
                 for factor in self.factors
             }
 
-            
+        self._check_optimisers()
+
         self.ep_history = ep_history or EPHistory()
         self.diagnostics = EPDiagnostics()
         self.diagnostics.register_hierarchical_scales(factor_graph)
@@ -326,6 +328,21 @@ class EPOptimiser:
             self.visualiser = Visualise(
                 self.ep_history, self.output_path, factor_graph=self.factor_graph
             )
+
+    def _check_optimisers(self):
+        """
+        Raise a ``SearchException`` if a factor's search returns a single point
+        (``posterior_kind = "point"``): it has no width, which EP needs.
+        """
+        for factor, optimiser in self.factor_optimisers.items():
+            if getattr(optimiser, "posterior_kind", None) == PosteriorKind.POINT:
+                raise exc.SearchException(
+                    f"{type(optimiser).__name__} cannot fit the factor {factor.name!r}: it "
+                    f"returns a single point, but expectation propagation needs each "
+                    f"parameter's width. Use a search that samples the posterior, such as "
+                    f"DynestyStatic or Nautilus, or LaplaceOptimiser for a fast fit to "
+                    f"the peak."
+                )
 
     @classmethod
     def from_meanfield(
