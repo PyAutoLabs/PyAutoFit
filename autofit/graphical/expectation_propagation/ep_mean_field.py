@@ -413,7 +413,8 @@ class EPMeanField(FactorGraph):
         then returned as an explicit ``float("nan")`` without numpy
         ``RuntimeWarning``s, and the offending terms are named in one
         ``logger.warning`` per distinct set of terms, where all factors with a
-        NaN ``log_norm`` count as one (so once per fit, not once per EP update). There are two usual causes:
+        NaN ``log_norm`` count as one (so once per fit, not once per EP
+        update). There are two usual causes:
 
         - A factor's search estimates no evidence (an MCMC search), so its
           ``log_norm`` is NaN and there is no total to report (PyAutoFit#1874).
