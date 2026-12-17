@@ -310,6 +310,10 @@ class EPMeanField(FactorGraph):
 
     @property
     def factor_evidence(self) -> Dict[Factor, np.ndarray]:
+        """
+        Each factor's contribution to ``log_evidence``: the log scale ``log sₐ`` of its
+        message. This is not the evidence ``log Ẑₐ`` of the factor's own fit.
+        """
         return {
             factor: meanfield.log_norm
             for factor, meanfield in self.factor_mean_field.items()
@@ -379,15 +383,19 @@ class EPMeanField(FactorGraph):
 
         Zᵢ = ∫ ∏ₐ m_{a → i} (xᵢ) dxᵢ
 
-        Evidence for a factor, f_a,
+        Scale of the messages of a factor, f_a, set when they were last updated
+        against the normalised cavity q^{\\a} (`MeanField.update_factor_mean_field`)
 
-                ∫ ∏_{j ∈ a} m_{i → a} (xᵢ) fₐ(xₐ) dxₐ
-        Zₐ = -----------------------------------------
-                             ∏_{j ∈ a} Zⱼ
+                  ∫ fₐ(xₐ) ∏_{i ∈ a} q^{\\a}(xᵢ) dxₐ
+        sₐ = -------------------------------------------
+              ∏_{i ∈ a} ∫ m_{a → i} (xᵢ) q^{\\a}(xᵢ) dxᵢ
 
         Evidence for model
 
-        Z = ∏ᵢ Zᵢ ∏ₐ Zₐ
+        Z = ∏ᵢ Zᵢ ∏ₐ sₐ
+
+        It is meaningful once every factor has been updated, by optimisers that
+        estimate an evidence.
 
         Non-finite terms
         ----------------
@@ -411,12 +419,7 @@ class EPMeanField(FactorGraph):
             return float("nan")
 
         with np.errstate(invalid="ignore", over="ignore"):
-            factor_evidence = sum(
-                factor_log_norm[factor]
-                - sum(variable_evidence[v] for v in factor.all_variables)
-                for factor in self.factor_mean_field
-            )
-            return factor_evidence + sum(variable_evidence.values())
+            return sum(factor_log_norm.values()) + sum(variable_evidence.values())
 
     def _warn_nonfinite(self, nonfinite: Dict) -> None:
         """

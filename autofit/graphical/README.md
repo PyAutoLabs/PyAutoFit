@@ -380,18 +380,31 @@ issue #1332, findings F2/F6.)
 The EP approximation to the model evidence factorises as:
 
     Zᵢ = ∫ ∏ₐ qₐᵢ(xᵢ) dxᵢ                       (per variable)        (13)
-    Zₐ = Ẑₐ / ∏_{i ∈ a} Zᵢ                      (per factor)          (14)
-    Z  = ∏ᵢ Zᵢ ∏ₐ Zₐ                                                  (15)
+    sₐ = Ẑₐ / ∏_{i ∈ a} ∫ qₐᵢ(xᵢ) q^{\a}(xᵢ) dxᵢ  (per factor)          (14)
+    Z  = ∏ᵢ Zᵢ ∏ₐ sₐ                                                  (15)
 
 `Zᵢ` is computed in closed form from log-partitions
 (`MessageInterface.log_normalisation`):
 
     log ∫ ∏ₖ qₖ = Σₖ (log hₖ − A(ηₖ)) − ( log h − A(Σₖ ηₖ) )          (16)
 
-and the per-factor `Ẑₐ` is carried on `MeanField.log_norm` by the
+The per-factor `Ẑₐ` (Eq. 6) is carried on `MeanField.log_norm` by the
 projection: a search-driven factor update records the sampler's
 log-evidence of the tilted fit there (`AbstractSearch.optimise` →
-`MeanField.from_priors(..., log_norm=...)`).
+`MeanField.from_priors(..., log_norm=...)`), and an exact update the
+integral of the factor's message times the cavity.
+
+`sₐ` is the scale of the factor's message: `sₐ qₐ` has the integral `Ẑₐ`
+against the cavity, so it stands in for `fₐ` in the model's evidence.
+`MeanField.update_factor_mean_field` evaluates Eq. 14 at each update, for the
+message it keeps after damping or a revert, and stores `log sₐ` as the
+`log_norm` of the factor's mean field. Two points matter (PyAutoFit#1864):
+
+- The cavity is the **normalised** product of the other messages, the
+  distribution every optimiser fits against. Dividing `Ẑₐ` by `∏ Zᵢ` instead
+  is right only where exactly two messages meet at a variable.
+- `sₐ` belongs to the cavity of its own update. `Ẑₐ` cannot be combined with
+  messages that have changed since.
 
 All three legs of the 2026-07 audit's finding F7 (#1332) are now fixed:
 (a) `MeanField.__truediv__`/`__pow__` propagate `log_norm` (#1351),
