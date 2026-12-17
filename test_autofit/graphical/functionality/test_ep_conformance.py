@@ -343,13 +343,7 @@ def test_laplace_evidence(prior_cls, projection):
 # --- combinations EP cannot support ----------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        _known_failure(name, prompt="ep_accepts_maximum_likelihood_searches")
-        for name in UNSUPPORTED
-    ],
-)
+@pytest.mark.parametrize("name", UNSUPPORTED)
 def test_maximum_likelihood_search_is_refused(name, monkeypatch):
     """
     The refusal has to leave ``EPOptimiser``. ``factor_step`` catches a ``ValueError`` or
@@ -361,6 +355,46 @@ def test_maximum_likelihood_search_is_refused(name, monkeypatch):
 
     with pytest.raises(af.exc.SearchException):
         run_ep(entry(name).resolve()(), af.UniformPrior, use_jax=use_jax, max_steps=1)
+
+
+def _two_factor_graph(*optimisers):
+    return g.FactorGraphModel(
+        *(
+            g.AnalysisFactor(
+                af.Model(af.ex.Gaussian),
+                analysis=af.ex.Analysis(data=np.ones(10), noise_map=np.ones(10)),
+                optimiser=optimiser,
+            )
+            for optimiser in optimisers
+        )
+    )
+
+
+def test_maximum_likelihood_search_on_one_factor_is_refused(output_directory):
+    """
+    Refused before anything is written, so a corrected run starts from an empty folder.
+    """
+    graph = _two_factor_graph(None, af.LBFGS())
+
+    with pytest.raises(af.exc.SearchException, match="LBFGS cannot fit the factor"):
+        graph.optimise(af.DynestyStatic(), paths=af.DirectoryPaths(name="refused"))
+
+    assert not list(output_directory.rglob("graph.info"))
+
+
+def test_unused_maximum_likelihood_default_is_accepted():
+    graph = _two_factor_graph(af.DynestyStatic(), af.DynestyStatic()).graph
+
+    g.EPOptimiser(
+        graph,
+        default_optimiser=af.LBFGS(),
+        factor_optimisers={
+            factor: factor.optimiser
+            for factor in graph.factors
+            if getattr(factor, "optimiser", None)
+        },
+        paths=False,
+    )
 
 
 @pytest.mark.xfail(
