@@ -201,6 +201,12 @@ class ResultsLibrary:
         """
         The library an hpc-campaign declares: each manifest line × each stage.
 
+        Each result is expected at the zip the stage's success check reads,
+        resolved now with ``autofit.campaign.collector.resolve_zip_complete`` (so a
+        glob or directory ``zip_complete`` finds a fit's ``<hash>.zip``); more than
+        one match is reported ``failed``, as the collector's check fails it. The zip
+        is resolved when the library is built: rebuild it to see fits finished since.
+
         Parameters
         ----------
         campaign
@@ -212,6 +218,7 @@ class ResultsLibrary:
         roots
             Where to index (default: the campaign's ``status_root``).
         """
+        from autofit.campaign.collector import resolve_zip_complete
         from autofit.campaign.spec import Campaign
 
         if not isinstance(campaign, Campaign):
@@ -243,18 +250,39 @@ class ResultsLibrary:
                 success = campaign.stages[name].success
                 required = tuple(success.members) + _products(products.get(name))
                 try:
-                    location = campaign.path(success.zip_complete.format(**fields))
-                except (KeyError, IndexError) as exception:
+                    location, matches = resolve_zip_complete(
+                        campaign, success.zip_complete, index
+                    )
+                except (KeyError, IndexError, ValueError) as exception:
                     expected.append(
                         ExpectedResult(
                             dataset=fields["line"],
                             search=name,
                             products=required,
                             exact=True,
-                            error=f"manifest_line:{index} has no field {exception}",
+                            error=(
+                                f"manifest_line:{index} bad zip_complete template: {exception}"
+                                if isinstance(exception, ValueError)
+                                else f"manifest_line:{index} has no field {exception}"
+                            ),
                         )
                     )
                     continue
+                if len(matches) > 1:
+                    expected.append(
+                        ExpectedResult(
+                            dataset=fields["line"],
+                            search=name,
+                            products=required,
+                            exact=True,
+                            error=f"{len(matches)} zips match {location}",
+                        )
+                    )
+                    continue
+                if matches:
+                    # The one zip the success check reads (a glob or directory
+                    # resolved now): its output_path is the zip without the suffix.
+                    location = matches[0]
                 if location.suffix == ".zip":
                     location = location.with_suffix("")
                 expected.append(

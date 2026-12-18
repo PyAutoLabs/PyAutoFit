@@ -19,7 +19,7 @@
         env: {JAX_PLATFORMS: cpu}
         resources: {cpus: 4, mem_per_cpu_mb: 3072, time: "04:00:00",
                     partition: ral, throttle: 400, nice: 1000}
-        success: {zip_complete: "output/{sample}/{tile}/initial_lens_model/vis_lp",
+        success: {zip_complete: "output/{sample}/{tile}/initial_lens_model/vis_lp/*.zip",
                   members: [files/samples_summary.json]}
         retry: {timeout: {time: "p95+25%", max: 1}, oom: {mem: "peak*1.5", max: 1}}
       vis_pix:
@@ -208,6 +208,19 @@ class Resources:
 
 @dataclass
 class Success:
+    """
+    A stage's ``success`` check: a completed task counts as done only if
+    ``zip_complete`` (a template filled from the manifest fields, relative to the
+    project root) names exactly one zip holding ``.completed`` and every ``members``
+    entry.
+
+    ``zip_complete`` may be a glob (``.../vis_lp/*.zip``; ``**`` crosses
+    directories), a path ending ``.zip``, a fixed path whose ``<path>.zip`` exists,
+    or a directory meaning every ``*.zip`` directly in it. Fits name their zip by a
+    hash, so a glob or directory is the usual form. No match, or more than one, fails
+    the check with the match count named (``failed_success_check.txt``).
+    """
+
     zip_complete: Optional[str] = None
     members: List[str] = field(default_factory=list)
 

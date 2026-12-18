@@ -11,7 +11,8 @@ Both the live collector (``autofit.campaign.collector``) and the retrospective m
 - ``digest.md``: the same, as at most ``MAX_MD_BYTES`` of markdown, which is what an
   agent reads, with one line per publish stage (its last publish record);
 - ``tasks.jsonl``: one row per task, for tools (``resubmit`` reads it);
-- ``failed_<class>.txt``: one task per line for every failure class present.
+- ``failed_<class>.txt``: one task per line for every failure class present
+  (``stage``, index, key, tab-separated; ``failed_success_check.txt`` adds the reason).
 
 Every proposal is a proposal: nothing here submits, updates or cancels a job.
 """
@@ -69,6 +70,7 @@ class TaskOutcome:
     cpu_s_all_attempts: float = 0.0
     bytes: Optional[int] = None
     success: Optional[bool] = None
+    success_detail: Optional[str] = None
     fraction: Optional[float] = None
     start: Optional[str] = None
     end: Optional[str] = None
@@ -426,7 +428,10 @@ def write_digest(directory, digest: Dict, outcomes: Iterable[TaskOutcome]) -> Pa
         name = outcome.failure_list
         if name:
             index = "-" if outcome.index is None else outcome.index
-            lists[name].append(f"{outcome.stage}\t{index}\t{outcome.key}")
+            line = f"{outcome.stage}\t{index}\t{outcome.key}"
+            if name == "success_check" and outcome.success_detail:
+                line += f"\t{outcome.success_detail}"
+            lists[name].append(line)
     for stale in directory.glob("failed_*.txt"):
         if stale.stem[len("failed_"):] not in lists:
             stale.unlink()
