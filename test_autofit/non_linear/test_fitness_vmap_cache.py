@@ -147,6 +147,10 @@ def test_call_wrap_compiles_once_for_every_batch_length_with_a_batch_size():
     # `time_figure_of_merit` tiles to this width, so it must be the one compiled shape.
     assert fitness._compiled_width == 8
 
+    # An empty batch is not chunked (there is no row to pad with): it returns no values.
+    empty = np.empty((0, len(fitness.model.physical_values_from_prior_medians)))
+    assert np.asarray(fitness.call_wrap(empty)).shape == (0,)
+
 
 def test_call_wrap_without_a_batch_size_compiles_per_batch_length():
     fitness = _make_fitness(use_jax_vmap=True)

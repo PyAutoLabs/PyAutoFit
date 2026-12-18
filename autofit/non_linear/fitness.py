@@ -714,7 +714,7 @@ class Fitness:
             # initializer and an ndarray from the sampler would otherwise be two compiles.
             parameters = np.asarray(parameters, dtype=float)
 
-        if self._pads_to_batch_size and parameters.shape[0] != self.batch_size:
+        if self._pads_to_batch_size and parameters.shape[0] not in (0, self.batch_size):
             # XLA specialises the batched objective on its leading dimension, so every
             # distinct batch length (a sampler's ragged tail, a one-row summary call)
             # would be another trace and compile. Sweep the batch in `batch_size`-wide
