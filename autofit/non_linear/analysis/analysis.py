@@ -543,7 +543,7 @@ class Analysis(ABC):
             analysis=self,
             fom_is_log_likelihood=True,
             batched=True,
-            batch_size=batch_size,
+            lh_batch_size=batch_size,
         )
 
         parameters = np.zeros((batch_size, model.total_free_parameters))

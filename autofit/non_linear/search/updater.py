@@ -347,7 +347,7 @@ class SearchUpdater:
 
         latent_samples = analysis.compute_latent_samples(
             latent_samples,
-            batch_size=fitness.batch_size,
+            batch_size=fitness.latent_batch_size,
         )
 
         if latent_samples:

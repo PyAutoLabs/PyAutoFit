@@ -266,7 +266,7 @@ def trace_preflight(search, analysis, model):
     # The dtype and container `Fitness.call_wrap` hands the objective, so the trace is
     # keyed on the same abstract input as the backend's first call.
     vector = np.asarray(model.physical_values_from_prior_medians, dtype=float)
-    batch = np.tile(vector, (fitness.batch_size or 1, 1))
+    batch = np.tile(vector, (fitness.lh_batch_size or 1, 1))
 
     for kind in settings.kinds:
         if kind == SCALAR and not settings.compile:
