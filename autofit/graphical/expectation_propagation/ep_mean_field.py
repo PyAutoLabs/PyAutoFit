@@ -22,6 +22,14 @@ logger = logging.getLogger(__name__)
 #: gone (PyAutoFit#1713).
 _reported_nonfinite = weakref.WeakKeyDictionary()
 
+#: Why an evidence term is non-finite, for the warning and ``ep_diagnostics.results``.
+_NONFINITE_EVIDENCE_CAUSES = (
+    "Either a factor's search estimates no evidence (an MCMC search; use a nested "
+    "sampler on every factor to compare models), or a message's log-partition is "
+    "non-finite in floating point (e.g. a truncated message whose mass inside its "
+    "support underflows)."
+)
+
 
 class EPMeanField(FactorGraph):
     """
@@ -404,12 +412,18 @@ class EPMeanField(FactorGraph):
         it induces in every adjacent factor term add to NaN). The evidence is
         then returned as an explicit ``float("nan")`` without numpy
         ``RuntimeWarning``s, and the offending terms are named in one
-        ``logger.warning`` per distinct set of terms (so once per fit, not
-        once per EP update). The usual cause is a message whose
-        log-partition is non-finite in floating point — e.g. a truncated
-        message whose mass inside its support underflows to zero
-        (PyAutoFit#1713). Only the evidence readout is affected: the mean
-        field and its posteriors are computed without it.
+        ``logger.warning`` per distinct set of terms, where all factors with a
+        NaN ``log_norm`` count as one (so once per fit, not once per EP
+        update). There are two usual causes:
+
+        - A factor's search estimates no evidence (an MCMC search), so its
+          ``log_norm`` is NaN and there is no total to report (PyAutoFit#1874).
+        - A message's log-partition is non-finite in floating point — e.g. a
+          truncated message whose mass inside its support underflows to zero
+          (PyAutoFit#1713).
+
+        Only the evidence readout is affected: the mean field and its
+        posteriors are computed without it.
         """
         variable_evidence, factor_log_norm = self._evidence_terms()
 
@@ -427,10 +441,18 @@ class EPMeanField(FactorGraph):
 
         Every EP update builds a new ``EPMeanField`` over the same graph, and
         the history re-evaluates past evidences, so the key is the set of
-        offending (term, kind) pairs rather than the instance.
+        offending (term, kind) pairs rather than the instance. The factors whose
+        ``log_norm`` is NaN count as one term: with MCMC searches the set grows by
+        one factor per step of the first sweep, which would warn at each.
         """
         key = frozenset(
-            (self._term_label(term), kind) for term, kind in nonfinite.items()
+            (
+                "factors"
+                if isinstance(term, Factor) and kind == "nan"
+                else self._term_label(term),
+                kind,
+            )
+            for term, kind in nonfinite.items()
         )
         try:
             reported = _reported_nonfinite.setdefault(self.factor_graph, set())
@@ -447,10 +469,10 @@ class EPMeanField(FactorGraph):
         )
         logger.warning(
             f"EP log evidence is non-finite and is reported as NaN: {terms}. "
-            f"A message's log-partition is non-finite in floating point (e.g. a "
-            f"truncated message whose mass inside its support underflows). The "
-            f"mean field and its posteriors are unaffected; only the evidence "
-            f"readout is. Reported once per fit (PyAutoFit#1713)."
+            f"{_NONFINITE_EVIDENCE_CAUSES} The mean field and its posteriors are "
+            f"unaffected; only the evidence readout is. Reported once per fit; "
+            f"ep_diagnostics.results names every term (PyAutoFit#1713, "
+            f"PyAutoFit#1874)."
         )
 
     def __repr__(self) -> str:

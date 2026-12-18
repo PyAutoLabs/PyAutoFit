@@ -38,6 +38,10 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
+from autofit.graphical.expectation_propagation.ep_mean_field import (
+    _NONFINITE_EVIDENCE_CAUSES,
+)
+
 logger = logging.getLogger(__name__)
 
 #: Argument names by which a parent distribution's *scale* parameter is
@@ -287,10 +291,10 @@ def check_evidence_nonfinite(diagnostics: EPDiagnostics) -> List[str]:
     )
     return [
         f"evidence_nonfinite: {names} — the EP log evidence is NaN from that "
-        f"step on (ep_history.csv log_evidence column). A message's "
-        f"log-partition is non-finite in floating point; the mean field and "
-        f"its posteriors are unaffected, only the evidence readout is "
-        f"(PyAutoFit#1713)."
+        f"step on (ep_history.csv log_evidence column). "
+        f"{_NONFINITE_EVIDENCE_CAUSES} The mean field and its posteriors are "
+        f"unaffected, only the evidence readout is (PyAutoFit#1713, "
+        f"PyAutoFit#1874)."
     ]
 
 

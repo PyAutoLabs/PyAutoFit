@@ -411,8 +411,10 @@ All three legs of the 2026-07 audit's finding F7 (#1332) are now fixed:
 (b) the search-driven projection records `Ẑₐ` (this section),
 (c) the truncated-normal log-partition is complete (#1345). Evidence-
 correct model comparison additionally requires **nested-sampling factor
-searches** — MCMC/MLE searches carry no evidence estimate and contribute
-`log_norm = 0`.
+searches**. An MCMC search estimates no evidence, so its factor's
+`log_norm` is NaN and so is the total (#1874): `log_evidence` is NaN as soon as
+any factor search gives no evidence. One warning says so, and
+`ep_diagnostics.results` names every such factor.
 
 ## 6. Deterministic variables
 

@@ -23,6 +23,7 @@ a search that declares ``jax_use="required"`` is skipped.
 """
 
 import importlib.util
+import logging
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -41,6 +42,7 @@ from .ep_conformance_problem import (
     CubeSearch,
     Distribution,
     exact_from,
+    factor_graph_from,
     run_ep,
 )
 
@@ -397,9 +399,6 @@ def test_unused_maximum_likelihood_default_is_accepted():
     )
 
 
-@pytest.mark.xfail(
-    strict=True, reason="PyAutoFit#1868, ep_log_evidence_without_factor_evidence"
-)
 def test_no_total_evidence_from_mcmc(monkeypatch):
     """
     An MCMC factor search estimates no evidence, so EP must not report a number for it:
@@ -413,3 +412,40 @@ def test_no_total_evidence_from_mcmc(monkeypatch):
         return
 
     assert log_evidence is None or np.isnan(log_evidence)
+
+
+def test_no_total_evidence_when_one_factor_search_gives_none(monkeypatch, caplog):
+    """
+    One factor without an evidence is enough to leave the total undefined, even where the
+    other factor's search estimates one. The factor is named, and the user told once.
+    """
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "1")
+
+    factor_graph_model, _ = factor_graph_from(af.UniformPrior, 2, False)
+    mcmc_factor = factor_graph_model.model_factors[1]
+
+    with caplog.at_level(logging.WARNING):
+        approx = g.EPOptimiser(
+            factor_graph_model.graph,
+            default_optimiser=CubeSearch(),
+            factor_optimisers={mcmc_factor: af.Emcee()},
+            ep_history=af.EPHistory(kl_tol=None, evidence_tol=None),
+        ).run(factor_graph_model.mean_field_approximation(), max_steps=2)
+
+    assert np.isnan(approx.log_evidence)
+    assert approx.nonfinite_evidence_terms == {
+        f"factor '{mcmc_factor.name}' log_norm": "nan"
+    }
+    warned = [r for r in caplog.records if "EP log evidence" in r.getMessage()]
+    assert len(warned) == 1
+    assert "estimates no evidence" in warned[0].getMessage()
+
+
+def test_missing_evidence_is_warned_once_over_many_factors(monkeypatch, caplog):
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "1")
+
+    with caplog.at_level(logging.WARNING):
+        run_ep(af.Emcee(), af.UniformPrior, n_factors=3, max_steps=1)
+
+    warned = [r for r in caplog.records if "EP log evidence" in r.getMessage()]
+    assert len(warned) == 1

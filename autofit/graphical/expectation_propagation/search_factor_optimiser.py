@@ -165,15 +165,15 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         # the projected mean field — the per-factor Ẑₐ that README §5 documents
         # `MeanField.log_norm` as carrying (#1332 F7(b)). Previously always 0,
         # so `EPMeanField.log_evidence` could not be trusted for model
-        # comparison in sampler-driven EP fits. Searches with no evidence
-        # estimate (MCMC / MLE) yield None and keep the 0.0 default — evidence-
-        # correct model comparison requires nested-sampling factor searches.
+        # comparison in sampler-driven EP fits. A search with no evidence
+        # estimate (MCMC) yields None, which is recorded as NaN so that the EP
+        # total is NaN too: 0.0 would be read as an evidence of 1 (PyAutoFit#1874).
         # (Both levels guarded: e.g. StaticResult carries no samples at all.)
         log_evidence = getattr(getattr(result, "samples", None), "log_evidence", None)
 
         new_model_dist = MeanField.from_priors(
             result.projected_model.priors,
-            log_norm=log_evidence if log_evidence is not None else 0.0,
+            log_norm=log_evidence if log_evidence is not None else float("nan"),
         )
 
         # Release the in-memory search internal before the result is pinned on
