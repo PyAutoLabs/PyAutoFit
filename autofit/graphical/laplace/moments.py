@@ -196,6 +196,62 @@ def _to_physical(message, u):
     return u
 
 
+def _scale_base_support(message, lo: float, hi: float):
+    """
+    The part of a transformed message's base support ``[lo, hi]`` whose physical
+    value lies in ``SCALE_SUPPORT``.
+
+    The ends of the base support are mapped to physical space, and the
+    transform is applied only to a scale limit that lies strictly inside the
+    message's physical range. Mapping the half-line itself fails: the transform
+    of a Uniform or LogUniform prior is NaN outside the prior's range, so
+    ``_transform(inf)`` (and, for LogUniform, ``_transform(0)``) is undefined
+    (PyAutoFit#1878). Returns an empty interval (``lo > hi``) when the
+    message's physical range does not meet the scale support.
+    """
+    s_lo, s_hi = SCALE_SUPPORT
+    with np.errstate(all="ignore"):
+        p_lo, p_hi = (
+            float(v)
+            for v in np.asarray(
+                message._inverse_transform(np.array([lo, hi], dtype=float)),
+                dtype=float,
+            )
+        )
+    if np.isnan(p_lo) or np.isnan(p_hi):
+        # The physical range is unknown: map the scale support itself, and
+        # take an undefined end as an empty window.
+        with np.errstate(all="ignore"):
+            ends = np.asarray(
+                message._transform(np.array(SCALE_SUPPORT, dtype=float)),
+                dtype=float,
+            )
+        ends = np.nan_to_num(ends, nan=-math.inf)
+        return max(lo, float(np.min(ends))), min(hi, float(np.max(ends)))
+
+    new_lo, new_hi = lo, hi
+    for p, is_lower in ((p_lo, True), (p_hi, False)):
+        if s_lo <= p <= s_hi:
+            continue
+        # This end of the base support maps outside the scale support: cut it
+        # at the scale limit it crosses, mapped into base space. The transform
+        # is monotonic, so the cut keeps the side whose physical value is inside.
+        with np.errstate(all="ignore"):
+            u = float(
+                np.asarray(
+                    message._transform(np.array(s_lo if p < s_lo else s_hi)),
+                    dtype=float,
+                )
+            )
+        if np.isnan(u):
+            return math.inf, -math.inf
+        if is_lower:
+            new_lo = max(new_lo, u)
+        else:
+            new_hi = min(new_hi, u)
+    return new_lo, new_hi
+
+
 class _OuterAxis:
     def __init__(self, variable: Variable, message, cavity, is_scale: bool):
         """
@@ -215,13 +271,11 @@ class _OuterAxis:
         lo = max(lo, float(kw.get("lower_limit", -math.inf)))
         hi = min(hi, float(kw.get("upper_limit", math.inf)))
         if is_scale:
-            ends = np.array(SCALE_SUPPORT, dtype=float)
             if self.transformed:
-                with np.errstate(all="ignore"):
-                    ends = np.asarray(message._transform(ends), dtype=float)
-                ends = np.nan_to_num(ends, nan=-math.inf)
-            lo = max(lo, float(np.min(ends)))
-            hi = min(hi, float(np.max(ends)))
+                lo, hi = _scale_base_support(message, lo, hi)
+            else:
+                lo = max(lo, SCALE_SUPPORT[0])
+                hi = min(hi, SCALE_SUPPORT[1])
         self.lo, self.hi = lo, hi
 
         self.mean = self.std = math.nan

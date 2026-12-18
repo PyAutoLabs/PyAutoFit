@@ -429,9 +429,10 @@ def test__near_zero_scatter_updates_by_moments_not_by_mode():
 # --- transformed messages: the tilted density is one in the base coordinate -----------
 
 
-def make_log_scale_approx(m=np.log(0.8), v=0.25):
+def make_log_scale_approx(m=np.log(0.8), v=0.25, message=None):
     """
     `make_scale_approx` with a log-normal cavity on the scale: a message in log s.
+    A given (transformed) `message` replaces that cavity.
     """
     x_, s_ = Variable("x"), Variable("s")
 
@@ -446,7 +447,7 @@ def make_log_scale_approx(m=np.log(0.8), v=0.25):
     cavity = graph.MeanField(
         {
             x_: NormalMessage(M, np.sqrt(A)),
-            s_: af.LogGaussianPrior(m, np.sqrt(v)).message,
+            s_: message or af.LogGaussianPrior(m, np.sqrt(v)).message,
         }
     )
     return graph.FactorApproximation(factor, cavity, cavity, cavity), x_, s_
@@ -487,6 +488,89 @@ def test__log_space_scale_matches_one_dimensional_quadrature():
     assert proj[x_].mean == pytest.approx(e_x, abs=1e-6)
     assert proj[x_].variance == pytest.approx(v_x, abs=1e-6)
     assert proj.log_norm == pytest.approx(np.log(z), abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [lambda: af.UniformPrior(0.0, 20.0), lambda: af.LogUniformPrior(0.1, 100.0)],
+    ids=["U(0,20)", "LogUniform"],
+)
+def test__bounded_prior_scale_matches_one_dimensional_quadrature(prior):
+    """
+    A scale whose prior is a Uniform or LogUniform: its transform is undefined
+    outside the prior's range, at s = inf (and, for LogUniform, s = 0), which once
+    emptied the outer window (PyAutoFit#1878). The outer rule runs over the base
+    coordinate u, in which the prior's range is the whole line.
+
+    The tilted density, N(u) N(M | 0, (s(u)² + A)^½), has singularities in the complex
+    plane close to the real axis: the default 64-node rule is good to 1e-3 here, and
+    256 nodes to 1e-6.
+    """
+    message = prior().message
+    projections = {}
+    for n_quadrature in (64, 256):
+        fa, x_, s_ = make_log_scale_approx(message=message)
+        proj, status = LaplaceOptimiser(
+            projection="moments", n_quadrature=n_quadrature
+        ).optimise(fa)
+        assert status.flag is StatusFlag.SUCCESS, status.messages
+        projections[n_quadrature] = proj, x_, s_
+
+    m, v = float(message.base_message.mean), float(message.base_message.variance)
+
+    def p(u):
+        s = message._inverse_transform(u)
+        return stats.norm.pdf(u, m, np.sqrt(v)) * stats.norm.pdf(
+            M, 0.0, np.sqrt(s**2 + A)
+        )
+
+    def integral(g):
+        lo, hi = m - 12 * np.sqrt(v), m + 12 * np.sqrt(v)
+        return integrate.quad(
+            lambda u: g(u) * p(u), lo, hi, epsabs=1e-14, epsrel=1e-12, limit=200
+        )[0]
+
+    def s2(u):
+        return message._inverse_transform(u) ** 2
+
+    z = integral(lambda u: 1.0)
+    e_u = integral(lambda u: u) / z
+    v_u = integral(lambda u: (u - e_u) ** 2) / z
+    ex = lambda u: M * s2(u) / (s2(u) + A)
+    vx = lambda u: A * s2(u) / (s2(u) + A)
+    e_x = integral(ex) / z
+    v_x = integral(lambda u: vx(u) + (ex(u) - e_x) ** 2) / z
+
+    for n_quadrature, tol in ((64, 1e-3), (256, 1e-6)):
+        proj, x_, s_ = projections[n_quadrature]
+        base = proj[s_].base_message
+        assert base.mean == pytest.approx(e_u, abs=tol)
+        assert base.variance == pytest.approx(v_u, abs=tol)
+        assert proj[x_].mean == pytest.approx(e_x, abs=tol)
+        assert proj[x_].variance == pytest.approx(v_x, abs=tol)
+        assert proj.log_norm == pytest.approx(np.log(z), abs=tol)
+
+
+def test__scale_prior_range_is_cut_at_zero():
+    """
+    A scale prior whose range straddles zero keeps only its positive part: the outer
+    window of U(-10, 10) is cut at the base coordinate of s = 0. A range wholly below
+    zero leaves no window.
+    """
+    from autofit.graphical.laplace.moments import _scale_base_support
+
+    straddle = af.UniformPrior(-10.0, 10.0).message
+    lo, hi = _scale_base_support(straddle, -np.inf, np.inf)
+    assert lo == pytest.approx(float(straddle._transform(np.array(0.0))))
+    assert hi == np.inf
+
+    below = af.UniformPrior(-5.0, -1.0).message
+    lo, hi = _scale_base_support(below, -np.inf, np.inf)
+    assert not hi > lo
+
+    fa, x_, s_ = make_log_scale_approx(message=below)
+    _, status = LaplaceOptimiser(projection="moments").optimise(fa)
+    assert status.flag is StatusFlag.BAD_PROJECTION
 
 
 @pytest.mark.parametrize(
