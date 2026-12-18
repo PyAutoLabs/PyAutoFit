@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from scipy import integrate, stats
 
+import autofit as af
 from autofit import graphical as graph
 from autofit.graphical.laplace.optimiser import LaplaceOptimiser
 from autofit.graphical.utils import StatusFlag
@@ -423,3 +424,168 @@ def test__near_zero_scatter_updates_by_moments_not_by_mode():
         0.0,
         100.0,
     )
+
+
+# --- transformed messages: the tilted density is one in the base coordinate -----------
+
+
+def make_log_scale_approx(m=np.log(0.8), v=0.25):
+    """
+    `make_scale_approx` with a log-normal cavity on the scale: a message in log s.
+    """
+    x_, s_ = Variable("x"), Variable("s")
+
+    def f(x, s):
+        return -0.5 * (x / s) ** 2 - np.log(s) - 0.5 * np.log(2 * np.pi)
+
+    def f_jac(x, s):
+        return f(x, s), (-x / s**2, x**2 / s**3 - 1 / s)
+
+    factor = graph.Factor(f, x_, s_, factor_jacobian=f_jac)
+    factor.scale_variables = frozenset({s_})
+    cavity = graph.MeanField(
+        {
+            x_: NormalMessage(M, np.sqrt(A)),
+            s_: af.LogGaussianPrior(m, np.sqrt(v)).message,
+        }
+    )
+    return graph.FactorApproximation(factor, cavity, cavity, cavity), x_, s_
+
+
+def test__log_space_scale_matches_one_dimensional_quadrature():
+    """
+    The outer rule runs over log s, where the cavity is already a density: a further
+    d s / d log s drags the projected log s upwards.
+    """
+    m, v = np.log(0.8), 0.25
+    fa, x_, s_ = make_log_scale_approx(m, v)
+    proj, status = LaplaceOptimiser(projection="moments").optimise(fa)
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+
+    def p(u):
+        return stats.norm.pdf(u, m, np.sqrt(v)) * stats.norm.pdf(
+            M, 0.0, np.sqrt(np.exp(2 * u) + A)
+        )
+
+    def integral(g):
+        lo, hi = m - 12 * np.sqrt(v), m + 12 * np.sqrt(v)
+        return integrate.quad(
+            lambda u: g(u) * p(u), lo, hi, epsabs=1e-14, epsrel=1e-12, limit=200
+        )[0]
+
+    z = integral(lambda u: 1.0)
+    e_u = integral(lambda u: u) / z
+    v_u = integral(lambda u: (u - e_u) ** 2) / z
+    ex = lambda u: M * np.exp(2 * u) / (np.exp(2 * u) + A)
+    vx = lambda u: A * np.exp(2 * u) / (np.exp(2 * u) + A)
+    e_x = integral(ex) / z
+    v_x = integral(lambda u: vx(u) + (ex(u) - e_x) ** 2) / z
+
+    log_s = proj[s_].base_message
+    assert log_s.mean == pytest.approx(e_u, abs=1e-6)
+    assert log_s.variance == pytest.approx(v_u, abs=1e-6)
+    assert proj[x_].mean == pytest.approx(e_x, abs=1e-6)
+    assert proj[x_].variance == pytest.approx(v_x, abs=1e-6)
+    assert proj.log_norm == pytest.approx(np.log(z), abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "prior, density",
+    [
+        (lambda: af.UniformPrior(0.0, 10.0), stats.uniform(0.0, 10.0)),
+        (lambda: af.UniformPrior(0.0, 20.0), stats.uniform(0.0, 20.0)),
+        (lambda: af.LogUniformPrior(0.1, 100.0), stats.loguniform(0.1, 100.0)),
+        (lambda: af.LogGaussianPrior(1.0, 0.5), stats.lognorm(0.5, scale=np.e)),
+    ],
+    ids=["U(0,10)", "U(0,20)", "LogUniform", "LogGaussian"],
+)
+def test__transformed_inner_variable_matches_quadrature(prior, density):
+    """
+    A truncated `t` puts the factor on the quadrature path, and `y`, whose prior is a
+    transformed message, is integrated by the conditional Laplace approximation. That is
+    made in base space, as in the ``mode`` projection, and has its error: up to 0.27 widths
+    in the mean and 29% in the variance, both for the LogUniform prior.
+    """
+    t_, y_ = Variable("t"), Variable("y")
+
+    def f(t, y):
+        return -0.5 * ((t - 1.6) / 0.2) ** 2 - 0.5 * (y - 5.0 - 2.0 * (t - 1.5)) ** 2
+
+    def f_jac(t, y):
+        r = y - 5.0 - 2.0 * (t - 1.5)
+        return f(t, y), (-(t - 1.6) / 0.04 + 2.0 * r, -r)
+
+    factor = graph.Factor(f, t_, y_, factor_jacobian=f_jac)
+    cavity = graph.MeanField(
+        {
+            t_: TruncatedNormalMessage(1.0, 0.5, lower_limit=0.0, upper_limit=2.0),
+            y_: prior().message,
+        }
+    )
+    fa = graph.FactorApproximation(factor, cavity, cavity, cavity)
+    proj, status = LaplaceOptimiser(projection="moments").optimise(fa)
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+
+    t = np.linspace(0.0, 2.0, 801)[:, None]
+    y = np.linspace(0.1, 12.0, 4001)[1:]
+    y = y[y < density.ppf(1.0)]
+    tilted = (
+        stats.truncnorm.pdf(t, -2.0, 2.0, 1.0, 0.5) * density.pdf(y) * np.exp(f(t, y))
+    )
+
+    def integral(values):
+        return np.trapezoid(np.trapezoid(values, y, axis=1), t[:, 0])
+
+    z = integral(tilted)
+    base = proj[y_]._transform(y)
+    e_y = integral(tilted * base) / z
+    v_y = integral(tilted * (base - e_y) ** 2) / z
+    e_t = integral(tilted * t) / z
+    v_t = integral(tilted * (t - e_t) ** 2) / z
+
+    assert proj.log_norm == pytest.approx(np.log(z), abs=0.15)
+    assert proj[y_].base_message.mean == pytest.approx(e_y, abs=0.3 * np.sqrt(v_y))
+    assert proj[y_].base_message.variance == pytest.approx(v_y, rel=0.3)
+    assert proj[t_].mean == pytest.approx(e_t, abs=0.05 * np.sqrt(v_t))
+    assert proj[t_].variance == pytest.approx(v_t, rel=0.05)
+
+
+@pytest.mark.parametrize("centre", [0.5, 9.5])
+@pytest.mark.parametrize(
+    "prior",
+    [lambda: af.UniformPrior(0.0, 10.0), lambda: af.LogUniformPrior(0.1, 100.0)],
+    ids=["Uniform", "LogUniform"],
+)
+def test__transformed_inner_variable_far_from_its_start(prior, centre):
+    """
+    The inner mode is far from the cavity's, with a stretch between them where the
+    log-density is convex in the base coordinate, or next to a limit of the prior, which
+    no quadrature point may cross.
+    """
+    t_, y_ = Variable("t"), Variable("y")
+
+    def f(t, y):
+        return -0.5 * ((t - 1.6) / 0.2) ** 2 - 0.5 * (y - centre) ** 2
+
+    def f_jac(t, y):
+        return f(t, y), (-(t - 1.6) / 0.04, centre - y)
+
+    factor = graph.Factor(f, t_, y_, factor_jacobian=f_jac)
+    message = prior().message
+    cavity = graph.MeanField(
+        {
+            t_: TruncatedNormalMessage(1.0, 0.5, lower_limit=0.0, upper_limit=2.0),
+            y_: message,
+        }
+    )
+    fa = graph.FactorApproximation(factor, cavity, cavity, cavity)
+    proj, status = LaplaceOptimiser(projection="moments").optimise(fa)
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+
+    u = np.linspace(-6.0, 6.0, 200001)
+    log_p = stats.norm.logpdf(u) - 0.5 * (message._inverse_transform(u) - centre) ** 2
+    i = np.argmax(log_p)
+    step = u[1] - u[0]
+    curvature = -(log_p[i + 1] - 2 * log_p[i] + log_p[i - 1]) / step**2
+    assert proj[y_].base_message.mean == pytest.approx(u[i], abs=1e-3)
+    assert proj[y_].base_message.variance == pytest.approx(1 / curvature, rel=1e-3)
