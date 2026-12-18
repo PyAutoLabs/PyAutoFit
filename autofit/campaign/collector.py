@@ -11,7 +11,8 @@ reduced to the digest.
   failure class win over a bare exit code, and a task with neither is classified
   from accounting alone.
 - **Success**: a completed task of a stage with a ``success`` check counts as done only
-  if its zip exists with ``.completed`` and every listed member inside.
+  if ``zip_complete`` names exactly one zip and it holds ``.completed`` and every listed
+  member; a fail keeps its reason (``success_detail``).
 - **Unsubmitted** manifest objects of a submitted stage are reported as ``unsubmitted``.
 - **Publish stages** (``kind: publish``) are not modelling: their jobs are left out of
   the outcomes, failure lists and proposals; the digest instead carries each publish
@@ -20,6 +21,7 @@ reduced to the digest.
 ``collect`` writes the digest files into ``<project_root>/campaign/<name>/`` and returns
 the digest; it never submits, updates or cancels anything.
 """
+import glob
 import json
 import logging
 import os
@@ -100,27 +102,64 @@ def merge_state(record: TaskRecord, status: Optional[Dict]) -> Tuple[str, Option
     return scheduler_state, None
 
 
-def check_success(campaign, stage, index: int) -> Optional[bool]:
+GLOB_CHARACTERS = set("*?[")
+
+
+def zip_candidates(path: Path) -> List[Path]:
     """
-    Whether task ``index`` of ``stage`` passes the stage's ``success`` check (``None``
-    when the stage declares none).
+    The zips a stage's ``zip_complete`` names, once its fields are filled in:
+
+    - a path ending ``.zip`` is that file;
+    - a pattern with glob characters (``*``, ``?``, ``[``; ``**`` crosses directories)
+      is every file it matches;
+    - otherwise ``<path>.zip``, when it exists (the fixed-path form);
+    - otherwise a directory is every ``*.zip`` directly in it.
+    """
+    if GLOB_CHARACTERS & set(str(path)):
+        return sorted(
+            Path(match) for match in glob.glob(str(path), recursive=True) if Path(match).is_file()
+        )
+    if path.suffix == ".zip":
+        return [path] if path.is_file() else []
+    fixed = Path(f"{path}{Product.ZIP}")
+    if fixed.is_file():
+        return [fixed]
+    if path.is_dir():
+        return sorted(p for p in path.glob("*.zip") if p.is_file())
+    return []
+
+
+def check_success(campaign, stage, index: int) -> Tuple[Optional[bool], Optional[str]]:
+    """
+    Whether task ``index`` of ``stage`` passes the stage's ``success`` check, and why
+    not: ``(None, None)`` when the stage declares none, ``(True, None)`` on a pass,
+    ``(False, reason)`` on a fail.
+
+    The check passes only when ``zip_complete`` names exactly one zip (see
+    ``zip_candidates``) and that zip holds ``.completed`` and every ``members`` entry.
+    No match, more than one match, an unreadable zip or a missing member fails, with
+    a reason naming the match count or the missing member.
     """
     success = stage.success
     if not success.zip_complete:
-        return None
+        return None, None
     try:
         path = campaign.path(success.zip_complete.format(**campaign.fields(index)))
-    except (KeyError, IndexError):
-        return False
-    zip_path = path if path.suffix == ".zip" else Path(f"{path}{Product.ZIP}")
+    except (KeyError, IndexError) as exception:
+        return False, f"bad zip_complete template {success.zip_complete!r}: {exception!r}"
+    matches = zip_candidates(path)
+    if len(matches) != 1:
+        return False, f"{len(matches)} zips match {path}"
+    zip_path = matches[0]
     try:
         with zipfile.ZipFile(zip_path) as f:
             names = set(f.namelist())
     except (OSError, zipfile.BadZipFile):
-        return False
-    if str(Product.COMPLETED) not in names:
-        return False
-    return all(member in names for member in success.members)
+        return False, f"{zip_path} unreadable"
+    for member in [str(Product.COMPLETED), *success.members]:
+        if member not in names:
+            return False, f"{zip_path} lacks {member}"
+    return True, None
 
 
 def outcome_of(
@@ -277,7 +316,9 @@ def outcomes_for(campaign, scheduler, status: Optional[StatusIndex] = None) -> L
             outcome.attempts += previous.attempts
             outcome.cpu_s_all_attempts += previous.cpu_s_all_attempts
         if outcome.state == str(RunState.COMPLETED) and stage_name in campaign.stages:
-            outcome.success = check_success(campaign, campaign.stages[stage_name], index)
+            outcome.success, outcome.success_detail = check_success(
+                campaign, campaign.stages[stage_name], index
+            )
         outcomes[key] = outcome
         order[key] = rank
 

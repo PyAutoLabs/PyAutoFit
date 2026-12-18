@@ -224,3 +224,131 @@ def test_stage_status_root(tmp_path, ral):
     without_digest = collect(without, scheduler, write=False)
     assert without_digest["stages"]["sed"]["failure_classes"] == {"unrecorded": 1}
     assert without_digest["stages"]["vis_lp"]["failure_classes"] == {"exception": 1}
+
+
+# The success check on real-style outputs: fits name their zip by a hash
+# (``output/<sample>/<tile>/vis_lp/<hash>.zip``), so ``zip_complete`` names a glob or
+# a directory; the fixed ``<zip_complete>.zip`` form keeps working.
+
+SUMMARY = "files/samples_summary.json"
+
+
+def _hash_zip(root, tile, name="3f9a2c1b7e", members=(SUMMARY, ".completed")):
+    path = root / "output" / "dr1" / tile / "vis_lp" / f"{name}.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as f:
+        for member in members:
+            f.writestr(member, "{}")
+    return path
+
+
+def _success_campaign(root, zip_complete):
+    from test_autofit.campaign.conftest import CAMPAIGN, write_campaign
+
+    target = '"output/{{sample}}/{{tile}}/vis_lp"'
+    assert target in CAMPAIGN
+    text = CAMPAIGN.replace(target, f'"{zip_complete}"')
+    campaign = Campaign.load(write_campaign(root, text=text))
+    return campaign, campaign.stages["vis_lp"]
+
+
+@pytest.mark.parametrize(
+    "zip_complete",
+    [
+        "output/{{sample}}/{{tile}}/vis_lp/*.zip",
+        "output/{{sample}}/{{tile}}/**/*.zip",
+        "output/{{sample}}/{{tile}}/vis_lp",
+    ],
+    ids=["glob", "recursive_glob", "directory"],
+)
+def test_success_one_hash_zip_passes(tmp_path, zip_complete):
+    from autofit.campaign.collector import check_success
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, zip_complete)
+    _hash_zip(root, "Tile000")
+    assert check_success(campaign, stage, 0) == (True, None)
+
+    # Index 1 has no zip at all: the count is named.
+    passed, reason = check_success(campaign, stage, 1)
+    assert passed is False
+    assert reason.startswith("0 zips match ") and "Tile001" in reason
+
+
+@pytest.mark.parametrize(
+    "zip_complete",
+    ["output/{{sample}}/{{tile}}/vis_lp/*.zip", "output/{{sample}}/{{tile}}/vis_lp"],
+    ids=["glob", "directory"],
+)
+def test_success_two_zips_fail_naming_the_count(tmp_path, zip_complete):
+    from autofit.campaign.collector import check_success
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, zip_complete)
+    _hash_zip(root, "Tile000", name="aaaa")
+    _hash_zip(root, "Tile000", name="bbbb")
+    passed, reason = check_success(campaign, stage, 0)
+    assert passed is False
+    assert reason.startswith("2 zips match ")
+
+
+def test_success_missing_member_fails_naming_it(tmp_path):
+    from autofit.campaign.collector import check_success
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, "output/{{sample}}/{{tile}}/vis_lp/*.zip")
+    path = _hash_zip(root, "Tile000", members=(".completed",))
+    _hash_zip(root, "Tile001", members=(SUMMARY,))
+    assert check_success(campaign, stage, 0) == (False, f"{path} lacks {SUMMARY}")
+    passed, reason = check_success(campaign, stage, 1)
+    assert passed is False and reason.endswith("lacks .completed")
+
+
+def test_success_unreadable_zip_fails(tmp_path):
+    from autofit.campaign.collector import check_success
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, "output/{{sample}}/{{tile}}/vis_lp/*.zip")
+    path = root / "output" / "dr1" / "Tile000" / "vis_lp" / "abc.zip"
+    path.parent.mkdir(parents=True)
+    path.write_text("not a zip")
+    assert check_success(campaign, stage, 0) == (False, f"{path} unreadable")
+
+
+def test_success_fixed_path_form_still_passes(campaign_file):
+    from autofit.campaign.collector import check_success
+
+    root = campaign_file.parent
+    campaign = Campaign.load(campaign_file)
+    stage = campaign.stages["vis_lp"]
+    _zip(root, "Tile000")
+    assert check_success(campaign, stage, 0) == (True, None)
+    # The fixed-path form wins over a directory of the same name.
+    _hash_zip(root, "Tile000", name="aaaa")
+    _hash_zip(root, "Tile000", name="bbbb")
+    assert check_success(campaign, stage, 0) == (True, None)
+    # An explicit .zip path is that file.
+    explicit = campaign.stages["vis_lp"].success
+    explicit.zip_complete = "output/{sample}/{tile}/vis_lp.zip"
+    assert check_success(campaign, stage, 0) == (True, None)
+    assert check_success(campaign, stage, 1)[0] is False
+
+
+def test_success_reason_reaches_the_failed_list(tmp_path, ral):
+    root = tmp_path / "project"
+    campaign, _ = _success_campaign(root, "output/{{sample}}/{{tile}}/vis_lp/*.zip")
+    scheduler = FakeScheduler(outcomes=lambda stage, index, attempt: {"elapsed_s": 100}, site=ral)
+    submit(campaign, scheduler, stages=["vis_lp"])
+    scheduler.run()
+    for index in range(10):
+        _hash_zip(root, f"Tile{index:03d}")
+    _hash_zip(root, "Tile004", name="second")
+    digest = collect(campaign, scheduler)
+    assert digest["stages"]["vis_lp"]["success_check_failed"] == 1
+    lines = (campaign.directory / "failed_success_check.txt").read_text().splitlines()
+    assert len(lines) == 1
+    stage, index, _, reason = lines[0].split("\t")
+    assert (stage, index) == ("vis_lp", "4")
+    assert reason.startswith("2 zips match ")
+    rows = [o for o in read_outcomes(campaign.directory / "tasks.jsonl") if o.success is False]
+    assert [o.success_detail for o in rows] == [reason]
