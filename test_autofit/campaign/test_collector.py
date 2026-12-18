@@ -352,3 +352,36 @@ def test_success_reason_reaches_the_failed_list(tmp_path, ral):
     assert reason.startswith("2 zips match ")
     rows = [o for o in read_outcomes(campaign.directory / "tasks.jsonl") if o.success is False]
     assert [o.success_detail for o in rows] == [reason]
+
+
+def test_success_glob_escapes_field_values(tmp_path):
+    from autofit.campaign.collector import check_success
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, "output/{{sample}}/{{tile}}/vis_lp/*.zip")
+    (root / "manifest.txt").write_text("dr1 T[1]\ndr1 T1\n")
+    _hash_zip(root, "T[1]")
+    assert check_success(campaign, stage, 0) == (True, None)
+    # "T[1]" is literal: it does not match the folder T1.
+    assert check_success(campaign, stage, 1)[0] is False
+
+
+@pytest.mark.parametrize(
+    "zip_complete",
+    ["output/{{sample}}/{{tile}}/vis_lp/*.zip", "output/{{sample}}/{{tile}}/vis_lp"],
+    ids=["glob", "directory"],
+)
+def test_results_library_agrees_with_the_check(tmp_path, zip_complete):
+    from autofit.campaign.collector import check_success
+    from autofit.results.library import ResultsLibrary
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, zip_complete)
+    _hash_zip(root, "Tile000", name="aaaa")
+    _hash_zip(root, "Tile001", name="aaaa")
+    _hash_zip(root, "Tile001", name="bbbb")
+    expected = {e.dataset: e for e in ResultsLibrary.from_campaign(campaign).expected}
+    first = expected["dr1 Tile000"]
+    assert first.exact and first.location == str(root / "output/dr1/Tile000/vis_lp/aaaa")
+    assert expected["dr1 Tile001"].error == check_success(campaign, stage, 1)[1]
+    assert expected["dr1 Tile002"].location is not None

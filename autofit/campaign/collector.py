@@ -105,17 +105,17 @@ def merge_state(record: TaskRecord, status: Optional[Dict]) -> Tuple[str, Option
 GLOB_CHARACTERS = set("*?[")
 
 
-def zip_candidates(path: Path) -> List[Path]:
+def zip_candidates(path: Path, pattern: bool = False) -> List[Path]:
     """
-    The zips a stage's ``zip_complete`` names, once its fields are filled in:
+    The zips a filled-in ``zip_complete`` names:
 
+    - with ``pattern``, ``path`` is a glob (``**`` crosses directories) and this is
+      every file it matches;
     - a path ending ``.zip`` is that file;
-    - a pattern with glob characters (``*``, ``?``, ``[``; ``**`` crosses directories)
-      is every file it matches;
     - otherwise ``<path>.zip``, when it exists (the fixed-path form);
     - otherwise a directory is every ``*.zip`` directly in it.
     """
-    if GLOB_CHARACTERS & set(str(path)):
+    if pattern:
         return sorted(
             Path(match) for match in glob.glob(str(path), recursive=True) if Path(match).is_file()
         )
@@ -129,6 +129,25 @@ def zip_candidates(path: Path) -> List[Path]:
     return []
 
 
+def resolve_zip_complete(campaign, zip_complete: str, index: int) -> Tuple[Path, List[Path]]:
+    """
+    ``(path, matches)``: ``zip_complete`` filled from manifest line ``index`` (relative
+    to the project root) and the zips it names (``zip_candidates``).
+
+    A template with glob characters is a glob; the project root and the field values
+    are escaped, so a ``[`` in a tile name or a path is matched literally. Raises
+    ``KeyError``, ``IndexError`` or ``ValueError`` for a template that cannot be filled.
+    """
+    fields = campaign.fields(index)
+    if not GLOB_CHARACTERS & set(zip_complete):
+        path = campaign.path(zip_complete.format(**fields))
+        return path, zip_candidates(path)
+    filled = Path(zip_complete.format(**{key: glob.escape(str(value)) for key, value in fields.items()}))
+    if not filled.is_absolute():
+        filled = Path(glob.escape(str(campaign.project_root))) / filled
+    return filled, zip_candidates(filled, pattern=True)
+
+
 def check_success(campaign, stage, index: int) -> Tuple[Optional[bool], Optional[str]]:
     """
     Whether task ``index`` of ``stage`` passes the stage's ``success`` check, and why
@@ -136,18 +155,17 @@ def check_success(campaign, stage, index: int) -> Tuple[Optional[bool], Optional
     ``(False, reason)`` on a fail.
 
     The check passes only when ``zip_complete`` names exactly one zip (see
-    ``zip_candidates``) and that zip holds ``.completed`` and every ``members`` entry.
-    No match, more than one match, an unreadable zip or a missing member fails, with
-    a reason naming the match count or the missing member.
+    ``resolve_zip_complete``) and that zip holds ``.completed`` and every ``members``
+    entry. No match, more than one match, an unreadable zip or a missing member fails,
+    with a reason naming the match count or the missing member.
     """
     success = stage.success
     if not success.zip_complete:
         return None, None
     try:
-        path = campaign.path(success.zip_complete.format(**campaign.fields(index)))
-    except (KeyError, IndexError) as exception:
+        path, matches = resolve_zip_complete(campaign, success.zip_complete, index)
+    except (KeyError, IndexError, ValueError) as exception:
         return False, f"bad zip_complete template {success.zip_complete!r}: {exception!r}"
-    matches = zip_candidates(path)
     if len(matches) != 1:
         return False, f"{len(matches)} zips match {path}"
     zip_path = matches[0]

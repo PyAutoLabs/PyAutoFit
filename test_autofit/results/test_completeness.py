@@ -193,7 +193,8 @@ def test_from_campaign(tmp_path):
     output = project / "output"
     _campaign_zip(output, "Tile000")
     _campaign_zip(output, "Tile001", completed=False)
-    # Under <zip_complete>/<identifier>: not where the campaign's success check looks.
+    # Under <zip_complete>/<identifier>: the directory form, where the success check
+    # finds the one <identifier>.zip.
     write_zip(output, prefix="dr1/Tile003", name="vis_lp")
 
     library = ResultsLibrary.from_campaign(campaign_file, products={"vis_lp": "image"})
@@ -206,14 +207,14 @@ def test_from_campaign(tmp_path):
     assert results["dr1 Tile000"].status == "done"
     assert results["dr1 Tile001"].status == "failed"
     assert results["dr1 Tile002"].reason == "no_result"
-    assert results["dr1 Tile003"].reason == "no_result"
+    assert results["dr1 Tile003"].status == "done"
 
     # The library and the campaign collector agree on every task.
     campaign = Campaign.load(campaign_file)
     stage = campaign.stages["vis_lp"]
     for index in campaign.indices():
         done = results[campaign.fields(index)["line"]].status == "done"
-        assert done == bool(check_success(campaign, stage, index))
+        assert done == (check_success(campaign, stage, index)[0] is True)
 
     yaml_path = project / "lib.yaml"
     yaml_path.write_text("from_campaign: campaign.yaml\nproducts: {vis_lp: [image]}\n")
