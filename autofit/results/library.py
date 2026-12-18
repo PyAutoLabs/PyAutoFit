@@ -204,7 +204,8 @@ class ResultsLibrary:
         Each result is expected at the zip the stage's success check reads,
         resolved now with ``autofit.campaign.collector.resolve_zip_complete`` (so a
         glob or directory ``zip_complete`` finds a fit's ``<hash>.zip``); more than
-        one match is reported ``failed``, as the collector's check fails it.
+        one match is reported ``failed``, as the collector's check fails it. The zip
+        is resolved when the library is built: rebuild it to see fits finished since.
 
         Parameters
         ----------
@@ -259,7 +260,11 @@ class ResultsLibrary:
                             search=name,
                             products=required,
                             exact=True,
-                            error=f"manifest_line:{index} has no field {exception}",
+                            error=(
+                                f"manifest_line:{index} bad zip_complete template: {exception}"
+                                if isinstance(exception, ValueError)
+                                else f"manifest_line:{index} has no field {exception}"
+                            ),
                         )
                     )
                     continue
