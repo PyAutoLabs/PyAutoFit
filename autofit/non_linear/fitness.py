@@ -714,12 +714,26 @@ class Fitness:
             # initializer and an ndarray from the sampler would otherwise be two compiles.
             parameters = np.asarray(parameters, dtype=float)
 
-        figure_of_merit = self._call(parameters)
+        if self._pads_to_batch_size and parameters.shape[0] != self.batch_size:
+            # XLA specialises the batched objective on its leading dimension, so every
+            # distinct batch length (a sampler's ragged tail, a one-row summary call)
+            # would be another trace and compile. Sweep the batch in `batch_size`-wide
+            # chunks, the ragged last one padded and its padded rows dropped, so every
+            # call compiles at the one shape `(batch_size, n_dim)` (PyAutoFit#1811).
+            # The chunks stay numpy, as the unchunked call's input is: a jax array
+            # input is cached apart from a numpy one, so would be a second compile.
+            figure_of_merit = evaluate_in_chunks(
+                self._call, parameters, self.batch_size, xp=np
+            )
+            compiled_width = self.batch_size
+        else:
+            figure_of_merit = self._call(parameters)
+            compiled_width = parameters.shape[0] if self.batched else 0
 
         if self._is_jax:
             # The input shape the jitted objective now holds a compiled program for, so
             # `time_figure_of_merit` can time the likelihood without a new compile.
-            self._compiled_width = parameters.shape[0] if self.batched else 0
+            self._compiled_width = compiled_width
 
         if self._is_jax and not self.batched:
             figure_of_merit = float(figure_of_merit)
@@ -732,6 +746,17 @@ class Fitness:
         self._record(parameters=parameters, figure_of_merit=figure_of_merit)
 
         return figure_of_merit
+
+    @property
+    def _pads_to_batch_size(self) -> bool:
+        """
+        Whether `call_wrap` evaluates every batch at the one shape `(batch_size, n_dim)`.
+
+        True for a JAX analysis on the batched objective when the search fixed a batch
+        width (Nautilus passes `batch_size=n_batch`): a jitted objective compiles once per
+        input shape, so batches of other lengths are chunked and padded to that width.
+        """
+        return bool(self._is_jax and self.batched and self.batch_size)
 
     def time_figure_of_merit(self, parameters) -> Optional[float]:
         """

@@ -70,9 +70,9 @@ def test_the_batched_likelihood_is_traced_once_and_cached_per_shape():
     assert np.array_equal(np.asarray(first), np.asarray(second))
     assert np.asarray(first).shape == (4,)
 
-    # A different batch length is a different shape, so it is a different executable. That the
-    # cache grows per batch length is the separate, known cost written up in the PyAutoMind draft
-    # `vmap_jit_recompiles_per_nautilus_batch_length.md`; this test pins it, it does not bless it.
+    # A different batch length is a different shape, so the raw batched objective holds a
+    # different executable. `call_wrap` pads to one shape when the search fixes a batch width
+    # (`test_call_wrap_compiles_once_for_every_batch_length_with_a_batch_size`).
     fitness._vmap(_batch(fitness.model, 3))
     assert fitness._vmap.__wrapped__._cache_size() == 2
 
@@ -112,3 +112,46 @@ def test_vmap_survives_a_pickle_round_trip():
     # `__getstate__` strips `_vmap`, so the restored object rebuilt it: a cache of exactly one
     # entry after one call is what a freshly compiled function looks like.
     assert restored._vmap.__wrapped__._cache_size() == 1
+
+
+def _varied_batch(model, rows):
+    """A `(rows, d)` batch whose rows differ, so a dropped or reordered row would show."""
+    medians = np.array(model.physical_values_from_prior_medians)
+    return medians[None, :] * np.linspace(0.8, 1.2, rows)[:, None]
+
+
+def test_call_wrap_compiles_once_for_every_batch_length_with_a_batch_size():
+    """
+    PyAutoFit#1811: with a fixed `batch_size` (Nautilus passes `n_batch`), `call_wrap` evaluates
+    every batch at the one shape `(batch_size, n_dim)`. A single row, the full width, a ragged
+    tail and a batch longer than the width all reuse one executable, and each value matches one
+    unpadded call on the whole batch.
+    """
+    fitness = _make_fitness(
+        analysis_cls=CountingAnalysis, use_jax_vmap=True, batch_size=8
+    )
+    reference = _make_fitness(use_jax_vmap=True)
+
+    for rows in (8, 1, 5, 19, 8):
+        parameters = _varied_batch(fitness.model, rows)
+
+        figure_of_merit = np.asarray(fitness.call_wrap(parameters))
+
+        assert figure_of_merit.shape == (rows,)
+        assert np.array_equal(
+            figure_of_merit, np.asarray(reference._call(parameters))
+        )
+
+    assert fitness.analysis.trace_count == 1
+    assert fitness._call.__wrapped__._cache_size() == 1
+    # `time_figure_of_merit` tiles to this width, so it must be the one compiled shape.
+    assert fitness._compiled_width == 8
+
+
+def test_call_wrap_without_a_batch_size_compiles_per_batch_length():
+    fitness = _make_fitness(use_jax_vmap=True)
+
+    for rows in (4, 3):
+        fitness.call_wrap(_varied_batch(fitness.model, rows))
+
+    assert fitness._call.__wrapped__._cache_size() == 2
