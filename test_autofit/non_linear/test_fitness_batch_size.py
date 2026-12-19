@@ -111,6 +111,7 @@ def test_the_widths_survive_a_pickle_round_trip():
 
 
 def test_nautilus_sets_both_widths_to_n_batch():
+    pytest.importorskip("jax")
     search = af.Nautilus(n_batch=40)
     analysis = af.ex.Analysis(data=np.ones(5), noise_map=np.ones(5), use_jax=True)
 
@@ -118,6 +119,18 @@ def test_nautilus_sets_both_widths_to_n_batch():
 
     assert overrides["lh_batch_size"] == 40
     assert overrides["latent_batch_size"] == 40
+    assert "batch_size" not in overrides
+
+
+def test_nautilus_force_x1_cpu_sets_both_widths_to_n_batch():
+    search = af.Nautilus(n_batch=40, force_x1_cpu=True)
+    analysis = af.ex.Analysis(data=np.ones(5), noise_map=np.ones(5))
+
+    overrides = search.fitness_overrides(analysis)
+
+    assert overrides["lh_batch_size"] == 40
+    assert overrides["latent_batch_size"] == 40
+    assert overrides["batched"] is False
     assert "batch_size" not in overrides
 
 
