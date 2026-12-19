@@ -288,6 +288,58 @@ def test_a_mixed_tuple_expands_rather_than_flattening():
     assert _pill(presentation, "centre/centre_0").state == "free"
     assert _pill(presentation, "centre/centre_1").state == "fixed"
     assert all(pill.key != "centre" for pill in presentation.pills())
+    # Each expanded slot keeps the `2D` cue: it is still part of a 2D quantity.
+    assert _pill(presentation, "centre/centre_0").dim2d is True
+    assert _pill(presentation, "centre/centre_1").dim2d is True
+
+
+def _tuple_relation_model(both: bool):
+    """The lens cookbook's construct: a centre tied to another component's."""
+    bulge = sersic()
+    mass = sersic()
+    mass.centre.centre_0 = bulge.centre.centre_0 + 0.1
+    if both:
+        mass.centre.centre_1 = bulge.centre.centre_1 + 0.1
+    return af.Collection(bulge=bulge, mass=mass)
+
+
+def test_a_relation_on_one_tuple_component_expands_with_its_expression():
+    presentation = _presentation(_tuple_relation_model(both=False))
+
+    centre_0 = _pill(presentation, "mass/centre/centre_0")
+    centre_1 = _pill(presentation, "mass/centre/centre_1")
+
+    assert centre_0.state == "relation"
+    assert centre_0.text == "centre_0 = bulge.centre.centre_0 + 0.1"
+    assert centre_1.state == "free"
+    assert centre_1.text == "centre_1"
+    assert centre_0.dim2d is True
+    assert centre_1.dim2d is True
+    assert all(pill.key != "mass/centre" for pill in presentation.pills())
+
+
+def test_an_all_relation_tuple_expands_rather_than_drawing_a_free_pill():
+    """
+    Every component in the same (relation) state must not merge into one pill:
+    the merged pill takes the tuple row's state, which is free, and drops every
+    expression.
+    """
+    presentation = _presentation(_tuple_relation_model(both=True))
+
+    centre_0 = _pill(presentation, "mass/centre/centre_0")
+    centre_1 = _pill(presentation, "mass/centre/centre_1")
+
+    assert centre_0.state == "relation"
+    assert centre_0.text == "centre_0 = bulge.centre.centre_0 + 0.1"
+    assert centre_1.state == "relation"
+    assert centre_1.text == "centre_1 = bulge.centre.centre_1 + 0.1"
+    assert centre_0.dim2d is True
+    assert centre_1.dim2d is True
+    assert all(pill.key != "mass/centre" for pill in presentation.pills())
+    # The source tuple is untouched: still one merged free `2D` pill.
+    bulge_centre = _pill(presentation, "bulge/centre")
+    assert bulge_centre.state == "free"
+    assert bulge_centre.dim2d is True
 
 
 # ---------------------------------------------------------------- redshift

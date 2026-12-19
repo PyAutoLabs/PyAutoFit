@@ -638,7 +638,12 @@ def _leaf_slots(row) -> int:
     return len(row.components) if row.dimensionality == "tuple" else 1
 
 
-def _pill(row, node, plate, context) -> Pill:
+def _pill(row, node, plate, context, dim2d: Optional[bool] = None) -> Pill:
+    """
+    One row's pill.  ``dim2d`` overrides the `2D` cue: a tuple component drawn
+    on its own keeps the tag, so the reader still sees it is one slot of a 2D
+    quantity.
+    """
     state = _state(row, plate)
     key = _key(row.path)
     owner = _owner_key(row, context)
@@ -647,7 +652,7 @@ def _pill(row, node, plate, context) -> Pill:
     pill = Pill(
         text=_text(row, state, context),
         state=state,
-        dim2d=row.dimensionality == "tuple",
+        dim2d=row.dimensionality == "tuple" if dim2d is None else dim2d,
         badge=_badge(row, node, plate, context),
         key=key,
     )
@@ -673,11 +678,17 @@ def _badge_token(pill) -> str:
 
 def _tuple_is_uniform(row, node, plate, context) -> bool:
     """
-    Whether a tuple's components agree on sampling *and* sharing.
+    Whether a tuple's components agree on sampling *and* sharing, and none is a
+    relation.
 
     They must, or the tuple is expanded: a partially fixed or partially shared
-    tuple flattened into one pill is a lie (review, "Encoding critique").
+    tuple flattened into one pill is a lie (review, "Encoding critique").  A
+    relation carries its own expression, which a merged pill drawn from the
+    tuple row would drop, so a tuple with any relation component always
+    expands -- even when every component is a relation.
     """
+    if any(_state(component, plate) == "relation" for component in row.components):
+        return False
     descriptors = {
         (
             _state(component, plate),
@@ -749,9 +760,10 @@ def _pills(node, plate, context, show_fixed) -> Tuple[List[Pill], int, Optional[
                 if badge:
                     context.badges.add("↗" if badge.startswith("↗") else badge)
                 continue
-            # Mixed sampling or mixed sharing: expand rather than lie.
+            # Mixed sampling, mixed sharing or a relation: expand rather than
+            # lie, keeping the `2D` cue on every slot.
             for component in row.components:
-                pills.append(_pill(component, node, plate, context))
+                pills.append(_pill(component, node, plate, context, dim2d=True))
             continue
         pills.append(_pill(row, node, plate, context))
     return pills, hidden, redshift

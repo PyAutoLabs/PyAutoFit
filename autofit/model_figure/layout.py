@@ -299,7 +299,8 @@ class LayoutTree:
 # measurement
 # ----------------------------------------------------------------------------
 
-#: The tag drawn on a tuple pill so a pill count reconciles with the footer.
+#: The tag drawn on a tuple pill, and on each slot of a tuple expanded into
+#: per-slot pills: it marks a 2D quantity, not a count of scalars.
 TAG_2D = "2D"
 
 
