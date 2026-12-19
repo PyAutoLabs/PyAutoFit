@@ -492,7 +492,8 @@ class Nautilus(NonLinearSearch):
         if self.force_x1_cpu or analysis.is_jax:
             return {
                 "batched": self.use_jax_vmap is not False and analysis.is_jax,
-                "batch_size": self.n_batch,
+                "lh_batch_size": self.n_batch,
+                "latent_batch_size": self.n_batch,
             }
         return {}
 

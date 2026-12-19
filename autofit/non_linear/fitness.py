@@ -215,6 +215,8 @@ class Fitness:
         use_jax_vmap : Optional[bool] = None,
         use_jax_jit : Optional[bool] = None,
         batch_size : Optional[int] = None,
+        lh_batch_size : Optional[int] = None,
+        latent_batch_size : Optional[int] = None,
         iterations_per_quick_update: Optional[int] = None,
         background_quick_update: bool = False,
         live_visual_update: bool = False,
@@ -290,6 +292,17 @@ class Fitness:
         compile
             On a JAX analysis the objectives are lazily jitted (compiled on their first call). `False` is the
             debugging escape hatch: every objective then runs eagerly, op by op. Ignored on numpy.
+        lh_batch_size
+            The likelihood batch width: how many model evaluations the search sends the batched objective at
+            once, which is what drives VRAM use. Nautilus sets it to `n_batch`; `Analysis.print_vram_use`
+            profiles at it.
+        latent_batch_size
+            How many samples `Analysis.compute_latent_samples` evaluates per batched call when the latent
+            samples are computed at the end of a fit. `None` uses that function's default.
+        batch_size
+            Deprecated: it named both widths above. Passing it raises a `DeprecationWarning` and sets
+            `latent_batch_size`, and `lh_batch_size` too when that is not passed. Reading `fitness.batch_size`
+            returns `lh_batch_size`.
         use_jax_vmap
             Deprecated alias of `batched`.
         use_jax_jit
@@ -349,7 +362,21 @@ class Fitness:
         self._objectives = {}
         self._call = self.objective(BATCHED if self.batched else SCALAR)
 
-        self.batch_size = batch_size
+        if batch_size is not None:
+            warnings.warn(
+                "Fitness(batch_size=...) is deprecated: it named two different widths. Pass "
+                "`lh_batch_size` for how many likelihood evaluations run at once (VRAM) and "
+                "`latent_batch_size` for how many latent samples are computed per call.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if latent_batch_size is None:
+                latent_batch_size = batch_size
+            if lh_batch_size is None:
+                lh_batch_size = batch_size
+
+        self.lh_batch_size = lh_batch_size
+        self.latent_batch_size = latent_batch_size
         self.iterations_per_quick_update = iterations_per_quick_update
         self.live_visual_update = live_visual_update
         self.quick_update_max_lh_parameters = None
@@ -1279,6 +1306,14 @@ class Fitness:
             bool(self._traced_assertions) and not _exception_override()
         )
 
+    @property
+    def batch_size(self) -> Optional[int]:
+        """
+        The legacy name of `lh_batch_size`, the likelihood batch width, kept so code that reads
+        `fitness.batch_size` still gets the width the batched objective is called at.
+        """
+        return self.lh_batch_size
+
     def __getstate__(self):
         state = self.__dict__.copy()
         # Strip JAX-compiled callables: jax.jit / jax.vmap / jax.grad return
@@ -1307,6 +1342,12 @@ class Fitness:
             or "_apply_assertions_traced" not in self.__dict__
         ):
             self._set_traced_assertions()
+        # `Fitness` objects pickled before the batch-size split carry one `batch_size`, which
+        # meant both widths: it becomes both (`batch_size` is now a read-only alias).
+        if "lh_batch_size" not in self.__dict__:
+            legacy_batch_size = self.__dict__.pop("batch_size", None)
+            self.lh_batch_size = legacy_batch_size
+            self.latent_batch_size = legacy_batch_size
         # `Fitness` objects pickled before the gradient-mode override existed defer to the analysis.
         self.__dict__.setdefault("gradient_mode", None)
         # `Fitness` objects pickled before the fallback-analysis hook carry none of its state.
