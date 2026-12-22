@@ -10,6 +10,10 @@ A ``kind: publish`` stage is one single-task job per chunk (``CAMPAIGN_INDEX`` i
 chunk's offset) that waits ``afterany`` on every upstream array of that chunk, whatever
 kind its ``after:`` names, so a failed fit never blocks the publish, and carries Slurm's
 ``singleton`` so publishes of the stage never overlap.
+
+A fill or straggler submit can opt out of the chain (``no_dependency``), for when the
+upstream array has finished, been cancelled or left Slurm's memory. It is refused unless
+every output of the upstream stage passes that stage's ``success`` check.
 """
 import json
 import logging
@@ -98,6 +102,55 @@ def requests_for(
     return requests
 
 
+def check_upstream_complete(campaign: Campaign, stages: Sequence[str]):
+    """
+    Raise unless ``stages`` can run without a dependency on their upstream arrays.
+
+    Every manifest object of every upstream stage, not only the tasks being submitted,
+    must pass that stage's ``success`` check (``collector.check_success``). An upstream
+    stage that declares no check, or that is submitted in the same call, is refused
+    because its outputs cannot be known to be complete; so is a publish stage, which
+    always waits on its upstream arrays.
+
+    Raises
+    ------
+    CampaignException
+        Naming the stage, the upstream stage and the first failing outputs.
+    """
+    from autofit.campaign.collector import check_success
+
+    for name in stages:
+        stage = campaign.stages[name]
+        refused = f"Stage {name!r} cannot be submitted without a dependency"
+        if stage.is_publish:
+            raise CampaignException(
+                f"{refused}: a publish stage always waits on its upstream arrays."
+            )
+        for upstream in stage.after:
+            if upstream in stages:
+                raise CampaignException(
+                    f"{refused}: its upstream stage {upstream!r} is in the same submit."
+                )
+            if not campaign.stages[upstream].success.zip_complete:
+                raise CampaignException(
+                    f"{refused}: its upstream stage {upstream!r} declares no `success` "
+                    f"check, so its outputs cannot be verified."
+                )
+            indices = campaign.indices()
+            failures = []
+            for index in indices:
+                passed, reason = check_success(campaign, campaign.stages[upstream], index)
+                if not passed:
+                    failures.append(f"index {index}: {reason}")
+            if failures:
+                more = f"; and {len(failures) - 3} more" if len(failures) > 3 else ""
+                raise CampaignException(
+                    f"{refused}: {len(failures)} of {len(indices)} outputs of its upstream "
+                    f"stage {upstream!r} fail the success check "
+                    f"({'; '.join(failures[:3])}{more})."
+                )
+
+
 def submit(
     campaign: Campaign,
     scheduler,
@@ -105,6 +158,7 @@ def submit(
     indices: Optional[Sequence[int]] = None,
     resources: Optional[Dict[str, object]] = None,
     dry_run: bool = False,
+    no_dependency: bool = False,
 ) -> List[Dict]:
     """
     Submit ``stages`` over ``indices``, chaining each array to the array of its
@@ -118,6 +172,11 @@ def submit(
     dry_run
         Return the requests (with ``"script"`` holding the batch script for a Slurm
         scheduler) without submitting or writing the ledger.
+    no_dependency
+        Submit the arrays with no dependency on their upstream arrays (a fill or
+        straggler submit after those arrays ended). Refused, before anything is
+        submitted, unless every upstream output is present
+        (``check_upstream_complete``); a dry run is checked too.
 
     Returns
     -------
@@ -129,9 +188,16 @@ def submit(
     # original array for the dependency of a later downstream submit.
     jobs = {(entry["stage"], entry["offset"]): entry["job_id"] for entry in ledger}
 
-    for request in requests_for(campaign, stages, indices, resources):
+    requests = requests_for(campaign, stages, indices, resources)
+    if no_dependency:
+        check_upstream_complete(
+            campaign, [name for name in campaign.order() if stages is None or name in stages]
+        )
+
+    for request in requests:
         stage = campaign.stages[request.stage]
-        for upstream, kind in stage.after.items():
+        after = {} if no_dependency else stage.after
+        for upstream, kind in after.items():
             job_id = jobs.get((upstream, request.offset))
             if job_id is None:
                 if dry_run:
