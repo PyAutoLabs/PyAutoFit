@@ -14,7 +14,8 @@ This module computes those moments directly, INLA-style:
 
 - **Outer** variables — the factor's scale variables (``scale_variables`` of a
   ``_HierarchicalFactor``) and any variable whose message has a bounded support
-  (e.g. a ``TruncatedGaussianPrior`` σ) — are integrated with a tensor
+  (e.g. a ``TruncatedGaussianPrior`` σ), unless its limits are distant (below) —
+  are integrated with a tensor
   Gauss–Legendre rule of ``n_quadrature`` nodes per variable, in the message's
   base coordinate u (identity for Normal/TruncatedNormal messages, log σ for a
   ``LogGaussianPrior``), on the intersection of the variable's support with the
@@ -29,6 +30,13 @@ This module computes those moments directly, INLA-style:
   on the finite-difference Hessian H_j) and covariance Σ_j = (−H_j)⁻¹, both in
   the message's base coordinate. For a hierarchical Gaussian model the
   conditional density is exactly Gaussian, so this step is exact.
+
+A bounded variable that is not a scale is an inner one when its limits are
+distant: at most ``EDGE_MASS`` of its cavity, as an untruncated Gaussian, lies
+beyond them. The inner step then ignores the limits, so the tilted density must
+keep to that mass too: a variable that does not is made an outer one, and every
+bounded variable is if the projection fails for another reason. A factor with no
+scale and only distant limits keeps its bounded variables outer.
 
 Both integrals run over base coordinates because the cavity is a density there:
 ``TransformedMessage.logpdf`` takes a physical value but returns the base
@@ -75,7 +83,8 @@ SCALE_SUPPORT = (0.0, math.inf)
 WEIGHTED_NODE_MASS = 1e-10
 
 #: Mass on the outermost node of a window edge that is not a support edge,
-#: above which the window is judged to have cut off tilted mass.
+#: above which the window is judged to have cut off tilted mass. Also the mass of a
+#: Gaussian outside its support limits below which those limits are ignored.
 EDGE_MASS = 1e-6
 
 #: A pass is re-windowed when the tilted std in base space is below this
@@ -131,23 +140,89 @@ def _has_bounded_support(message) -> bool:
     )
 
 
+def _base_limits(message) -> Tuple[float, float]:
+    """The support limits of a message, in its base coordinate."""
+    kw = message._support_kwargs
+    return kw.get("lower_limit", -math.inf), kw.get("upper_limit", math.inf)
+
+
+def _mass_beyond_limits(message, mean, std) -> np.ndarray:
+    """
+    The mass of each N(mean, std²), a density in the base coordinate of
+    ``message``, that lies outside the support of ``message``.
+    """
+    lower, upper = _base_limits(message)
+    z = np.stack(np.broadcast_arrays((mean - lower) / std, (upper - mean) / std))
+    # numpy only, as in `_logsumexp`
+    tails = [0.5 * math.erfc(v / math.sqrt(2.0)) for v in z.ravel()]
+    return np.sum(np.reshape(tails, z.shape), axis=0)
+
+
+def _limits_are_distant(message, cavity) -> bool:
+    """
+    Whether at most ``EDGE_MASS`` of the cavity, taken as untruncated, lies outside
+    the support of ``message``: about 4.75 std from a single limit. A cavity with no
+    finite mean and positive variance says nothing, so its limits count as near.
+    """
+    base = _base_message(cavity)
+    try:
+        mean = np.asarray(base.mean, dtype=float)
+        variance = np.asarray(base.variance, dtype=float)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if not (np.all(np.isfinite(mean)) and np.all(np.isfinite(variance) & (variance > 0))):
+        return False
+    beyond = _mass_beyond_limits(message, mean, np.sqrt(variance))
+    return bool(np.all(beyond <= EDGE_MASS))
+
+
+def distant_limit_variables(factor_approx, mean_field) -> frozenset:
+    """
+    The bounded-support variables that need no quadrature of their own: they are not
+    a scale, and their limits are distant from the cavity (`_limits_are_distant`).
+
+    Empty when the factor would be left with no outer variable, so that a factor whose
+    only bounded variables are distant ones stays on the quadrature path.
+    """
+    scales = _scale_variables(factor_approx)
+    cavity = factor_approx.cavity_dist
+    bounded = {
+        v for v in factor_approx.free_variables if _has_bounded_support(mean_field[v])
+    }
+    distant = frozenset(
+        v
+        for v in bounded - scales
+        if _limits_are_distant(mean_field[v], cavity.get(v))
+    )
+    has_scale = any(v in scales for v in factor_approx.free_variables)
+    return distant if has_scale or bounded - distant else frozenset()
+
+
 def split_variables(
-    factor_approx, mean_field
+    factor_approx, mean_field, distant: frozenset = frozenset()
 ) -> Tuple[List[Variable], List[Variable], frozenset]:
     """
     Split a factor's free variables into outer (scale / bounded-support) and
     inner variables, each sorted by ``Variable.id`` so that the node order does
-    not depend on dict order.
+    not depend on dict order. The bounded variables in ``distant`` are inner.
     """
     scales = _scale_variables(factor_approx)
     free = sorted(factor_approx.free_variables, key=attrgetter("id"))
-    outer = [v for v in free if v in scales or _has_bounded_support(mean_field[v])]
+    outer = [
+        v
+        for v in free
+        if v in scales or (_has_bounded_support(mean_field[v]) and v not in distant)
+    ]
     inner = [v for v in free if v not in outer]
     return outer, inner, scales
 
 
 def fallback_reason(
-    factor_approx, mean_field, max_size: int, max_outer: int
+    factor_approx,
+    mean_field,
+    max_size: int,
+    max_outer: int,
+    distant: frozenset = frozenset(),
 ) -> Optional[str]:
     """
     Why the moments path does not apply to this factor (so the mode path runs
@@ -161,7 +236,7 @@ def fallback_reason(
     if factor_approx.deterministic_variables:
         return "factor has deterministic variables"
 
-    outer, inner, _ = split_variables(factor_approx, mean_field)
+    outer, inner, _ = split_variables(factor_approx, mean_field, distant)
     if not outer:
         return "no scale or bounded-support variable"
     if len(outer) > max_outer:
@@ -354,17 +429,28 @@ class _NodeResult:
 
 
 class MomentProjection:
-    def __init__(self, optimiser, factor_approx, mean_field, params=None, **kwargs):
+    def __init__(
+        self,
+        optimiser,
+        factor_approx,
+        mean_field,
+        params=None,
+        distant: frozenset = frozenset(),
+        **kwargs,
+    ):
         """
         One moment-matching projection of ``factor_approx``'s tilted density
-        with the settings of ``optimiser`` (a ``LaplaceOptimiser``).
+        with the settings of ``optimiser`` (a ``LaplaceOptimiser``). The
+        bounded-support variables in ``distant`` are inner ones.
         """
         self.optimiser = optimiser
         self.factor_approx = factor_approx
         self.mean_field = mean_field
         self.kwargs = kwargs
 
-        self.outer, self.inner, scales = split_variables(factor_approx, mean_field)
+        self.outer, self.inner, scales = split_variables(
+            factor_approx, mean_field, distant
+        )
         cavity = factor_approx.cavity_dist
         self.axes = [
             _OuterAxis(v, mean_field[v], cavity.get(v), v in scales)
@@ -406,6 +492,9 @@ class MomentProjection:
                 )
             else:
                 self.limits = {}
+
+        # The inner variables whose tilted density was found to reach a limit
+        self.near_limit = frozenset()
 
         self.n_passes = 0
         self.n_nodes = 0
@@ -627,6 +716,38 @@ class MomentProjection:
                 return self._status(flag, f"at a weighted node: {r.reason}"), None
         return None, log_z
 
+    def _check_limits(self, results, log_z) -> Optional[Status]:
+        """
+        Reject the projection when the tilted density of an inner variable reaches
+        a limit of its support, which the conditional Laplace approximation ignores.
+
+        The distance of a limit is first judged from the cavity, and the factor can
+        move the tilted density away from there.
+        """
+        good = [r for *_, r in results if r.ok]
+        for v, (_, s) in zip(self.inner, self._slices()):
+            message = self.mean_field[v]
+            if not _has_bounded_support(message):
+                continue
+            beyond = sum(
+                math.exp(r.log_weight - log_z)
+                * _mass_beyond_limits(
+                    message,
+                    r.mode[s].reshape(self.shapes[v]),
+                    np.linalg.norm(r.chol_cov[s], axis=1).reshape(self.shapes[v]),
+                )
+                for r in good
+            )
+            if np.any(beyond > EDGE_MASS):
+                self.near_limit |= {v}
+        if not self.near_limit:
+            return None
+        names = ", ".join(v.name for v in self.inner if v in self.near_limit)
+        return self._status(
+            StatusFlag.BAD_PROJECTION,
+            f"tilted density of inner {names} reaches a limit of its support",
+        )
+
     def _axis_statistics(self, results, log_z, windows):
         """
         Tilted mean/std in base space, edge-mass flag and node spacing at the
@@ -723,6 +844,9 @@ class MomentProjection:
                 windows.append(window)
                 scales.append(scale)
 
+        status = self._check_limits(results, log_z)
+        if status is not None:
+            return self.mean_field, status
         return self._project(results, log_z)
 
     def _project(self, results, log_z):
@@ -822,13 +946,39 @@ def moment_projection(optimiser, factor_approx, mean_field, params=None, **kwarg
     """
     The moments projection of ``factor_approx`` or ``None`` when it does not
     apply, in which case the caller runs the mode path unchanged.
+
+    Bounded-support variables whose limits are distant are taken as inner ones. One
+    whose tilted density turns out to reach a limit is made an outer one, and all of
+    them are if the projection fails for another reason.
     """
-    reason = fallback_reason(
-        factor_approx,
-        mean_field,
-        optimiser.moment_max_size,
-        optimiser.moment_max_outer,
-    )
+
+    def reason_for(distant):
+        return fallback_reason(
+            factor_approx,
+            mean_field,
+            optimiser.moment_max_size,
+            optimiser.moment_max_outer,
+            distant,
+        )
+
+    distant = frozenset()
+    if hasattr(factor_approx, "cavity_dist"):
+        distant = distant_limit_variables(factor_approx, mean_field)
+    while distant and reason_for(distant) is None:
+        attempt = MomentProjection(
+            optimiser, factor_approx, mean_field, params, distant, **kwargs
+        )
+        projection, status = attempt()
+        if status.success:
+            return projection, status
+        distant = distant - attempt.near_limit if attempt.near_limit else frozenset()
+        logger.info(
+            "%s; retrying with %d outer variables",
+            status.messages[-1],
+            len(split_variables(factor_approx, mean_field, distant)[0]),
+        )
+
+    reason = reason_for(frozenset())
     if reason is not None:
         factor = getattr(factor_approx, "factor", factor_approx)
         logger.info(

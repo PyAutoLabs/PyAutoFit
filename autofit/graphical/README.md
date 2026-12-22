@@ -121,7 +121,8 @@ tilted distribution is then *fitted* by the factor's optimiser:
   hierarchical factor's scale (`_HierarchicalFactor.scale_variables`,
   the `sigma`-named argument of its parent distribution) and any
   variable whose message has a bounded support (a
-  `TruncatedGaussianPrior`) — are integrated by a tensor
+  `TruncatedGaussianPrior`), unless its limits are distant — are
+  integrated by a tensor
   Gauss–Legendre rule of `n_quadrature` (64) nodes per variable in the
   message's base coordinate `u` (σ itself for Normal/TruncatedNormal
   messages, log σ for a `LogGaussianPrior`), on the support clipped to
@@ -135,7 +136,14 @@ tilted distribution is then *fitted* by the factor's optimiser:
   by Newton steps on central differences of the tilted log-density
   *values*, covariance `Σ_j = (−H_j)⁻¹`, both in the base coordinate),
   which is exact when the conditional is Gaussian — the
-  hierarchical-Gaussian case. Each node carries
+  hierarchical-Gaussian case. The limits of a bounded variable that is
+  not a scale are distant when at most 1e-6 (`EDGE_MASS`) of its cavity,
+  as an untruncated Gaussian, lies beyond them (~4.75 std from a single
+  limit). It is then an inner variable, provided its tilted density
+  keeps to that mass too; if it does not, it is made an outer one, and
+  every bounded variable is if the projection fails for another reason.
+  A factor with no scale and only distant limits keeps its bounded
+  variables outer. Each node carries
 
       log w_j = log w_GL,j + log p̂ₐ(m_j, s_j)
                 + (d/2) log 2π − ½ log det(−H_j)                     (6a)

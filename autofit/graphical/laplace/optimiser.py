@@ -47,7 +47,8 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     (`autofit.graphical.laplace.moments`): an outer Gauss–Legendre rule of
     ``n_quadrature`` nodes over each scale variable of a hierarchical factor
     (``_HierarchicalFactor.scale_variables``) or bounded-support variable
-    (e.g. a ``TruncatedGaussianPrior`` σ), windowed to the support and to the
+    (e.g. a ``TruncatedGaussianPrior`` σ) whose limits are not distant from the
+    cavity (`moments.distant_limit_variables`), windowed to the support and to the
     cavity ``mean ± quadrature_half_width · std``, and an inner conditional
     Laplace approximation over the remaining variables at each node. This is
     the projection that recovers a hierarchical scatter whose tilted density
