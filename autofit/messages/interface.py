@@ -51,6 +51,13 @@ class MessageInterface(ABC):
         return self.broadcast.ndim
 
     def __eq__(self, other):
+        """
+        Equal to whatever shares its id. Anything without an id is left to Python's
+        default, which makes it unequal: some Python versions (e.g. 3.12.3) compare a
+        callable with a type in `inspect.signature`, and a message is a callable.
+        """
+        if not hasattr(other, "id"):
+            return NotImplemented
         return self.id == other.id
 
     def pdf(self, x: np.ndarray) -> np.ndarray:
