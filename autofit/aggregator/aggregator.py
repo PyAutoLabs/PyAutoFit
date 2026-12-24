@@ -640,6 +640,10 @@ class Aggregator:
         Filter phase outputs by predicates. A predicate is created using a conditional
         operator.
 
+        A predicate on the model, e.g. `aggregator.model.gaussian.sigma < 3.0` or
+        `aggregator.model.gaussian == Gaussian`, applies to the maximum log likelihood
+        instance of each fit. A fit without that component does not match.
+
         Another aggregator object is returned.
 
         Parameters
