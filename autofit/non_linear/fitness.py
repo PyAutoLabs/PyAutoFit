@@ -426,11 +426,14 @@ class Fitness:
 
         An analysis that defines neither ``fit_from`` nor its own
         ``fit_for_visualization`` (a plain ``af.Analysis`` with only a likelihood)
-        has no fit to pre-compile, so there is nothing to warm up.
+        has no fit to pre-compile, so there is nothing to warm up. An `AnalysisFactor`
+        or `FactorGraphModel` does not forward `fit_from`, so it is not warmed up either
+        and its first quick update compiles.
         """
         if not self._has_fit_for_visualization:
             logger.info(
-                "No visualization warm-up: the analysis defines no `fit_from`."
+                f"No visualization warm-up: {type(self.analysis).__name__} has no "
+                "`fit_from` to compile."
             )
             return
 

@@ -96,7 +96,7 @@ def test_warm_up_is_skipped_for_an_analysis_without_a_fit(caplog):
     with caplog.at_level("INFO"):
         _warm_up(af.Analysis(use_jax=True))
 
-    assert "the analysis defines no `fit_from`" in caplog.text
+    assert "Analysis has no `fit_from` to compile" in caplog.text
     assert "warm-up failed" not in caplog.text
 
 

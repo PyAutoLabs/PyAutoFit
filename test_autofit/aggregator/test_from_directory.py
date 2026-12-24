@@ -307,6 +307,9 @@ def test_from_directory_test_mode_fallback_with_a_nested_prefix(tmp_path, monkey
         tmp_path / "output" / "test_mode" / "cookbooks" / "result" / "search_output",
     )
 
+    # An empty folder at another position does not end the search for them.
+    (tmp_path / "output" / "cookbooks" / "test_mode" / "result").mkdir(parents=True)
+
     aggregator = Aggregator.from_directory(tmp_path / "output" / "cookbooks" / "result")
 
     assert len(aggregator) == 1

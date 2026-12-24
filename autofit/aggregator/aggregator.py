@@ -445,7 +445,8 @@ class Aggregator:
                 if test_mode_directory.exists():
                     incomplete_count = 0
                     search_outputs, grid_search_outputs = scan_all(test_mode_directory)
-                    break
+                    if search_outputs:
+                        break
 
         if len(search_outputs) == 0:
             # Loud: an empty aggregator otherwise flows on into empty tables and

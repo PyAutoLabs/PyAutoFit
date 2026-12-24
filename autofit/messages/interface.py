@@ -52,8 +52,8 @@ class MessageInterface(ABC):
 
     def __eq__(self, other):
         """
-        Equal to whatever shares its id. Anything without an id is left to Python's
-        default, which makes it unequal: some Python versions (e.g. 3.12.3) compare a
+        Equal to whatever shares its id. Anything without an id is left to the
+        other object and then to Python's default, unequal: some Python versions (e.g. 3.12.3) compare a
         callable with a type in `inspect.signature`, and a message is a callable.
         """
         if not hasattr(other, "id"):
