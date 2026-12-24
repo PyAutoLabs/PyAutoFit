@@ -238,6 +238,7 @@ class SneakyPool:
             )
             for number in range(processes)
         ]
+        self._closed = False
         for process in self.processes:
             process.start()
 
@@ -251,6 +252,9 @@ class SneakyPool:
         processes. The likelihood  argument is removed from each args in
         the args_list.
 
+        Results are yielded in the order of the args_list, like the builtin `map` and
+        `multiprocessing.Pool.map`: callers pair each result with its arguments by position.
+
         Parameters
         ----------
         function
@@ -262,6 +266,9 @@ class SneakyPool:
         ------
         Results from the function evaluation
         """
+        if self._closed:
+            raise ValueError("Pool not running")
+
         jobs = [
             SneakyJob(
                 function, *((args,) if not isinstance(args, Iterable) else tuple(args))
@@ -276,40 +283,87 @@ class SneakyPool:
             process = self.processes[i % len(self.processes)]
             process.job_queue.put(job)
 
-        target = len(jobs)
-        count = 0
-
-        exception = None
-
-        while count < target:
-            for process in self.processes:
-                if not process.queue.empty():
-                    item = process.queue.get()
-                    count += 1
-                    if isinstance(item, Exception):
-                        exception = item
-                    else:
-                        yield item
+        # Job i went to process i % n and each process returns its results in the order it
+        # was given its jobs, so reading the queues in the same rotation restores the order
+        # of the args_list. Every result is read before any is yielded or raised, so none is
+        # left in a queue to be mistaken for a result of the next map.
+        results = [
+            self.processes[i % len(self.processes)].queue.get()
+            for i in range(len(jobs))
+        ]
 
         logger.debug("All jobs complete")
 
-        if exception is not None:
-            raise exception
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
 
-    def __del__(self):
+        yield from results
+
+    def close(self):
         """
-        Called when the map goes out of scope.
-
-        Tell each process to terminate with a StopCommand and then join
-        each process with a timeout of one second.
+        Tell each process to finish the jobs it has been given and then exit. No more jobs
+        can be mapped. Idempotent.
         """
-        logger.debug("Deconstructing SneakyMap")
+        if self._closed:
+            return
+        self._closed = True
 
-        logger.debug("Terminating processes...")
+        logger.debug("Closing processes...")
         for process in self.processes:
             process.job_queue.put(StopCommand)
 
+    def terminate(self):
+        """
+        Stop each process at once, without finishing the jobs it has been given.
+
+        The processes are killed rather than sent SIGTERM: during a fit they inherit its
+        Python SIGTERM handler (`autofit.non_linear.status.signals`), which does not run while
+        a process is blocked reading its job queue, so `join` could wait for it forever. Each
+        process has its own queues, which are not used again, so none is left corrupted.
+        """
+        self._closed = True
+
+        logger.debug("Terminating processes...")
+        for process in self.processes:
+            # Jobs no process will read must not block interpreter exit while the queue's
+            # feeder thread waits to flush them.
+            process.job_queue.cancel_join_thread()
+            process.kill()
+
+    def join(self):
+        """
+        Wait for each process to exit, after `close` or `terminate`.
+        """
         logger.debug("Joining processes...")
+        for process in self.processes:
+            process.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """
+        Shut the pool down: `close` on success, `terminate` if the block raised.
+        """
+        if exc_type is None:
+            self.close()
+        else:
+            self.terminate()
+        self.join()
+
+    def __del__(self):
+        """
+        Called when the pool goes out of scope.
+
+        A fallback for a pool its owner did not shut down: tell each process to exit and
+        then join each process with a timeout of half a second.
+        """
+        if self._closed:
+            return
+
+        self.close()
+
         for process in self.processes:
             try:
                 process.join(0.5)

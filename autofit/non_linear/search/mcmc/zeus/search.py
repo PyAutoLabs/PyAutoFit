@@ -118,8 +118,7 @@ class Zeus(NonLinearSearch):
         number_of_cores
             The number of cores Zeus sampling is performed using a Python multiprocessing Pool instance: a whole
             number >= 1 (default 1), or `"auto"`, every core this process may use, resolved when the fit starts
-            (1 for a JAX analysis). Zeus stays on one core by default: its pooled path currently returns wrong
-            log probabilities (slice-sampler contraction failures), so `"auto"` is opt-in until that is fixed.
+            (1 for a JAX analysis). Zeus stays on one core by default, so `"auto"` is opt-in.
         silence
             If True, the default print output of the non-linear search is silenced.
         session
