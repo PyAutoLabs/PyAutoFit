@@ -1,3 +1,5 @@
+import numpy as np
+
 from autofit.non_linear.plot.plot_util import (
     skip_in_test_mode,
     output_figure,
@@ -24,6 +26,32 @@ def _line_kwargs(kwargs, defaults):
     settings = dict(defaults)
     settings.update(checked_kwargs(kwargs, accepts=accepts, target="matplotlib"))
     return settings
+
+
+def _plot_trace(iterations, values, use_log_y, line_kwargs):
+    """
+    Draw one trace on the current axes, on a logarithmic y axis if ``use_log_y``.
+
+    A trace with no positive value has nothing a logarithmic axis can show (a log
+    likelihood is usually negative throughout), so the panel says so instead of being
+    left empty with a matplotlib warning.
+    """
+    import matplotlib.pyplot as plt
+
+    if not use_log_y:
+        plt.plot(iterations, values, **line_kwargs)
+    elif np.any(np.asarray(values) > 0):
+        plt.semilogy(iterations, values, **line_kwargs)
+    else:
+        plt.text(
+            0.5,
+            0.5,
+            "No positive values to show on a log scale",
+            ha="center",
+            va="center",
+            fontsize=16,
+            transform=plt.gca().transAxes,
+        )
 
 
 @skip_in_test_mode
@@ -54,10 +82,7 @@ def subplot_parameters(
             iteration_list = iteration_list[int(len(iteration_list) / 2) :]
             parameters = parameters[int(len(parameters) / 2) :]
 
-        if use_log_y:
-            plt.semilogy(iteration_list, parameters, **line_kwargs)
-        else:
-            plt.plot(iteration_list, parameters, **line_kwargs)
+        _plot_trace(iteration_list, parameters, use_log_y, line_kwargs)
 
         plt.xlabel("Iteration", fontsize=16)
         plt.ylabel(model.parameter_labels_with_superscripts_latex[i], fontsize=16)
@@ -96,10 +121,7 @@ def log_likelihood_vs_iteration(
 
     plt.figure(figsize=(12, 12))
 
-    if use_log_y:
-        plt.semilogy(iteration_list, log_likelihood_list, **line_kwargs)
-    else:
-        plt.plot(iteration_list, log_likelihood_list, **line_kwargs)
+    _plot_trace(iteration_list, log_likelihood_list, use_log_y, line_kwargs)
 
     plt.xlabel("Iteration", fontsize=16)
     plt.ylabel("Log Likelihood", fontsize=16)
