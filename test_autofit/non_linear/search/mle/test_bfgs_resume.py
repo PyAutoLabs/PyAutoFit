@@ -19,6 +19,9 @@ class QuadraticAnalysis(af.Analysis):
 def test_interrupted_fit_resumes_from_checkpoint(search_cls, tmp_path, monkeypatch):
     monkeypatch.delenv("PYAUTO_TEST_MODE", raising=False)
     monkeypatch.setattr(conf.instance, "output_path", str(tmp_path))
+    # The fits update every two iterations, and rendering the search's plots on each of
+    # those updates took nearly all of this test's run time. None is asserted on here.
+    monkeypatch.setattr(search_cls, "plot_results", lambda self, samples: None)
     model = af.Collection(
         x=af.GaussianPrior(mean=0, sigma=10),
         y=af.GaussianPrior(mean=0, sigma=10),

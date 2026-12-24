@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -157,8 +158,14 @@ def _samples(*args):
 
 @pytest.mark.parametrize("search_name", SEARCHES)
 def test_two_cores_match_one_core_and_exit(search_name, tmp_path):
-    serial = _samples(search_name, 1, "UnevenAnalysis", str(tmp_path))
-    pooled = _samples(search_name, 2, "UnevenAnalysis", str(tmp_path))
+    # Each fit is mostly the start-up of its own interpreter, so the two run side by side.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        serial, pooled = executor.map(
+            lambda number_of_cores: _samples(
+                search_name, number_of_cores, "UnevenAnalysis", str(tmp_path)
+            ),
+            (1, 2),
+        )
 
     # Each stored log likelihood is that of its own parameters.
     assert pooled["log_likelihoods"] == pytest.approx(pooled["direct"], rel=1e-8)

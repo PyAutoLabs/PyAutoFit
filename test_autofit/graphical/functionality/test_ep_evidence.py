@@ -278,6 +278,9 @@ class CubeSearch(AbstractFactorOptimiser):
                 for prior, message in factor_approx.cavity_dist.arguments.items()
             }
         )
+        # As a search does before it samples: otherwise every instance built below looks
+        # the model's priors up again.
+        model.freeze()
         (prior,) = model.priors_ordered_by_id
         cube = qmc.Sobol(1, seed=1).random_base2(12)
         samples = af.PriorVectorized(model=model)(cube)
