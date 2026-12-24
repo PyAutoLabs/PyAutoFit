@@ -432,14 +432,20 @@ class Aggregator:
         # ``test_mode`` segment (``output/test_mode/<prefix>``) rather than the
         # real-run location the caller points at (``output/<prefix>``); see
         # ``_test_mode_segment`` in ``non_linear/paths/abstract.py``. If nothing
-        # was found there, retry once against that sibling so aggregator-based
-        # tutorials (e.g. features/interpolate) run cleanly under test mode.
+        # was found there, retry once with the segment inserted, so aggregator-based
+        # tutorials (e.g. features/interpolate) run cleanly under test mode. The
+        # prefix can be several folders deep (``output/cookbooks/result``), so every
+        # position is tried, from the innermost out.
         if len(search_outputs) == 0 and is_test_mode():
             directory = Path(directory)
-            test_mode_directory = directory.parent / "test_mode" / directory.name
-            if test_mode_directory.exists():
-                incomplete_count = 0
-                search_outputs, grid_search_outputs = scan_all(test_mode_directory)
+            for parent in directory.parents:
+                test_mode_directory = (
+                    parent / "test_mode" / directory.relative_to(parent)
+                )
+                if test_mode_directory.exists():
+                    incomplete_count = 0
+                    search_outputs, grid_search_outputs = scan_all(test_mode_directory)
+                    break
 
         if len(search_outputs) == 0:
             # Loud: an empty aggregator otherwise flows on into empty tables and

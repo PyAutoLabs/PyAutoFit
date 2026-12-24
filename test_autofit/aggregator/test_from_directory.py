@@ -296,6 +296,22 @@ def test_from_directory_test_mode_fallback(test_mode_directory, monkeypatch):
     assert len(aggregator) == 1
 
 
+def test_from_directory_test_mode_fallback_with_a_nested_prefix(tmp_path, monkeypatch):
+    """
+    A ``path_prefix`` of several folders has the segment before its first one:
+    ``output/cookbooks/result`` is written to ``output/test_mode/cookbooks/result``.
+    """
+    monkeypatch.setattr("autofit.aggregator.aggregator.is_test_mode", lambda: True)
+    shutil.copytree(
+        Path(__file__).parent / "search_output",
+        tmp_path / "output" / "test_mode" / "cookbooks" / "result" / "search_output",
+    )
+
+    aggregator = Aggregator.from_directory(tmp_path / "output" / "cookbooks" / "result")
+
+    assert len(aggregator) == 1
+
+
 def test_from_directory_no_fallback_when_not_test_mode(test_mode_directory, monkeypatch):
     monkeypatch.setattr(
         "autofit.aggregator.aggregator.is_test_mode", lambda: False
