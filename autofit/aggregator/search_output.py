@@ -526,6 +526,20 @@ class SearchOutput(AbstractSearchOutput, fit_interface.Fit):
             return self.samples_summary.instance
 
     @cached_property
+    def max_log_likelihood_instance(self):
+        """
+        The instance of the maximum log likelihood sample, read from the small samples
+        summary where there is one, so that a query over many searches does not load
+        every sample of each. None if the search has no samples.
+        """
+        for load in (lambda: self.samples_summary.instance, lambda: self.instance):
+            try:
+                return load()
+            except AttributeError:
+                continue
+        return None
+
+    @cached_property
     def id(self) -> str:
         """
         The unique identifier of the search.

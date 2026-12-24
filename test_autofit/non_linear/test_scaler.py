@@ -325,18 +325,20 @@ def test__scaling_cannot_move_the_MAP():
     The scaled run uses the SMALLER learning rate that the unscaled one needs to
     remain stable at all, so this is not the scaled run being flattered — it is
     the answer being shown to be independent of the coordinates, which is the
-    property that makes the whole change safe.
+    property that makes the whole change safe. The rate is just inside the raw
+    objective's stability limit (2 / 16000, from its stiff coordinate), so both
+    descents converge in as few steps as the raw one allows.
     """
     scale = np.array([2.5, 0.04])
     start = np.array([8.0, -4.0])
 
-    unscaled = _descend(_rosenbrock_like, start, learning_rate=1.0e-5, n_steps=200000)
+    unscaled = _descend(_rosenbrock_like, start, learning_rate=1.0e-4, n_steps=20000)
 
     scaled_phi = _descend(
         lambda phi: _rosenbrock_like(scale * phi),
         start / scale,
-        learning_rate=1.0e-5,
-        n_steps=200000,
+        learning_rate=1.0e-4,
+        n_steps=20000,
     )
     scaled = scale * scaled_phi
 

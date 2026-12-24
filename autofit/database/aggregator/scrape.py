@@ -102,7 +102,7 @@ class Scraper:
                 child_fit = m.Fit(
                     id=f"{item.id}_{i}",
                 )
-                _add_files_fit(child_fit, child_analysis)
+                _add_files_fit(child_fit, child_analysis, is_child=True)
                 fit.children.append(child_fit)
 
             yield fit
@@ -182,15 +182,48 @@ def _check_custom_identity(fit: m.Fit, item: SearchOutput):
         )
 
 
-def _add_files_fit(fit: m.Fit, item: SearchOutput):
-    try:
-        fit.samples = item.samples
-    except AttributeError:
-        logger.warning(f"Failed to load samples for {fit.id}")
-    try:
-        fit.latent_samples = item.latent_samples
-    except AttributeError:
-        logger.warning(f"Failed to load latent variables for {fit.id}")
+def _has_samples_files(item: SearchOutput, name: str = "") -> bool:
+    """
+    Whether the output holds any part of a samples table: ``samples_info.json`` or
+    ``samples.csv``, in ``files`` or, for ``name="latent"``, in ``files/latent``. A
+    search writes both or neither, so one without the other is a damaged output.
+    """
+    directory = item.files_path / name if name else item.files_path
+    return any(
+        (directory / filename).exists()
+        for filename in ("samples_info.json", "samples.csv")
+    )
+
+
+def _add_files_fit(fit: m.Fit, item: SearchOutput, is_child: bool = False):
+    """
+    Add the samples, latent samples and files of an output to its database row.
+
+    Two outputs have no samples by design and are skipped without a warning: the
+    latent samples of an analysis that defines no latent variables, and the samples of
+    a child analysis (``analyses/analysis_<i>``), which are its parent's. Samples that
+    are missing from a search of its own, or are there but do not load, are warned about.
+
+    Parameters
+    ----------
+    fit
+        The database row the output is added to.
+    item
+        The output of a search, or of one of its child analyses.
+    is_child
+        Whether ``item`` is a child analysis.
+    """
+    if not is_child or _has_samples_files(item):
+        try:
+            fit.samples = item.samples
+        except AttributeError:
+            logger.warning(f"Failed to load samples for {fit.id}")
+
+    if _has_samples_files(item, "latent"):
+        try:
+            fit.latent_samples = item.latent_samples
+        except AttributeError:
+            logger.warning(f"Failed to load latent variables for {fit.id}")
 
     _add_files(fit, item)
 

@@ -52,10 +52,8 @@ def is_variable(v, *args):
 
 def is_iterable(arg):
 
-    import six
-
     return isinstance(arg, abc.Iterable) and not isinstance(
-        arg, six.string_types
+        arg, str
     )
 
 def is_namedtuple(obj):

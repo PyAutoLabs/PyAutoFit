@@ -455,6 +455,8 @@ def test_fit_traces_the_likelihood_once(monkeypatch, tmp_path):
         n_live=20,
         n_batch=10,
         n_like_max=100,
+        # Training Nautilus's default four networks per bound took most of this test.
+        n_networks=1,
     )
     search.fit(model=af.Model(af.ex.Gaussian), analysis=analysis)
 

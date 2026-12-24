@@ -423,7 +423,20 @@ class Fitness:
         per-function JAX JIT compilations (one per profile method per
         decorator). Running them here moves that cost to search setup
         so every quick update during sampling is fast.
+
+        An analysis that defines neither ``fit_from`` nor its own
+        ``fit_for_visualization`` (a plain ``af.Analysis`` with only a likelihood)
+        has no fit to pre-compile, so there is nothing to warm up. An `AnalysisFactor`
+        or `FactorGraphModel` does not forward `fit_from`, so it is not warmed up either
+        and its first quick update compiles.
         """
+        if not self._has_fit_for_visualization:
+            logger.info(
+                f"No visualization warm-up: {type(self.analysis).__name__} has no "
+                "`fit_from` to compile."
+            )
+            return
+
         logger.info(
             "Warming up visualization (one-time JAX compilation)..."
         )
@@ -431,13 +444,27 @@ class Fitness:
             instance = self.model.instance_from_prior_medians()
             fit = self.analysis.fit_for_visualization(instance=instance)
             _ = fit.model_data
-        except Exception:
+        except Exception as e:
             logger.warning(
                 "Visualization warm-up failed (non-fatal); "
-                "first quick update may be slow."
+                f"first quick update may be slow. Cause: {type(e).__name__}: {e}"
             )
         else:
             logger.info("Visualization warm-up complete.")
+
+    @property
+    def _has_fit_for_visualization(self) -> bool:
+        """
+        Whether the analysis can build the fit ``_warmup_visualization`` pre-compiles:
+        the default ``Analysis.fit_for_visualization`` only delegates to ``fit_from``,
+        which not every analysis defines.
+        """
+        from autofit.non_linear.analysis.analysis import Analysis
+
+        method = getattr(type(self.analysis), "fit_for_visualization", None)
+        if method is not Analysis.fit_for_visualization:
+            return True
+        return hasattr(self.analysis, "fit_from")
 
     def prepare_for_fork(self):
         """Run the likelihood once in this (the parent) process before a search forks workers.

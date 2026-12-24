@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 import logging
 
 from sqlalchemy.orm import Session
@@ -60,21 +60,29 @@ class Info:
         ]
 
     @property
-    def path(self) -> Path:
+    def path(self) -> Optional[Path]:
         """
-        The path to the file where the info will be written.
+        The path to the file where the info will be written, or None for an
+        in-memory database, which has no file for the info to sit beside.
         """
-        return Path(self.session.bind.url.database).with_suffix(".info")
+        database = self.session.bind.url.database
+        if database in (None, "", ":memory:"):
+            return None
+        return Path(database).with_suffix(".info")
 
     def write(self):
         """
-        Write the info to a file.
+        Write the info to a file. Nothing is written for an in-memory database.
         """
+        path = self.path
+        if path is None:
+            return
+
         try:
             write_table(
                 self.headers,
                 self.rows,
-                str(self.path),
+                str(path),
             )
         except TypeError:
             logger.warning("Failed to write database info.")

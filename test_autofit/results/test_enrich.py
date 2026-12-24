@@ -117,14 +117,30 @@ def test_killed_write_leaves_zip_intact(results_root, monkeypatch):
     assert not list(results_root.rglob("*.tmp"))
 
 
-def test_declined_and_bad_values(results_root, library):
+def test_declined_values_and_bad_names(results_root, library):
     aggregator = Aggregator.from_index(results_root)
     assert aggregator.enrich(lambda o: None, name="x").counts()["declined"] == 100
-    report = aggregator.enrich(lambda o: 1.5, name="x")
-    assert report.counts()["errors"] == 100
-    assert "TypeError" in report.errors[0][1]
     with pytest.raises(ValueError):
         aggregator.enrich(_extra, name="../escape")
+
+
+def test_every_bad_value_is_warned_about_and_recorded(results_root, caplog):
+    """
+    A result whose product cannot be written does not stop the pass. Each one is logged
+    as a warning, so a few results show it as well as the 100 of ``library`` would.
+    """
+    paths = [write_zip(results_root, prefix=f"d{i}", seed=i) for i in range(3)]
+
+    report = Aggregator.from_index(results_root).enrich(lambda o: 1.5, name="x")
+
+    assert report.counts()["errors"] == 3
+    assert {path for path, _ in report.errors} == {str(path) for path in paths}
+    assert all("TypeError" in error for _, error in report.errors)
+
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(messages) == 3
+    for path in paths:
+        assert any(f"{path}: fn returned a float" in m for m in messages)
 
 
 def test_file_path_value(results_root, library, tmp_path):
