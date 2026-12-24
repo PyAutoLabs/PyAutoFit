@@ -30,9 +30,19 @@ physical, forward order):
     2. ``phi_transform.inv_transform(0.0)`` = Φ(0) →  0.5
     3. ``LinearShiftTransform(0, 2).inv_transform(0.5)`` = 0.5·2 + 0 → 1.0
 
-Evaluating ``logpdf(x)`` at a physical ``x`` runs the same three steps in
-reverse (physical → base) via ``_transform``, accumulating the
-log-Jacobian ``log_det`` of each transform for the change of variables.
+Evaluating a density at a physical ``x`` runs the same three steps in
+reverse (physical → base). There are two conventions for the result:
+
+- ``logpdf(x)`` (and ``pdf``, ``logpdf_gradient``, ``logpdf_gradient_hessian``)
+  is the density of the *base* variable at the mapped point,
+  ``base_message.logpdf(_transform(x))``. The log-Jacobian is **not** added, so
+  its exponential does not integrate to one over physical ``x``. This is the
+  convention of the expectation propagation internals (``MeanField``).
+- ``factor(x)`` is the density of the *physical* variable. It accumulates the
+  log-Jacobian ``log_det`` of each transform via ``_transform_det``.
+
+``Prior.logpdf`` and ``Prior.pdf`` are the normalised physical density. Whether
+the internals should also move to one density is open (PyAutoFit#1498, #1500).
 
 A new transform added to the stack must therefore implement
 ``transform`` (physical → base), ``inv_transform`` (base → physical) and

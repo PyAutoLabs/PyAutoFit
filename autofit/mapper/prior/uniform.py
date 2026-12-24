@@ -3,7 +3,6 @@ from typing import Optional
 
 from autofit.messages.normal import UniformNormalMessage
 from .abstract import Prior
-from .abstract import epsilon
 from ...messages.composed_transform import TransformedMessage
 from ...messages.transform import LinearShiftTransform
 
@@ -96,32 +95,6 @@ class UniformPrior(Prior):
             lower_limit=lower_limit,
             upper_limit=upper_limit,
         )
-
-    def logpdf(self, x):
-        """Compute the log probability density at x.
-
-        Adjusts boundary values by epsilon to avoid evaluating exactly at
-        the distribution edges where the PDF is undefined.
-
-        Parameters
-        ----------
-        x
-            The value(s) at which to evaluate the log PDF. May be a scalar or a
-            numpy array.
-        """
-        # Nudge values sitting exactly on a boundary inwards by epsilon, where the
-        # PDF is otherwise undefined. The scalar path is kept bit-identical to the
-        # historical behaviour; the array path vectorises the same snap with
-        # ``np.where`` (the previous scalar-only ``==`` comparison raised on arrays).
-        if np.ndim(x) == 0:
-            if x == self.lower_limit:
-                x += epsilon
-            elif x == self.upper_limit:
-                x -= epsilon
-        else:
-            x = np.where(x == self.lower_limit, x + epsilon, x)
-            x = np.where(x == self.upper_limit, x - epsilon, x)
-        return self.message.logpdf(x)
 
     def dict(self) -> dict:
         """

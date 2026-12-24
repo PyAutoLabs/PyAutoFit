@@ -13,8 +13,7 @@ from autofit.mapper.prior.arithmetic import ArithmeticMixin
 from autofit.mapper.prior.constant import Constant
 from autofit.mapper.prior.deferred import DeferredArgument
 from autofit.mapper.variable import Variable
-
-epsilon = 1e-14
+from autofit.messages.composed_transform import TransformedMessage
 
 
 class Prior(Variable, ABC, ArithmeticMixin):
@@ -130,6 +129,37 @@ class Prior(Variable, ABC, ArithmeticMixin):
         a known closed-form normaliser override this.
         """
         return 0.0
+
+    def logpdf(self, x, xp=np):
+        """
+        The normalised log probability density of this prior at a physical value: its
+        exponential integrates to one over the prior's support.
+
+        This is not ``self.message.logpdf`` for a prior whose message is a
+        ``TransformedMessage`` (uniform, log uniform and log gaussian). That method is
+        the density of the message's *base* variable, without the Jacobian of the
+        transform, which is the convention of the expectation propagation internals.
+        They evaluate messages, not priors, so they do not use this method. Methods
+        reached through the message, such as ``logpdf_gradient``, keep its convention
+        (PyAutoFit#1498).
+
+        Parameters
+        ----------
+        x
+            The physical value(s) at which to evaluate the density.
+        xp
+            Array-module to dispatch on (``numpy`` or ``jax.numpy``). Default ``numpy``.
+        """
+        if isinstance(self.message, TransformedMessage):
+            x = xp.asarray(x)
+            return self.log_prior_from_value(x, xp=xp) + self.log_normalisation(xp=xp)
+        return self.message.logpdf(x, xp=xp)
+
+    def pdf(self, x, xp=np):
+        """
+        The probability density of this prior at a physical value. See ``logpdf``.
+        """
+        return xp.exp(self.logpdf(x, xp=xp))
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
