@@ -5,7 +5,7 @@ An assertion signals failure by raising `FitException`, and a `raise` cannot hap
 trace: `check_assertions` applies a Python `not` to the assertion's value, and `CompoundAssertion`
 combined its halves with a Python `and`, both of which coerce a tracer to a bool and raise
 `TracerBoolConversionError`. So a JAX analysis either let the exception escape into the search
-(non-vmapped) or failed to trace at all (`use_jax_vmap=True`, which is the Nautilus default for a
+(non-vmapped) or failed to trace at all (`batched=True`, which is the Nautilus default for a
 JAX analysis).
 
 `Fitness` now builds the instance with `ignore_assertions=True` and applies the assertions as a
@@ -113,7 +113,7 @@ def test_jit_path_rejects_a_violating_vector_and_passes_a_satisfying_one():
     Python bool set in `__init__`, and the verdict itself is a traced boolean fed to `xp.where`.
     """
     model = _model()
-    fitness = _fitness(model, use_jax=True, use_jax_jit=True)
+    fitness = _fitness(model, use_jax=True)
 
     assert fitness._call is fitness._jit
     assert float(fitness._call(jnp.array(VIOLATING))) == RESAMPLE
@@ -129,7 +129,7 @@ def test_vmap_path_rejects_only_the_violating_member_of_a_batch():
     rather than a branch taken once.
     """
     model = _model()
-    fitness = _fitness(model, use_jax=True, use_jax_vmap=True)
+    fitness = _fitness(model, use_jax=True, batched=True)
 
     assert fitness._call is fitness._vmap
 
@@ -144,8 +144,8 @@ def test_vmap_path_rejects_only_the_violating_member_of_a_batch():
     )
 
 
-@pytest.mark.parametrize("use_jax_jit, use_jax_vmap", [(False, False), (True, False), (False, True)])
-def test_compound_prior_assertion_on_every_jax_surface(use_jax_jit, use_jax_vmap):
+@pytest.mark.parametrize("compile, batched", [(False, False), (True, False), (False, True)])
+def test_compound_prior_assertion_on_every_jax_surface(compile, batched):
     """
     The motivating case is an ordering between two *derived* quantities — the squared radius of a
     pair of shared priors, the 1D stand-in for the MGE `ell_comps` label degeneracy. That routes
@@ -154,14 +154,14 @@ def test_compound_prior_assertion_on_every_jax_surface(use_jax_jit, use_jax_vmap
     """
     model = _model(assertion="compound_prior")
     fitness = _fitness(
-        model, use_jax=True, use_jax_jit=use_jax_jit, use_jax_vmap=use_jax_vmap
+        model, use_jax=True, compile=compile, batched=batched
     )
 
     # |(0.4, 0.3)|^2 = 0.25 > |(0.05, 0.05)|^2 = 0.005
     satisfying = [0.4, 0.3, 1.0, 0.05, 0.05, 1.0]
     violating = [0.05, 0.05, 1.0, 0.4, 0.3, 1.0]
 
-    if use_jax_vmap:
+    if batched:
         values = np.asarray(fitness._call(jnp.array([violating, satisfying])))
     else:
         values = np.array(
@@ -177,20 +177,20 @@ def test_compound_prior_assertion_on_every_jax_surface(use_jax_jit, use_jax_vmap
     )
 
 
-@pytest.mark.parametrize("use_jax_jit, use_jax_vmap", [(False, False), (True, False), (False, True)])
-def test_model_without_assertions_is_unaffected(use_jax_jit, use_jax_vmap):
+@pytest.mark.parametrize("compile, batched", [(False, False), (True, False), (False, True)])
+def test_model_without_assertions_is_unaffected(compile, batched):
     """
     With nothing attached the `where` is not emitted at all, and the figure of merit must be the
     likelihood untouched — the penalty must not cost the common unconstrained model anything.
     """
     model = _model(assertion=None)
     fitness = _fitness(
-        model, use_jax=True, use_jax_jit=use_jax_jit, use_jax_vmap=use_jax_vmap
+        model, use_jax=True, compile=compile, batched=batched
     )
 
     assert fitness._apply_assertions_traced is False
 
-    if use_jax_vmap:
+    if batched:
         values = np.asarray(fitness._call(jnp.array([VIOLATING, SATISFYING])))
     else:
         values = np.array(
@@ -209,9 +209,9 @@ def test_model_without_assertions_is_unaffected(use_jax_jit, use_jax_vmap):
     )
 
 
-@pytest.mark.parametrize("use_jax_jit, use_jax_vmap", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("compile, batched", [(False, False), (True, False), (False, True)])
 def test_child_attached_assertion_is_enforced_on_every_jax_surface(
-    use_jax_jit, use_jax_vmap
+    compile, batched
 ):
     """
     The trap this closes: an assertion attached to a child `Model` is enforced on numpy, because
@@ -221,13 +221,13 @@ def test_child_attached_assertion_is_enforced_on_every_jax_surface(
     """
     model = _model(assertion="child")
     fitness = _fitness(
-        model, use_jax=True, use_jax_jit=use_jax_jit, use_jax_vmap=use_jax_vmap
+        model, use_jax=True, compile=compile, batched=batched
     )
 
     assert model._assertions == []
     assert fitness._apply_assertions_traced is True
 
-    if use_jax_vmap:
+    if batched:
         values = np.asarray(fitness._call(jnp.array([VIOLATING, SATISFYING])))
     else:
         values = np.array(
@@ -247,18 +247,18 @@ def test_child_attached_assertion_is_enforced_on_every_jax_surface(
 # The figure-of-merit conversions must not touch the sentinel.
 # ---------------------------------------------------------------------------
 
-#: The three JAX call surfaces, as (use_jax_jit, use_jax_vmap) pairs.
+#: The three JAX call surfaces, as (compile, batched) pairs.
 SURFACES = [(False, False), (True, False), (False, True)]
 
 
 def _values(fitness, vectors):
     """Evaluate `vectors` on whichever surface `fitness` dispatches to, as a numpy array."""
-    if fitness.use_jax_vmap:
+    if fitness.batched:
         return np.asarray(fitness._call(jnp.array(vectors)))
     return np.array([float(fitness._call(jnp.array(v))) for v in vectors])
 
 
-@pytest.mark.parametrize("use_jax_jit, use_jax_vmap", SURFACES)
+@pytest.mark.parametrize("compile, batched", SURFACES)
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -268,7 +268,7 @@ def _values(fitness, vectors):
     ],
 )
 def test_the_sentinel_survives_the_figure_of_merit_conversions(
-    use_jax_jit, use_jax_vmap, kwargs
+    compile, batched, kwargs
 ):
     """
     numpy returns `resample_figure_of_merit` from an early `return`, *before* the log prior is
@@ -280,7 +280,7 @@ def test_the_sentinel_survives_the_figure_of_merit_conversions(
     """
     model = _model()
     fitness = _fitness(
-        model, use_jax=True, use_jax_jit=use_jax_jit, use_jax_vmap=use_jax_vmap, **kwargs
+        model, use_jax=True, compile=compile, batched=batched, **kwargs
     )
     numpy_fitness = _fitness(model, use_jax=False, **kwargs)
 
@@ -345,8 +345,8 @@ def test_unpickling_without_the_assertion_state_still_enforces_assertions():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("use_jax_jit, use_jax_vmap", SURFACES)
-def test_compound_assertion_chain_on_every_jax_surface(use_jax_jit, use_jax_vmap):
+@pytest.mark.parametrize("compile, batched", SURFACES)
+def test_compound_assertion_chain_on_every_jax_surface(compile, batched):
     """
     `(a > b) > c` chains to two comparisons combined by `CompoundAssertion`, which is the class
     that had to give up its Python `and` to trace at all.
@@ -364,7 +364,7 @@ def test_compound_assertion_chain_on_every_jax_surface(use_jax_jit, use_jax_vmap
     second_half_violated = [3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0]
 
     fitness = _fitness(
-        model, use_jax=True, use_jax_jit=use_jax_jit, use_jax_vmap=use_jax_vmap
+        model, use_jax=True, compile=compile, batched=batched
     )
 
     values = _values(fitness, [second_half_violated, ordered])
