@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -59,8 +62,11 @@ def test_exclude_identifier_fields():
 
 
 def test_numpy_array():
+    """
+    The elements of an integer array are np.int64 scalars, which were once left out.
+    """
     identifier = Identifier(np.array([0]))
-    assert identifier.hash_list == []
+    assert identifier.hash_list == ["0"]
 
 
 def test_hash_list():
@@ -656,3 +662,189 @@ def test_instance_with_0d_numpy_array_attribute():
     assert first == second
     assert first == str(Identifier(_zero_dim_model(0.5, 2.0)))
     assert first != str(Identifier(_zero_dim_model(np.array(0.5), np.array(3.0))))
+
+
+@pytest.mark.parametrize(
+    "value, hash_list",
+    [
+        (0.1, ["0.1"]),
+        (3.7, ["3.7"]),
+        (1.0 + 1.0e-10, ["1.0"]),
+        (123456.789012345, ["123456.78901234"]),
+        (float("inf"), ["inf"]),
+        (3, ["3"]),
+        (True, ["True"]),
+        ("a", ["a"]),
+        (None, []),
+        ((1, 2.0), ["1", "2.0"]),
+        (np.float64(0.1), ["0.1"]),
+        (np.float64("inf"), ["inf"]),
+        (np.str_("a"), ["a"]),
+        (np.array(1), ["1"]),
+        (np.array(0.5), ["0.5"]),
+        (np.array(0.5, dtype=np.float32), ["0.5"]),
+        (np.array(3.7, dtype=np.float32), ["3.70000005"]),
+        (np.array(True), ["True"]),
+        (np.array([0.1, 3.7]), ["0.1", "3.7"]),
+        (np.array([[1.0, 2.0], [3.0, 4.0]]), ["1.0", "2.0", "3.0", "4.0"]),
+        (np.array(["a", "b"]), ["a", "b"]),
+        (np.array([1, "a", None], dtype=object), ["1", "a"]),
+    ],
+)
+def test_values_already_hashed_are_unchanged(value, hash_list):
+    """
+    Tripwire: captured from `main` before JAX arrays and NumPy scalars were hashed by
+    value. A change here orphans every result on disk whose model holds such a value.
+    """
+    assert Identifier([value]).hash_list == hash_list
+
+
+def test_identifier_of_model_with_values_already_hashed_is_unchanged():
+    """
+    As above for the md5 which names the output folder.
+    """
+    model = af.Collection(
+        lens=ZeroDimProfile(centre=(0.1, np.float64(3.7)), slope=np.array([1.0, 2.5])),
+        source=ZeroDimProfile(centre=np.array(0.5), slope=3),
+        gaussian=_gaussian_with_explicit_priors(),
+    )
+    assert str(Identifier(model)) == "3ea3244b6ab986fc52511141b12dca6d"
+
+
+@pytest.mark.parametrize(
+    "value, python_value",
+    [
+        (np.float16(0.5), 0.5),
+        (np.float32(0.5), 0.5),
+        # 0.1 is rounded to RESOLUTION, which float32 resolves at this magnitude ...
+        (np.float32(0.1), 0.1),
+        # ... and not at this one, so the value the scalar really holds is hashed
+        (np.float32(3.7), 3.700000047683716),
+        (np.longdouble(0.5), 0.5),
+        (np.int32(3), 3),
+        (np.int64(3), 3),
+        (np.uint8(3), 3),
+        (np.bool_(True), True),
+        (np.float32("inf"), float("inf")),
+        (np.float32("nan"), float("nan")),
+        (np.complex64(1.0 + 2.0j), 1.0 + 2.0j),
+        (np.clongdouble(1.0 + 2.0j), 1.0 + 2.0j),
+        (np.array([1, 2]), [1, 2]),
+        (np.array([0.5, 2.0], dtype=np.float32), [0.5, 2.0]),
+        (np.array([True, False]), [True, False]),
+        ((np.int64(1), 2.0), (1, 2.0)),
+    ],
+)
+def test_numpy_scalars_hash_as_the_python_value(value, python_value):
+    """
+    NumPy scalars which are not also Python scalars were left out of the hash, on their
+    own and as the elements of an array.
+    """
+    identifier = Identifier(_zero_dim_model(value, 1.0))
+
+    assert (
+        identifier.hash_list == Identifier(_zero_dim_model(python_value, 1.0)).hash_list
+    )
+    assert identifier != Identifier(_zero_dim_model(None, 1.0))
+
+
+def test_numpy_scalar_types_and_values_are_distinguished():
+    values = [
+        np.int64(0),
+        np.int64(1),
+        np.float32(0.0),
+        np.float32(1.0),
+        np.bool_(False),
+        np.bool_(True),
+        np.float32("nan"),
+        np.float32("inf"),
+        np.float32("-inf"),
+        np.complex64(1.0),
+        np.datetime64("2026-01-01"),
+        np.datetime64("2026-01-02"),
+    ]
+    assert len({str(Identifier([value])) for value in values}) == len(values)
+
+
+def test_model_constant_which_is_a_numpy_scalar():
+    def identifier_from(centre):
+        return Identifier(af.Model(af.ex.Gaussian, centre=centre))
+
+    assert identifier_from(np.float32(0.5)) != identifier_from(np.float32(3.0))
+    assert identifier_from(np.float32(0.5)) == identifier_from(0.5)
+    assert identifier_from(np.int64(2)) != identifier_from(np.int64(3))
+
+
+def test_jax_arrays_hash_as_the_python_value():
+    """
+    A JAX array has a `__dict__`, so it hashed as its class name, whatever it held.
+    """
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    for value, python_value in [
+        (jnp.array(0.5), 0.5),
+        (jnp.array(3.0), 3.0),
+        (jnp.array([1.0, 2.0]), [1.0, 2.0]),
+        (jnp.array([[1, 2], [3, 4]]), [1, 2, 3, 4]),
+        (jnp.array(1), 1),
+        (jnp.array(True), True),
+        (jnp.array(jnp.nan), float("nan")),
+        (jnp.array(jnp.inf), float("inf")),
+        (jnp.array(1.0 + 2.0j), 1.0 + 2.0j),
+        (jnp.array(1.5, dtype=jnp.bfloat16), 1.5),
+        (jnp.array([1.5, 2.0], dtype=jnp.bfloat16), [1.5, 2.0]),
+        (jnp.array(3, dtype=jnp.int4), 3),
+    ]:
+        assert (
+            Identifier(_zero_dim_model(value, 1.0)).hash_list
+            == Identifier(_zero_dim_model(python_value, 1.0)).hash_list
+        )
+
+    assert Identifier(af.Model(af.ex.Gaussian, centre=jnp.array(0.5))) != Identifier(
+        af.Model(af.ex.Gaussian, centre=jnp.array(3.0))
+    )
+
+
+def test_jax_prng_keys_are_hashed_by_value():
+    """
+    A typed key is a JAX array which cannot be converted to a NumPy array.
+    """
+    jax = pytest.importorskip("jax")
+
+    assert Identifier([jax.random.key(1)]) == Identifier([jax.random.key(1)])
+    assert Identifier([jax.random.key(1)]) != Identifier([jax.random.key(2)])
+
+
+def test_jax_tracer_is_not_read_as_an_array():
+    """
+    The value of a tracer under `jax.jit` does not exist, so an identifier which needs it
+    keeps raising JAX's own error; one which `jax.grad` can still see is hashed.
+    """
+    jax = pytest.importorskip("jax")
+
+    def identifiers_from(transform):
+        hash_lists = []
+
+        def func(value):
+            hash_lists.append(Identifier([value]).hash_list)
+            return value
+
+        transform(func)(0.5)
+        return hash_lists
+
+    assert identifiers_from(jax.grad) == [["0.5"]]
+    with pytest.raises(jax.errors.ConcretizationTypeError):
+        identifiers_from(jax.jit)
+
+
+def test_identifier_does_not_import_jax():
+    code = (
+        "import sys\n"
+        "import numpy as np\n"
+        "import autofit as af\n"
+        "from autofit.mapper.identifier import Identifier\n"
+        "str(Identifier(af.Model(af.ex.Gaussian, centre=np.float32(0.5))))\n"
+        "assert 'jax' not in sys.modules\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
