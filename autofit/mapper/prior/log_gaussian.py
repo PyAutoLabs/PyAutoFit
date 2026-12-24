@@ -161,6 +161,23 @@ class LogGaussianPrior(Prior):
             return self._message_log_normalisation(xp=xp)
         return -xp.log(self.sigma) - 0.5 * xp.log(2.0 * np.pi)
 
+    def logpdf(self, x, xp=np):
+        """
+        The normalised log probability density at a physical value: the gaussian density
+        of ``log(x)`` multiplied by the Jacobian ``1 / x``, and zero density at and
+        below ``x = 0``. See ``Prior.logpdf``.
+
+        Unlike ``log_prior_from_value`` the NumPy path accepts arrays.
+        """
+        in_support = xp.asarray(x) > 0
+        log_x = xp.log(xp.where(in_support, x, 1.0))
+        log_density = xp.where(
+            in_support,
+            self.message.base_message.logpdf(log_x, xp=xp) - log_x,
+            -xp.inf,
+        )
+        return log_density[()] if xp is np else log_density
+
     def log_prior_from_value(self, value, xp=np):
         """
         Compute the log prior density of a given physical value under this log-Gaussian prior.

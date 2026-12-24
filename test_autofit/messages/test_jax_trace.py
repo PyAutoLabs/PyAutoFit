@@ -1,6 +1,13 @@
 import numpy as np
 import pytest
 
+from autofit import (
+    GaussianPrior,
+    LogGaussianPrior,
+    LogUniformPrior,
+    TruncatedGaussianPrior,
+    UniformPrior,
+)
 from autofit.messages.beta import BetaMessage
 from autofit.messages.gamma import GammaMessage
 from autofit.messages.normal import NaturalNormal, NormalMessage
@@ -183,3 +190,20 @@ def test_message_shape_and_logpdf_match_numpy(make_message, x_offset, params):
     assert np.shape(actual) == np.shape(expected)
     # rtol reflects float32 accumulation in the JAX natural_logpdf path.
     np.testing.assert_allclose(np.asarray(actual), expected, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        UniformPrior(0.0, 2.0),
+        LogUniformPrior(0.01, 100.0),
+        LogGaussianPrior(1.0, 0.5),
+        GaussianPrior(1.0, 0.5),
+        TruncatedGaussianPrior(1.0, 0.5, 0.0, 3.0),
+    ],
+    ids=lambda prior: type(prior).__name__,
+)
+def test_prior_logpdf_matches_numpy(prior):
+    x = np.array([0.02, 0.5, 1.0, 1.9])
+    actual = jax.jit(lambda value: prior.logpdf(value, xp=jnp))(jnp.asarray(x))
+    np.testing.assert_allclose(np.asarray(actual), prior.logpdf(x), rtol=1e-4)
