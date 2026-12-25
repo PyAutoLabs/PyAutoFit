@@ -327,3 +327,22 @@ def test_sigusr1_then_sigterm_in_a_fitting_process(tmp_path, output):
         "SIGTERM",
     ]
     assert json.loads(path.read_text())["state"] == "timeout_pending"
+
+
+def test_a_platform_without_threads_still_fits_and_records(monkeypatch):
+    """
+    Pyodide (Python in the browser) cannot start a thread. The cadence writes are lost,
+    but the fit runs and its record goes from start to completed.
+    """
+
+    class NoThread(record.threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(record.threading, "Thread", NoThread)
+
+    search = _fit(name="status_no_threads")
+    writer = _writer(search)
+
+    assert writer.read()["state"] == "completed"
+    assert [entry["event"] for entry in writer.history()] == ["start", "completed"]

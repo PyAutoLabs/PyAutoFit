@@ -160,10 +160,17 @@ class FitStatus:
         self._restore_signals = signals.install(self)
 
         if self.interval_s and self.interval_s > 0:
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._beat, name="autofit-status", daemon=True
             )
-            self._thread.start()
+            try:
+                thread.start()
+            except RuntimeError as exception:
+                # No threads on this platform (e.g. Pyodide) or none left. The record is
+                # still written at each update and transition, only not in between.
+                logger.warning(f"Status cadence not started ({exception}).")
+            else:
+                self._thread = thread
 
     def _beat(self):
         while not self._stop.wait(self.interval_s):
