@@ -4,8 +4,6 @@ import logging
 import time
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-import psutil
-
 from autonerves import conf
 from autonerves.test_mode import skip_latents
 
@@ -32,7 +30,15 @@ def log_process_state():
     Each process's open files are logged at DEBUG; the total is logged at INFO when
     ``logging.total_files_open`` is enabled in the config. Called at the start of a
     fit and after every full update, to help diagnose file-handle leaks.
+
+    This is a diagnostic only, so where psutil is not installed (e.g. Pyodide, which has
+    no build of it because a browser has no processes to inspect) nothing is logged.
     """
+    try:
+        import psutil
+    except ImportError:
+        return
+
     total_files = 0
 
     for process in psutil.process_iter(attrs=["pid"]):
