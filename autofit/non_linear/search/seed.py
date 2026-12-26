@@ -139,3 +139,34 @@ def backend_generator(search) -> Optional[np.random.Generator]:
     if getattr(search, "seed", None) is None:
         return None
     return np.random.default_rng(backend_seed_sequences(search)[0])
+
+
+class LegacyDefaultSeed:
+    """
+    The seed rule of a search whose ``seed=None`` default stands for main's unhashed
+    ``42`` (``BlackJAXNUTS`` and ``SMC``, the legacy table above).
+
+    Such a search inherits this before ``NonLinearSearch``, and passes
+    ``legacy_default_seed(seed)`` to ``NonLinearSearch.__init__``.
+    """
+
+    @property
+    def backend_seed(self) -> int:
+        """
+        The seed the backend's ``jax.random.PRNGKey`` uses: ``seed``, or the historical
+        ``42`` when it is ``None`` (the unhashed default), made child-specific for a
+        grid-search child.
+        """
+        return child_seed(
+            self, LEGACY_DEFAULT_SEED if self.seed is None else self.seed
+        )
+
+    def __setstate__(self, state):
+        """
+        A pickle written by main records the default as ``seed = 42``; read it as the
+        unhashed default so the unpickled search keeps main's identifier
+        (``legacy_default_seed``).
+        """
+        self.__dict__.update(state)
+        if "seed" in state:
+            self.seed = legacy_default_seed(state["seed"])
