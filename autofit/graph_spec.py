@@ -109,7 +109,7 @@ Provenance kinds
     A ``CompoundPrior`` / ``ModifiedPrior``: carries its defining
     ``expression`` (e.g. ``"normalization + sigma"``) and its ``operands``.
 ``latent``
-    A row derived from ``type(analysis).Latent.keys(analysis)``.  Not part of
+    A row derived from ``analysis.Latent.keys(analysis)``.  Not part of
     the model, hence ``in_model_info=False``.
 ``solved-by-fit``
     A row a *class* declared through ``__solved_parameters__``, or a
@@ -1709,7 +1709,7 @@ class _Extractor:
     def latent_keys(self) -> List[str]:
         if self.analysis is None:
             return []
-        latent = getattr(type(self.analysis), "Latent", None)
+        latent = getattr(self.analysis, "Latent", None)
         if latent is None:
             return []
         try:
@@ -2376,7 +2376,7 @@ class GraphSpec:
             ``af.Array`` or a ``FactorGraphModel``'s ``global_prior_model``.
         analysis
             An optional ``af.Analysis``.  When given, its latent catalogue
-            (``type(analysis).Latent.keys(analysis)``) is attached as ``solved``
+            (``analysis.Latent.keys(analysis)``) is attached as ``solved``
             rows with ``in_model_info=False``.  Without it, latents are simply
             absent.
         collapse

@@ -27,11 +27,7 @@ from autofit.non_linear.search.mcmc.blackjax.chains import (
 )
 from autofit.non_linear.samples.adapter import ChainPosterior, RawSamples
 from autofit.non_linear.search import capabilities as cap
-from autofit.non_linear.search.seed import (
-    LEGACY_DEFAULT_SEED,
-    child_seed,
-    legacy_default_seed,
-)
+from autofit.non_linear.search.seed import LegacyDefaultSeed, legacy_default_seed
 
 if TYPE_CHECKING:
     from autofit.database.sqlalchemy_ import sa
@@ -39,7 +35,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class BlackJAXNUTS(NonLinearSearch):
+class BlackJAXNUTS(LegacyDefaultSeed, NonLinearSearch):
     samples_cls = SamplesMCMC
 
     # Static capabilities (see ``autofit.non_linear.search.capabilities``); mirrored
@@ -275,27 +271,6 @@ class BlackJAXNUTS(NonLinearSearch):
         self.share_adaptation = share_adaptation
 
         self.logger.debug("Creating BlackJAXNUTS Search")
-
-    @property
-    def backend_seed(self) -> int:
-        """
-        The seed the backend's ``jax.random.PRNGKey`` uses: ``seed``, or the historical
-        ``42`` when it is ``None`` (the unhashed default; ``autofit.non_linear.search.seed``),
-        made child-specific for a grid-search child.
-        """
-        return child_seed(
-            self, LEGACY_DEFAULT_SEED if self.seed is None else self.seed
-        )
-
-    def __setstate__(self, state):
-        """
-        A pickle written by main records the default as ``seed = 42``; read it as the
-        unhashed default so the unpickled search keeps main's identifier
-        (``autofit.non_linear.search.seed.legacy_default_seed``).
-        """
-        self.__dict__.update(state)
-        if "seed" in state:
-            self.seed = legacy_default_seed(state["seed"])
 
     def apply_test_mode(self):
         logger.warning(

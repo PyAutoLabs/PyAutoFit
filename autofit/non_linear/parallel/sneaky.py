@@ -3,15 +3,20 @@ import logging
 import warnings
 import multiprocessing as mp
 import os
+from queue import Empty
 from typing import Iterable, Optional, Callable
 
 from autonerves import conf
 
 from autofit.non_linear.paths.abstract import AbstractPaths
 from .context import fork_context
-from .process import AbstractJob, Process, StopCommand
+from .process import AbstractJob, JobError, Process, StopCommand, _PickledResult
 
 logger = logging.getLogger(__name__)
+
+# How long, in seconds, `SneakyPool.map` waits for a result before it checks that every
+# worker is alive. A result that arrives sooner is returned at once.
+WORKER_CHECK_INTERVAL = 1.0
 
 
 def _is_likelihood_function(function) -> bool:
@@ -169,10 +174,11 @@ class SneakyProcess(Process):
                 self.logger.debug("StopCommand found")
                 break
             try:
-                self.queue.put(job.perform(*self.job_args))
+                result = job.perform(*self.job_args)
             except Exception as e:
                 self.logger.exception(e)
-                self.queue.put(e)
+                result = e
+            self.queue.put(_PickledResult.from_result(result, job))
         self.logger.debug("terminating process {}".format(self.name))
         self.job_queue.close()
 
@@ -255,6 +261,12 @@ class SneakyPool:
         Results are yielded in the order of the args_list, like the builtin `map` and
         `multiprocessing.Pool.map`: callers pair each result with its arguments by position.
 
+        A `JobError` is raised if a worker process dies, or if a result cannot be pickled
+        back from one.
+
+        One case can still block: a worker killed part way through sending back a result too
+        large for its pipe (about 64 KB), because the read has then started.
+
         Parameters
         ----------
         function
@@ -287,10 +299,11 @@ class SneakyPool:
         # was given its jobs, so reading the queues in the same rotation restores the order
         # of the args_list. Every result is read before any is yielded or raised, so none is
         # left in a queue to be mistaken for a result of the next map.
-        results = [
-            self.processes[i % len(self.processes)].queue.get()
+        pickled_results = [
+            self._next_result(self.processes[i % len(self.processes)])
             for i in range(len(jobs))
         ]
+        results = [result.load() for result in pickled_results]
 
         logger.debug("All jobs complete")
 
@@ -299,6 +312,48 @@ class SneakyPool:
                 raise result
 
         yield from results
+
+    def _next_result(self, process: SneakyProcess) -> _PickledResult:
+        """
+        The next result in a worker's queue, waiting for it as long as every worker is alive.
+
+        A worker that is killed (e.g. by the operating system when memory runs out) never
+        returns the job it was running nor those queued for it, so waiting on its queue
+        alone would block forever.
+        """
+        while True:
+            try:
+                return process.queue.get(timeout=WORKER_CHECK_INTERVAL)
+            except Empty:
+                self._check_workers_alive()
+
+    def _check_workers_alive(self):
+        """
+        Raise a `JobError`, stopping the workers which are left, if any worker has exited.
+
+        Workers only exit once the pool is closed, so one found dead during a map was
+        killed or crashed.
+        """
+        dead = [process for process in self.processes if process.exitcode is not None]
+
+        if not dead:
+            return
+
+        detail = ", ".join(
+            f"process {process.name} (pid {process.pid}, exit code {process.exitcode})"
+            for process in dead
+        )
+
+        self.terminate()
+
+        raise JobError(
+            f"{len(dead)} of the pool's {len(self.processes)} worker processes died before "
+            f"returning their results: {detail}. A negative exit code is the signal that "
+            f"killed the worker (-9 SIGKILL is typically an out-of-memory kill, -11 SIGSEGV "
+            f"a crash in a native library). The pool cannot continue. Give the job more "
+            f"memory or run with fewer cores; number_of_cores=1 uses no worker processes "
+            f"and shows the underlying error."
+        )
 
     def close(self):
         """

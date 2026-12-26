@@ -716,7 +716,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         groups = {}
         for factor, single_instance in zip(self.model_factors, instance):
             analysis = getattr(factor, "analysis", factor)
-            key = getattr(type(analysis), "Visualizer", type(analysis))
+            key = getattr(analysis, "Visualizer", type(analysis))
             groups.setdefault(key, ([], []))
             groups[key][0].append(factor)
             groups[key][1].append(single_instance)

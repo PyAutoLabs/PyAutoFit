@@ -28,6 +28,41 @@ def test_labels(sensitivity):
     ]
 
 
+def test__labels_and_headers__name_the_values_of_the_perturb_instance(sensitivity):
+    """
+    The values of each grid cell are in prior-id order, so the names must be too when the
+    priors were created in a different order from the attributes they are assigned to.
+    """
+    sigma = af.UniformPrior(lower_limit=0.0, upper_limit=1.0)
+    normalization = af.UniformPrior(lower_limit=10.0, upper_limit=20.0)
+    centre = af.UniformPrior(lower_limit=100.0, upper_limit=200.0)
+    sensitivity.perturb_model = af.Model(
+        af.ex.Gaussian, centre=centre, normalization=normalization, sigma=sigma
+    )
+
+    headers = list(sensitivity._headers)
+    assert sorted(headers) == ["centre", "normalization", "sigma"]
+
+    for values, label, instance in zip(
+        sensitivity._physical_values,
+        sensitivity._labels,
+        sensitivity._perturb_instances,
+    ):
+        expected = [(name, getattr(instance, name)) for name in headers]
+
+        assert list(zip(headers, values)) == expected
+        assert label == "_".join(f"{name}_{value}" for name, value in expected)
+
+
+def test__headers__one_per_value_for_a_shared_prior(sensitivity):
+    prior = af.UniformPrior(lower_limit=0.0, upper_limit=1.0)
+    sensitivity.perturb_model = af.Model(
+        af.ex.Gaussian, centre=prior, normalization=1.0, sigma=prior
+    )
+
+    assert len(list(sensitivity._headers)) == len(sensitivity._physical_values[0]) == 1
+
+
 def test_perform_job(job):
     assert not job.is_complete
 

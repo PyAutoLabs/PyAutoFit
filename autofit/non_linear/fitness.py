@@ -460,11 +460,16 @@ class Fitness:
         which not every analysis defines.
         """
         from autofit.non_linear.analysis.analysis import Analysis
+        from autofit.non_linear.analysis.model_analysis import ModelAnalysis
 
-        method = getattr(type(self.analysis), "fit_for_visualization", None)
+        analysis = self.analysis
+        while isinstance(analysis, ModelAnalysis):
+            analysis = analysis.analysis
+
+        method = getattr(type(analysis), "fit_for_visualization", None)
         if method is not Analysis.fit_for_visualization:
             return True
-        return hasattr(self.analysis, "fit_from")
+        return hasattr(analysis, "fit_from")
 
     def prepare_for_fork(self):
         """Run the likelihood once in this (the parent) process before a search forks workers.

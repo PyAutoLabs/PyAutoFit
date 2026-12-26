@@ -45,6 +45,26 @@ class AutoCorrelationsSettings:
         if is_test_mode():
             self.check_size = 1
 
+    def should_stop(self, samples, total_steps: int) -> bool:
+        """
+        Whether sampling should stop before `nsteps` because the chain has converged.
+
+        The one stopping rule for a running and a resumed chain: it never stops a chain when
+        `check_for_convergence` is `False`, or one of `check_size` steps or fewer.
+
+        Parameters
+        ----------
+        samples
+            The samples of the whole chain so far.
+        total_steps
+            The number of steps every walker has taken in the whole chain so far.
+        """
+        return bool(
+            self.check_for_convergence
+            and total_steps > self.check_size
+            and samples.converged
+        )
+
 
 class AutoCorrelations(AutoCorrelationsSettings):
 

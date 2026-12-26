@@ -196,9 +196,12 @@ class Zeus(NonLinearSearch):
 
             samples = self.samples_from(model=model, search_internal=search_internal)
 
-            total_iterations = search_internal.iteration
+            # The whole chain's steps: zeus's `iteration` counts only its last `sample` call.
+            total_iterations = len(search_internal.get_log_prob())
 
-            if samples.converged:
+            if self.auto_correlation_settings.should_stop(
+                samples=samples, total_steps=total_iterations
+            ):
                 iterations_remaining = 0
             else:
                 iterations_remaining = self.nsteps - total_iterations
@@ -267,13 +270,10 @@ class Zeus(NonLinearSearch):
 
             samples = self.samples_from(model=model, search_internal=search_internal)
 
-            if self.auto_correlation_settings.check_for_convergence:
-                if (
-                    search_internal.iteration
-                    > self.auto_correlation_settings.check_size
-                ):
-                    if samples.converged:
-                        iterations_remaining = 0
+            if self.auto_correlation_settings.should_stop(
+                samples=samples, total_steps=total_iterations
+            ):
+                iterations_remaining = 0
 
             if self.maxcall is not None:
                 if search_internal.ncall_total > self.maxcall:
