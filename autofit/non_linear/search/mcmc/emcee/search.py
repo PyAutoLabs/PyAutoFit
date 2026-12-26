@@ -199,7 +199,9 @@ class Emcee(NonLinearSearch):
 
             total_iterations = search_internal.iteration
 
-            if samples.converged:
+            if self.auto_correlation_settings.should_stop(
+                samples=samples, total_steps=total_iterations
+            ):
                 iterations_remaining = 0
             else:
                 iterations_remaining = self.nsteps - total_iterations
@@ -239,13 +241,10 @@ class Emcee(NonLinearSearch):
 
             samples = self.samples_from(model=model, search_internal=search_internal)
 
-            if self.auto_correlation_settings.check_for_convergence:
-                if (
-                    search_internal.iteration
-                    > self.auto_correlation_settings.check_size
-                ):
-                    if samples.converged:
-                        iterations_remaining = 0
+            if self.auto_correlation_settings.should_stop(
+                samples=samples, total_steps=total_iterations
+            ):
+                iterations_remaining = 0
 
             if iterations_remaining > 0:
                 ctx.update(search_internal)
