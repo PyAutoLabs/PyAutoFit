@@ -1,5 +1,7 @@
 import multiprocessing as mp
+import os
 import pytest
+import signal
 import time
 import warnings
 
@@ -12,6 +14,7 @@ from autonerves.conf import output_path_for_test
 from autofit.non_linear import fitness as f
 from autofit.non_linear.mock.mock_analysis import MockAnalysis
 from autofit.non_linear.parallel import SneakyPool, SneakyJob
+from autofit.non_linear.parallel.process import JobError
 
 # noinspection PyProtectedMember
 from autofit.non_linear.parallel.sneaky import _is_likelihood_function
@@ -214,6 +217,47 @@ def test_initializer_pairs_points_with_figures_of_merit(fresh_interpreter):
 
     assert figures_of_merit == direct
     assert workers == 0
+
+
+def kill_worker_if_one(args):
+    if args[0] == 1:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return args[0]
+
+
+def _worker_killed():
+    pool = _pool(_fitness(), processes=2)
+    assert list(pool.map(kill_worker_if_one, [0, 2, 4])) == [0, 2, 4]
+
+    start = time.monotonic()
+    with pytest.raises(JobError, match="exit code -9"):
+        list(pool.map(kill_worker_if_one, [0, 1, 2, 3]))
+    seconds = time.monotonic() - start
+
+    pool.join()
+    return seconds, len(mp.active_children())
+
+
+def test_a_killed_worker_raises(fresh_interpreter):
+    seconds, workers = fresh_interpreter(_worker_killed, timeout=40)
+
+    assert seconds < 10.0
+    assert workers == 0
+
+
+def unpicklable_if_one(args):
+    return (lambda: None) if args[0] == 1 else args[0]
+
+
+def _unpicklable_result():
+    pool = _pool(_fitness(), processes=2)
+    with pytest.raises(JobError, match="cannot be pickled"):
+        list(pool.map(unpicklable_if_one, [0, 1, 2, 3]))
+    return list(pool.map(unpicklable_if_one, [4, 5, 6]))
+
+
+def test_a_result_that_cannot_be_pickled_raises(fresh_interpreter):
+    assert fresh_interpreter(_unpicklable_result, timeout=40) == [4, 5, 6]
 
 
 def _shut_down(method):
