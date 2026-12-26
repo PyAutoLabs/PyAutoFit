@@ -22,6 +22,7 @@ run is milliseconds.
 """
 
 import matplotlib
+import numpy as np
 
 matplotlib.use("Agg")
 
@@ -197,3 +198,37 @@ def test_no_figure_is_drawn_without_a_factor_graph(tmp_path):
     assert visualiser.factor_graph is None
     assert not (tmp_path / "graph_model.png").exists()
     assert (tmp_path / "graph.png").exists()
+
+
+@pytest.mark.parametrize(
+    "values, scale",
+    [
+        ([None, 0.5, 0.0], "log"),
+        ([0.0, 0.0], "linear"),
+        ([np.inf, 0.0], "linear"),
+        ([None], "linear"),
+        ([], "linear"),
+    ],
+)
+def test_kl_axis_has_a_log_scale_only_if_a_value_is_positive(values, scale):
+    """
+    Factors which all fail have no positive KL divergence. A log axis would then be
+    empty, and matplotlib would warn that it has nothing to scale.
+    """
+    import warnings
+
+    import matplotlib.pyplot as plt
+
+    from autofit.graphical.expectation_propagation.visualise import (
+        _log_scale_if_positive,
+    )
+
+    figure, axis = plt.subplots()
+    axis.plot(values)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _log_scale_if_positive(axis, values)
+
+    assert axis.get_yscale() == scale
+    plt.close(figure)

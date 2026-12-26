@@ -41,7 +41,6 @@ from .aggregator.summary.aggregate_fits import AggregateFITS
 from autofit.aggregator.fit_interface import Fit
 from .aggregator.search_output import SearchOutput
 from .results.library import ResultsLibrary
-from . import export
 from .mapper import prior
 from .mapper.model import AbstractModel
 from .mapper.model import ModelInstance
@@ -125,7 +124,6 @@ from .non_linear.samples.pdf import marginalize
 from .text import formatter
 from .text import samples_text
 from .visualise import VisualiseGraph
-from .graph_spec import GraphSpec, graph_spec_from
 from .model_figure import ModelPlotter, EPPlotter
 from .interpolator import (
     LinearInterpolator,
@@ -213,7 +211,8 @@ from autonerves.test_mode import (
 
 # Lazy attributes (PEP 562): NSS pulls blackjax -> jax, and the database
 # aggregator pulls sqlalchemy + the declarative models — together over a
-# second of import time that most sessions never use.
+# second of import time that most sessions never use. The results-library export
+# tools and the graph spec are large pure-Python modules only their users need.
 _LAZY_ATTRS = {
     "NSS": ("autofit.non_linear.search.nest.nss.search", "NSS"),
     "SMC": ("autofit.non_linear.search.mcmc.blackjax.smc.search", "SMC"),
@@ -224,6 +223,10 @@ _LAZY_ATTRS = {
         "GridSearchAggregator",
     ),
     "db": ("autofit.database", None),
+    "export": ("autofit.export", None),
+    "graph_spec": ("autofit.graph_spec", None),
+    "GraphSpec": ("autofit.graph_spec", "GraphSpec"),
+    "graph_spec_from": ("autofit.graph_spec", "graph_spec_from"),
 }
 
 

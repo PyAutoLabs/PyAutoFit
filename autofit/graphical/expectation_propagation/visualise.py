@@ -3,9 +3,24 @@ import os
 from pathlib import Path
 import warnings
 
+import numpy as np
+
 from autofit.graphical.expectation_propagation.history import EPHistory
 
 logger = logging.getLogger(__name__)
+
+
+def _log_scale_if_positive(axis, values):
+    """
+    Give an axis a log y scale, unless none of its values is positive and finite.
+
+    The KL divergences of a fit whose factors all fail are zero or not finite. A log
+    axis cannot show any of them, and matplotlib warns that it has nothing to scale.
+    """
+    values = np.asarray(values, dtype=float)
+
+    if np.any((values > 0.0) & np.isfinite(values)):
+        axis.set_yscale("log")
 
 
 class Visualise:
@@ -57,7 +72,9 @@ class Visualise:
         fig, (evidence_plot, kl_plot) = plt.subplots(2)
         fig.suptitle("Evidence and KL Divergence")
         evidence_plot.plot(self.ep_history.evidences(), label="evidence")
-        kl_plot.semilogy(self.ep_history.kl_divergences(), label="KL divergence")
+        kl_divergences = self.ep_history.kl_divergences()
+        kl_plot.plot(kl_divergences, label="KL divergence")
+        _log_scale_if_positive(kl_plot, kl_divergences)
         evidence_plot.legend()
         kl_plot.legend()
         with warnings.catch_warnings():
@@ -136,7 +153,14 @@ class Visualise:
         for factor, factor_history in self.ep_history.items():
             evidence_plot.plot(factor_history.evidences, label=f"{factor.name}")
             kl_plot.plot(factor_history.kl_divergences, label=f"{factor.name}")
-        kl_plot.set_yscale("log")
+        _log_scale_if_positive(
+            kl_plot,
+            [
+                value
+                for _, factor_history in self.ep_history.items()
+                for value in factor_history.kl_divergences
+            ],
+        )
         evidence_plot.legend(fontsize="small")
         kl_plot.legend(fontsize="small")
         with warnings.catch_warnings():
