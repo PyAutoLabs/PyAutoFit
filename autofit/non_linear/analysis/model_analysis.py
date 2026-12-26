@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Dict, Optional
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from .analysis import Analysis
@@ -14,6 +14,11 @@ class ModelAnalysis(Analysis):
     ):
         """
         Comprises a model and an analysis that can be applied to instances of that model.
+
+        Every attribute and hook of ``Analysis`` which a subclass may override is forwarded
+        explicitly below: the base class defines them all, so they never reach
+        ``__getattr__``. A hook added to ``Analysis`` needs a forwarder here
+        (``test_every_analysis_hook_reaches_the_wrapped_analysis`` fails without one).
 
         Parameters
         ----------
@@ -126,13 +131,80 @@ class ModelAnalysis(Analysis):
             self.analysis = analysis
         self._use_jax = self.analysis.is_jax
 
+    @property
+    def Result(self):
+        return self.analysis.Result
+
+    @property
+    def Visualizer(self):
+        return self.analysis.Visualizer
+
+    @property
+    def Latent(self):
+        return self.analysis.Latent
+
+    @property
+    def LATENT_KEYS(self):
+        return self.analysis.LATENT_KEYS
+
+    @property
+    def LATENT_BATCH_MODE(self) -> str:
+        return self.analysis.LATENT_BATCH_MODE
+
+    @property
+    def supports_background_update(self) -> bool:
+        return self.analysis.supports_background_update
+
+    @property
+    def supports_jax_visualization(self) -> bool:
+        return self.analysis.supports_jax_visualization
+
+    def fallback_analysis(self) -> Optional[Analysis]:
+        return self.analysis.fallback_analysis()
+
+    def shared_state_from(self, instance):
+        return self.analysis.shared_state_from(instance)
+
+    def dataset_identity(self) -> Optional[Dict]:
+        return self.analysis.dataset_identity()
+
+    def modify_model(self, model):
+        """
+        Forward ``modify_model`` with the search's ``model``, not this wrapper's own: the
+        model returned is the one the search fits.
+        """
+        return self.analysis.modify_model(model)
+
+    def fit_for_visualization(self, instance):
+        return self.analysis.fit_for_visualization(instance=instance)
+
+    def perform_quick_update(self, paths: AbstractPaths, instance):
+        return self.analysis.perform_quick_update(paths, instance)
+
+    def compute_latent_samples(self, samples, batch_size: Optional[int] = None):
+        return self.analysis.compute_latent_samples(samples, batch_size=batch_size)
+
+    def compute_latent_variables(self, parameters, model) -> Dict[str, float]:
+        return self.analysis.compute_latent_variables(parameters, model)
+
+    def save_attributes(self, paths: AbstractPaths):
+        self.analysis.save_attributes(paths=paths)
+
+    def save_results(self, paths: AbstractPaths, result):
+        self.analysis.save_results(paths=paths, result=result)
+
+    def save_results_combined(self, paths: AbstractPaths, result):
+        self.analysis.save_results_combined(paths=paths, result=result)
+
     def __getattr__(self, item):
         if item in ("__getstate__", "__setstate__"):
             raise AttributeError(item)
         return getattr(self.analysis, item)
 
-    def log_likelihood_function(self, instance):
-        return self.analysis.log_likelihood_function(instance)
+    def log_likelihood_function(self, instance, shared=None):
+        if shared is None:
+            return self.analysis.log_likelihood_function(instance)
+        return self.analysis.log_likelihood_function(instance, shared=shared)
 
     def make_result(
         self,
