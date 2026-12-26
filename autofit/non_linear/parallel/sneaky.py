@@ -264,6 +264,9 @@ class SneakyPool:
         A `JobError` is raised if a worker process dies, or if a result cannot be pickled
         back from one.
 
+        One case can still block: a worker killed part way through sending back a result too
+        large for its pipe (about 64 KB), because the read has then started.
+
         Parameters
         ----------
         function
