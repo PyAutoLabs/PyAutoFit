@@ -12,12 +12,14 @@ logger = logging.getLogger(__name__)
 
 def _log_scale_if_positive(axis, values):
     """
-    Give an axis a log y scale, unless none of its values is positive.
+    Give an axis a log y scale, unless none of its values is positive and finite.
 
     The KL divergences of a fit whose factors all fail are zero or not finite. A log
     axis cannot show any of them, and matplotlib warns that it has nothing to scale.
     """
-    if np.any(np.asarray(values, dtype=float) > 0.0):
+    values = np.asarray(values, dtype=float)
+
+    if np.any((values > 0.0) & np.isfinite(values)):
         axis.set_yscale("log")
 
 

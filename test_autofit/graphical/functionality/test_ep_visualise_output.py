@@ -22,6 +22,7 @@ run is milliseconds.
 """
 
 import matplotlib
+import numpy as np
 
 matplotlib.use("Agg")
 
@@ -201,7 +202,13 @@ def test_no_figure_is_drawn_without_a_factor_graph(tmp_path):
 
 @pytest.mark.parametrize(
     "values, scale",
-    [([None, 0.5, 0.0], "log"), ([0.0, 0.0], "linear"), ([None], "linear"), ([], "linear")],
+    [
+        ([None, 0.5, 0.0], "log"),
+        ([0.0, 0.0], "linear"),
+        ([np.inf, 0.0], "linear"),
+        ([None], "linear"),
+        ([], "linear"),
+    ],
 )
 def test_kl_axis_has_a_log_scale_only_if_a_value_is_positive(values, scale):
     """
