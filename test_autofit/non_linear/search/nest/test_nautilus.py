@@ -240,20 +240,21 @@ def test__single_core_builds_no_pool(monkeypatch):
 
 
 @requires_nautilus
-def test__multi_core_passes_serial_sampler_pool(monkeypatch):
+def test__multi_core_passes_watched_sampler_pool(monkeypatch):
     """
-    number_of_cores > 1 must hand nautilus the tuple `(pool, None)`: the fork
-    pool for likelihood evaluations (`pool_l`) and no pool for the sampler's
-    own calculations (`pool_s`).
+    number_of_cores > 1 must hand nautilus the tuple `(pool_l, pool_s)`, two
+    wrappers of the one fork pool: `_LikelihoodWorkerPool` for the likelihoods,
+    whose `map` dispatches nautilus's `likelihood_worker` so the `Fitness` is not
+    pickled into every task chunk (#1547), and `_SamplerWorkerPool` for nautilus's
+    own calculations, which would otherwise run in this process while the workers
+    idle.
 
-    The pool itself is handed over wrapped in `_LikelihoodWorkerPool`, whose
-    `map` dispatches nautilus's `likelihood_worker` so the `Fitness` is not
-    pickled into every task chunk (#1547).
-
-    Nautilus otherwise trains its neural bounds on the same pool via
-    `pool.map`; a worker that dies mid-fit is replaced by
+    Neither may be the plain pool: a worker that dies mid-fit is replaced by
     `multiprocessing.Pool` but its task is never re-issued, so `map` blocks
     forever and the fit hangs (#1547).
+
+    One core has no workers, so `pool_l` is None, but the same `pool_s` jobs run
+    in this process so that a seeded fit does not depend on the number of cores.
     """
     from autofit.non_linear.search.nest.nautilus import search as nautilus_search
 
@@ -304,7 +305,8 @@ def test__multi_core_passes_serial_sampler_pool(monkeypatch):
 
     search = af.Nautilus(
         name="nautilus_multi_core",
-        unique_tag="multi_core_serial_sampler_pool_test",
+        unique_tag="multi_core_sampler_pool_test",
+        n_batch=2000,
         n_live=10,
         number_of_cores=2,
     )
@@ -312,24 +314,25 @@ def test__multi_core_passes_serial_sampler_pool(monkeypatch):
     with pytest.raises(StopFit):
         search.fit(model=model, analysis=analysis)
 
-    from nautilus.pool import initialize_worker
-
     assert captured["number_of_cores"] == 2
-    assert captured["initializer"] is initialize_worker
+    assert captured["initializer"] is nautilus_search._initialize_worker
     assert len(captured["initargs"]) == 1
 
     pool = captured["pool"]
 
     assert isinstance(pool, tuple)
-    assert pool[1] is None
-    assert isinstance(pool[0], nautilus_search._LikelihoodWorkerPool)
+    assert type(pool[0]) is nautilus_search._LikelihoodWorkerPool
     assert pool[0].size == 2
+    assert type(pool[1]) is nautilus_search._SamplerWorkerPool
+    assert pool[1]._pool is pool[0]._pool
+    assert pool[1].size == nautilus_search.SAMPLER_POOL_JOBS
+    assert pool[1].n_points_max == 2000
 
     captured.clear()
 
     search = af.Nautilus(
         name="nautilus_single_core_pool_kwarg",
-        unique_tag="single_core_serial_sampler_pool_test",
+        unique_tag="single_core_sampler_pool_test",
         n_live=10,
         number_of_cores=1,
     )
@@ -337,7 +340,13 @@ def test__multi_core_passes_serial_sampler_pool(monkeypatch):
     with pytest.raises(StopFit):
         search.fit(model=model, analysis=analysis)
 
-    assert captured["pool"] is None
+    pool_l, pool_s = captured["pool"]
+
+    assert pool_l is None
+    assert type(pool_s) is nautilus_search._SamplerWorkerPool
+    assert pool_s._pool is None
+    assert pool_s.size == nautilus_search.SAMPLER_POOL_JOBS
+    assert pool_s.n_points_max == nautilus_search.NAUTILUS_NEW_BOUND_DRAW
 
 
 @requires_nautilus
@@ -646,6 +655,341 @@ def test__likelihood_pool__other_deaths_keep_the_generic_message():
         assert "pid 102" in message
         assert "multiprocessing.Pool" in message
         assert "segmentation fault" not in message
+
+
+# --- nautilus's own calculations on the worker pool: training and drawing ---
+
+
+def _corner_likelihood(x):
+    return -0.5 * float(np.sum(((np.asarray(x) - 0.5) / 0.05) ** 2))
+
+
+def _identity(x):
+    return x
+
+
+def _nautilus_bound(rng=None):
+    """
+    A real nautilus bound around the peak of `_corner_likelihood`.
+    """
+    from nautilus.bounds.neural import NautilusBound
+
+    rng = np.random.default_rng(1) if rng is None else rng
+    points = np.random.default_rng(0).random((400, 3))
+    log_l = np.array([_corner_likelihood(point) for point in points])
+
+    return NautilusBound.compute(
+        points,
+        log_l,
+        np.sort(log_l)[-100],
+        np.log(0.25),
+        n_networks=1,
+        neural_network_kwargs={"max_iter": 5},
+        rng=rng,
+    )
+
+
+class _RecordingPool:
+    """
+    A `pool_s` which records what nautilus maps over it and runs it in turn.
+    """
+
+    size = 24
+
+    def __init__(self):
+        self.calls = []
+
+    def map(self, func, iterable):
+        import copy
+
+        items = list(iterable)
+        self.calls.append((func, items))
+        return [copy.deepcopy(func)(item) for item in items]
+
+
+@requires_nautilus
+def test__nautilus_pooled_draw_has_the_expected_form():
+    """
+    Pins the private nautilus call that `_SamplerWorkerPool` trims. If this fails
+    for a new nautilus version, re-read `NautilusBound.sample` and every call of it
+    in `nautilus/sampler.py` before adding the version to
+    `NAUTILUS_TRIMMED_DRAW_VERSIONS`: a draw trimmed below what nautilus needs
+    corrupts the shell volumes, and so the evidence.
+    """
+    import inspect
+    from functools import partial
+
+    import nautilus
+    from nautilus import sampler as nautilus_sampler
+    from nautilus.bounds.neural import NautilusBound
+    from nautilus.pool import NautilusPool
+
+    from autofit.non_linear.search.nest.nautilus import search as nautilus_search
+
+    assert nautilus.__version__ in nautilus_search.NAUTILUS_TRIMMED_DRAW_VERSIONS
+
+    jobs = nautilus_search.SAMPLER_POOL_JOBS
+    recorder = _RecordingPool()
+    bound = _nautilus_bound()
+
+    bound.sample(1000, return_points=False, pool=NautilusPool(recorder))
+    bound.sample(len(bound.points) + 24000, return_points=False, pool=NautilusPool(recorder))
+
+    for (func, items), n_points in zip(recorder.calls, (10000 // jobs + 1, 1001)):
+        assert isinstance(func, partial)
+        assert func.func.__func__ is NautilusBound._reset_and_sample
+        assert func.func.__self__ is bound
+        assert func.args == (n_points,)
+        assert not func.keywords
+        assert len(items) == jobs
+        assert all(isinstance(item, np.random.Generator) for item in items)
+        assert nautilus_search._is_nautilus_pooled_draw(func)
+
+    # The two calls which draw through `pool_s`, and the points each needs.
+    source = inspect.getsource(nautilus_sampler)
+    assert source.count("pool=self.pool_s") == 3
+    assert "bound.sample(1000, return_points=False, pool=self.pool_s)" in source
+    assert "self.n_batch - n_sample, pool=self.pool_s)" in source
+
+
+@requires_nautilus
+@pytest.mark.parametrize("n_batch", [100, 3000, 25000])
+def test__sampler_pool__trimmed_draw_returns_every_point_nautilus_needs(n_batch):
+    from nautilus.pool import NautilusPool
+
+    from autofit.non_linear.search.nest.nautilus import search as nautilus_search
+
+    bound = _nautilus_bound()
+    pool = nautilus_search._SamplerWorkerPool(None, n_batch=n_batch)
+
+    for n_points in (1000, n_batch):
+        assert len(bound.sample(n_points, pool=NautilusPool(pool))) == n_points
+
+    # Every candidate is accounted for, which is what the bound's volume rests on.
+    assert bound.n_sample % 1000 == 0
+    accepted = bound.n_sample - bound.n_reject
+    assert accepted == len(bound.points) + 1000 + n_batch
+
+    assert not pool._warned
+
+
+@requires_nautilus
+def test__sampler_pool__trims_the_draw():
+    from functools import partial
+
+    from autofit.non_linear.search.nest.nautilus import search as nautilus_search
+
+    bound = _nautilus_bound()
+    pool = nautilus_search._SamplerWorkerPool(None, n_batch=100)
+
+    def trimmed_to(n_points):
+        func = pool._trimmed(partial(bound._reset_and_sample, n_points))
+        assert func.func is nautilus_search._draw_points
+        return func.args[1]
+
+    assert trimmed_to(417) == 42
+    # More than nautilus's minimum means that it needs more, so it is not trimmed.
+    assert trimmed_to(1001) == 1001
+
+
+@requires_nautilus
+@pytest.mark.parametrize("change", ["version", "signature", "arguments", "name"])
+def test__sampler_pool__unrecognised_draw_runs_unchanged_with_a_warning(
+    monkeypatch, caplog, change
+):
+    from functools import partial
+
+    import nautilus
+    from nautilus.bounds.neural import NautilusBound
+    from nautilus.pool import NautilusPool
+
+    from autofit.non_linear.search.nest.nautilus import search as nautilus_search
+
+    bound = _nautilus_bound()
+    func = partial(bound._reset_and_sample, 417)
+
+    if change == "version":
+        monkeypatch.setattr(nautilus, "__version__", "99.0")
+    elif change == "signature":
+
+        def _reset_and_sample(self, n_points=100, rng=None, shuffle=False):
+            self.reset(rng=rng)
+            self.sample(n_points=n_points, return_points=False)
+            return self
+
+        monkeypatch.setattr(NautilusBound, "_reset_and_sample", _reset_and_sample)
+        func = partial(bound._reset_and_sample, 417)
+    elif change == "arguments":
+        func = partial(bound._reset_and_sample, n_points=417)
+    else:
+        func = partial(bound.sample, 417)
+
+    pool = nautilus_search._SamplerWorkerPool(None, n_batch=100)
+
+    with caplog.at_level("WARNING"):
+        assert pool._trimmed(func) is func
+        assert pool._trimmed(func) is func
+
+    messages = [r.message for r in caplog.records if "does not recognise" in r.message]
+    assert len(messages) == 1
+
+    if change in ("version", "signature"):
+        points = bound.sample(1000, pool=NautilusPool(pool))
+        assert len(points) == 1000
+        assert bound.n_sample - bound.n_reject >= 10000
+
+
+def _sampler_pool_after_a_worker_dies(phase):
+    """
+    Run nautilus on two workers which kill themselves on their first training or
+    drawing job; returns the exception and the seconds it took.
+    """
+    import os
+    import signal
+    import time
+
+    from nautilus import Sampler, neural
+    from nautilus.bounds.neural import NautilusBound
+    from nautilus.pool import initialize_worker
+
+    from autofit.non_linear.parallel import fork_context
+    from autofit.non_linear.search.nest.nautilus import search as nautilus_search
+
+    nautilus_search.LIKELIHOOD_POOL_POLL_INTERVAL = 0.1
+    parent = os.getpid()
+
+    def dies_in_worker(method):
+        def wrapped(*args, **kwargs):
+            if os.getpid() != parent:
+                os.kill(os.getpid(), signal.SIGKILL)
+            return method(*args, **kwargs)
+
+        return wrapped
+
+    if phase == "train":
+        neural.MLPRegressor.fit = dies_in_worker(neural.MLPRegressor.fit)
+    else:
+        NautilusBound.reset = dies_in_worker(NautilusBound.reset)
+
+    pool = fork_context().Pool(
+        2, initializer=initialize_worker, initargs=(_corner_likelihood,)
+    )
+    start = time.time()
+
+    try:
+        with nautilus_search._LikelihoodWorkerPool(pool) as pool_l:
+            Sampler(
+                _identity,
+                _corner_likelihood,
+                n_dim=3,
+                n_live=100,
+                n_networks=1,
+                seed=1,
+                pool=(pool_l, nautilus_search._SamplerWorkerPool(pool, 100)),
+            ).run(n_like_max=1000)
+    except af.exc.SearchException as error:
+        return str(error), time.time() - start
+
+    return None, time.time() - start
+
+
+def _worker_dies_while_training():
+    return _sampler_pool_after_a_worker_dies("train")
+
+
+def _worker_dies_while_drawing():
+    return _sampler_pool_after_a_worker_dies("draw")
+
+
+@requires_nautilus
+@pytest.mark.parametrize(
+    "run", [_worker_dies_while_training, _worker_dies_while_drawing]
+)
+def test__sampler_pool_raises_when_worker_dies(run, fresh_interpreter):
+    """
+    The #1547 hang, in each phase nautilus runs on `pool_s`. The interpreter's
+    timeout fails the test if the fit hangs instead of raising.
+    """
+    message, seconds = fresh_interpreter(run, timeout=60)
+
+    assert message is not None
+    assert "A Nautilus sampler worker died mid-fit" in message
+    assert "-9" in message
+    assert seconds < 30.0
+
+
+def _worker_state_under_a_sigterm_handler():
+    import signal
+
+    from nautilus.pool import likelihood_worker
+
+    from autofit.non_linear.parallel import fork_context
+    from autofit.non_linear.search.nest.nautilus.search import _initialize_worker
+
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+    with fork_context().Pool(
+        1, initializer=_initialize_worker, initargs=(_corner_likelihood,)
+    ) as pool:
+        return (
+            pool.apply(signal.getsignal, (signal.SIGTERM,)) == signal.SIG_DFL,
+            pool.apply(likelihood_worker, ([0.5, 0.5, 0.5],)),
+        )
+
+
+@requires_nautilus
+def test__workers_have_the_default_sigterm_action(fresh_interpreter):
+    """
+    `Pool.terminate` must stop a worker of a fit whose parent handles SIGTERM in
+    Python (`autofit.non_linear.status.signals`), or raising hangs instead.
+    """
+    default_action, log_likelihood = fresh_interpreter(
+        _worker_state_under_a_sigterm_handler
+    )
+
+    assert default_action
+    assert log_likelihood == 0.0
+
+
+class _CornerAnalysis(af.Analysis):
+    def log_likelihood_function(self, instance):
+        return _corner_likelihood(
+            [instance.centre, instance.normalization, instance.sigma]
+        )
+
+
+def _seeded_fit(number_of_cores):
+    model = af.Model(af.ex.Gaussian)
+    for name in ("centre", "normalization", "sigma"):
+        setattr(model, name, af.UniformPrior(lower_limit=0.0, upper_limit=1.0))
+
+    result = af.Nautilus(
+        n_live=60,
+        n_networks=1,
+        n_eff=100,
+        seed=3,
+        verbose=False,
+        number_of_cores=number_of_cores,
+    ).fit(model=model, analysis=_CornerAnalysis())
+
+    samples = result.samples
+
+    return samples.log_likelihood_list, samples.weight_list, samples.log_evidence
+
+
+def _seeded_fits():
+    return [_seeded_fit(number_of_cores) for number_of_cores in (1, 2, 3)]
+
+
+@requires_nautilus
+def test__seeded_fit_does_not_depend_on_number_of_cores(fresh_interpreter):
+    one, two, three = fresh_interpreter(_seeded_fits)
+
+    assert len(one[0]) > 100
+    assert one == two == three
+
+    # An isotropic Gaussian of sigma 0.05 well inside the unit cube.
+    assert one[2] == pytest.approx(3 * np.log(0.05 * np.sqrt(2 * np.pi)), abs=0.5)
 
 
 # --- D >= 91: the live-point guard and the HDF5 checkpoint format (#1697) ---

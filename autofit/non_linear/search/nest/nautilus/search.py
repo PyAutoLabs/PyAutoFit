@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import inspect
 import math
 import multiprocessing
 import numpy as np
 import logging
 import os
+import pickle
+import signal
 import sys
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
 from typing import Dict, Optional, Tuple, TYPE_CHECKING, Union
 
 
@@ -136,6 +141,41 @@ def _large_attribute_hdf5():
 # import) so tests can monkeypatch the module attribute.
 LIKELIHOOD_POOL_POLL_INTERVAL = 1.0
 
+# The number of jobs nautilus splits each draw of new points into. Every job has its
+# own random stream, so the number is fixed rather than the number of cores: a seeded
+# fit then gives the same samples on any number of cores. It is also the most cores
+# drawing can use.
+SAMPLER_POOL_JOBS = 24
+
+# What nautilus asks of a pooled draw: at least this many points in total, however few
+# it needs. Its serial draw stops as soon as it has the points it needs.
+NAUTILUS_POOLED_DRAW = 10000
+
+# The most points nautilus needs from one draw, apart from a batch (`n_batch`): the
+# draw which measures the volume of a new bound (`Sampler.add_bound`).
+NAUTILUS_NEW_BOUND_DRAW = 1000
+
+# The nautilus versions whose calls of `NautilusBound.sample` were read to establish
+# the two numbers above. Any other version draws exactly what nautilus asks for.
+NAUTILUS_TRIMMED_DRAW_VERSIONS = ("1.0.5",)
+
+
+def _initialize_worker(likelihood):
+    """
+    Set up a forked worker: the default SIGTERM action, then nautilus's own
+    initializer, which stores the likelihood in a global.
+
+    `Pool.terminate` stops the workers with SIGTERM. A fit handles SIGTERM in Python
+    (`autofit.non_linear.status.signals`) and a forked worker inherits that handler,
+    which only runs between bytecodes: a signal that lands just before the worker
+    blocks waiting for its next task is not acted on, and the parent then joins that
+    worker forever instead of raising the error that stopped the fit.
+    """
+    from nautilus.pool import initialize_worker
+
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    initialize_worker(likelihood)
+
 
 class _LikelihoodWorkerPool:
     """
@@ -163,6 +203,9 @@ class _LikelihoodWorkerPool:
     and the fit fails with a diagnosable `SearchException` (naming the PID and
     the signal) in seconds instead of hanging.
     """
+
+    # What the workers were doing, for the dead-worker message.
+    _work = "likelihood"
 
     def __init__(self, pool):
         self._pool = pool
@@ -193,15 +236,21 @@ class _LikelihoodWorkerPool:
         # task chunk (#1547).
         from nautilus.pool import likelihood_worker
 
-        result = self._pool.map_async(likelihood_worker, iterable)
+        return self._map(likelihood_worker, iterable)
+
+    def _map(self, func, iterable):
+        """
+        `Pool.map` with the dead-worker watchdog.
+        """
+        result = self._pool.map_async(func, iterable)
 
         while True:
             try:
                 return result.get(timeout=LIKELIHOOD_POOL_POLL_INTERVAL)
             except multiprocessing.TimeoutError:
                 # Not done yet — which is the normal case for a long chunk of
-                # likelihood evaluations, and also exactly what a hang looks
-                # like. Only the worker check can tell them apart.
+                # work, and also exactly what a hang looks like. Only the worker
+                # check can tell them apart.
                 self._check_workers_alive()
 
     def _check_workers_alive(self):
@@ -229,7 +278,7 @@ class _LikelihoodWorkerPool:
 
         if any(worker.exitcode == -11 for worker in dead):
             raise exc.SearchException(
-                f"A Nautilus likelihood worker died mid-fit by a segmentation "
+                f"A Nautilus {self._work} worker died mid-fit by a segmentation "
                 f"fault (SIGSEGV): {detail}.\n\n"
                 f"A forked worker that segfaults has typically crashed while "
                 f"initialising a native library after the fork (e.g. numba "
@@ -248,7 +297,7 @@ class _LikelihoodWorkerPool:
             )
 
         raise exc.SearchException(
-            f"A Nautilus likelihood worker died mid-fit: {detail}.\n\n"
+            f"A Nautilus {self._work} worker died mid-fit: {detail}.\n\n"
             f"A negative exit code is the signal that killed the worker "
             f"(-11 SIGSEGV, -9 SIGKILL — typically an out-of-memory kill on a "
             f"cluster).\n\n"
@@ -275,6 +324,138 @@ class _LikelihoodWorkerPool:
             self._pool.terminate()
         self._pool.join()
         return False
+
+
+def _draw_points(bound, n_points, rng):
+    """
+    Draw at least `n_points` from a nautilus bound in a worker, returning only what
+    `NautilusBound.sample` reads from each job. nautilus returns the whole bound,
+    with its neural networks, which the parent would unpickle only to discard.
+    """
+    bound = bound._reset_and_sample(n_points, rng)
+
+    return SimpleNamespace(
+        points=bound.points,
+        n_sample=bound.n_sample,
+        n_reject=bound.n_reject,
+        outer_bound=SimpleNamespace(
+            n_sample=bound.outer_bound.n_sample,
+            n_reject=bound.outer_bound.n_reject,
+        ),
+    )
+
+
+def _is_nautilus_pooled_draw(func):
+    """
+    Whether `func` is the job `NautilusBound.sample` maps over a pool,
+    `partial(bound._reset_and_sample, n_points_per_job)`, exactly as in the nautilus
+    versions of `NAUTILUS_TRIMMED_DRAW_VERSIONS`. The method is private to nautilus,
+    so nothing about it is assumed.
+    """
+    import nautilus
+
+    try:
+        bound = func.func.__self__
+
+        return (
+            nautilus.__version__ in NAUTILUS_TRIMMED_DRAW_VERSIONS
+            and func.func.__name__ == "_reset_and_sample"
+            and list(inspect.signature(func.func).parameters) == ["n_points", "rng"]
+            and not func.keywords
+            and len(func.args) == 1
+            and func.args[0] >= NAUTILUS_POOLED_DRAW // SAMPLER_POOL_JOBS + 1
+            and all(
+                hasattr(state, name)
+                for state in (bound, bound.outer_bound)
+                for name in ("points", "n_sample", "n_reject")
+            )
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+class _SamplerWorkerPool(_LikelihoodWorkerPool):
+    """
+    The same worker pool, handed to nautilus for its own calculations (`pool_s`):
+    training the neural networks of a new bound and drawing points from the bounds.
+
+    Drawing is rejection sampling, so its cost grows as one over the bound's
+    efficiency, without limit; done in the parent it can leave every likelihood
+    worker idle for hours.
+
+    It dispatches the function it is given, under the same dead-worker watchdog
+    (#1547), but trims the draws. nautilus asks a pool for at least
+    `NAUTILUS_POOLED_DRAW` points per draw, about ten times what a bound is used for,
+    which would spend most of the pool's gain on points that are thrown away. The
+    trimmed draw still returns at least as many points as nautilus can need
+    (`n_points_max`), and every candidate is counted, so the bound's volume estimate
+    keeps its meaning. If nautilus's call is not the expected one, it runs unchanged.
+
+    Parameters
+    ----------
+    pool
+        The `multiprocessing.Pool`, or `None` to run the same jobs one after another
+        in this process, so that one core gives the samples that many cores give.
+    n_batch
+        The search's `n_batch`, the points nautilus needs for one batch.
+    """
+
+    _work = "sampler"
+
+    def __init__(self, pool, n_batch):
+        super().__init__(pool)
+        self.n_points_max = max(NAUTILUS_NEW_BOUND_DRAW, n_batch or 0)
+        self._warned = False
+
+    @property
+    def size(self):
+        """
+        The number of jobs per draw, fixed so that it does not depend on the cores.
+        """
+        return SAMPLER_POOL_JOBS
+
+    def map(self, func, iterable):
+        return self._map(self._trimmed(func), iterable)
+
+    def _trimmed(self, func):
+        """
+        The function to dispatch: a draw trimmed to the points nautilus can need, and
+        anything else as it is.
+        """
+        name = getattr(getattr(func, "func", None), "__name__", None)
+
+        if name == "train_network":
+            return func
+
+        if not _is_nautilus_pooled_draw(func):
+            if not self._warned:
+                logger.warning(
+                    f"Nautilus mapped {name or func} over its sampler pool in a form "
+                    f"PyAutoFit does not recognise (expected nautilus-sampler "
+                    f"{', '.join(NAUTILUS_TRIMMED_DRAW_VERSIONS)}). It runs as "
+                    f"nautilus wrote it: the fit is correct, but may draw many more "
+                    f"points than it uses."
+                )
+                self._warned = True
+            return func
+
+        n_points = func.args[0]
+
+        # nautilus asks for more than its minimum only when it needs more.
+        if n_points == NAUTILUS_POOLED_DRAW // SAMPLER_POOL_JOBS + 1:
+            n_points = min(n_points, math.ceil(self.n_points_max / SAMPLER_POOL_JOBS))
+
+        return partial(_draw_points, func.func.__self__, n_points)
+
+    def _map(self, func, iterable):
+        if self._pool is not None:
+            return super()._map(func, iterable)
+
+        # A job resets the bound it is given, so each gets its own copy, as it would
+        # in a worker.
+        func = pickle.dumps(func)
+
+        return [pickle.loads(func)(item) for item in iterable]
 
 
 class Nautilus(NonLinearSearch):
@@ -711,27 +892,27 @@ class Nautilus(NonLinearSearch):
         # "fork" start method (see autofit.non_linear.parallel.fork_context) —
         # nautilus builds its internal pools from the default context.
         #
-        # For a single core no pool may be created at all: nautilus treats
-        # pool=None (and the int 1) as fully serial, whereas a Pool(1) object
+        # For a single core no worker may be created at all: nautilus evaluates
+        # likelihoods in this process when their pool is None, whereas a Pool(1) object
         # forces every likelihood call into a forked worker — which deadlocks
         # in XLA compilation when the likelihood touches JAX, since a forked
         # child of a JAX-initialized parent cannot compile.
         #
-        # The pool is passed as the tuple `(pool, None)` rather than as a bare
-        # `pool`, because nautilus otherwise uses the one pool for likelihood
-        # evaluations *and* for its own sampler calculations — in particular
-        # neural bound training (`nautilus/neural.py`,
-        # `NeuralNetworkEmulator.train` -> `pool.map`). A worker that dies
-        # mid-fit (e.g. a per-job OOM kill on a cluster) is silently replaced
-        # by `multiprocessing.Pool`, but the task it was running is never
-        # re-issued, so `map` blocks forever and the fit hangs — observed on
-        # RAL 2026-08-29 (#1547). `(pool, None)` keeps likelihoods parallel
-        # (`pool_l`) and makes bound training serial in the parent (`pool_s`),
-        # which is negligible: 4 small MLPs fit on at most a few hundred
-        # points.
+        # The pool is passed as the tuple `(pool_l, pool_s)`: one wrapper for the
+        # likelihoods and one for nautilus's own calculations (training the bounds'
+        # neural networks and drawing points), both on the same workers. nautilus
+        # must not be given the plain pool: a worker that dies mid-fit (e.g. a
+        # per-job OOM kill on a cluster) is silently replaced by
+        # `multiprocessing.Pool`, but the task it was running is never re-issued, so
+        # `map` blocks forever and the fit hangs — observed on RAL 2026-08-29
+        # (#1547). Both wrappers carry the watchdog that raises instead.
         #
-        # The pool is also built with nautilus's own `initialize_worker`, and is
-        # handed over wrapped in `_LikelihoodWorkerPool`, so that the likelihood
+        # nautilus's own calculations must not be left to the parent either: drawing
+        # points is rejection sampling, whose cost has no limit when a bound's
+        # efficiency is low, and the workers idle meanwhile (RAL array 416981).
+        #
+        # The pool is also built with nautilus's own `initialize_worker`, and the
+        # likelihoods go through `_LikelihoodWorkerPool`, so that the likelihood
         # is dispatched as `likelihood_worker`. Before a pool object was passed
         # in place of `pool=<int>` (e6279c53f, #1439), nautilus did this itself;
         # with a pool object it instead maps the bound `Fitness.call_wrap`, so
@@ -745,8 +926,6 @@ class Nautilus(NonLinearSearch):
         if pools.number_of_cores <= 1:
             pool_context = nullcontext(None)
         else:
-            from nautilus.pool import initialize_worker
-
             # Initialise lazily loaded native libraries (numba) in the parent before
             # forking, rather than in every worker at once (`Fitness.prepare_for_fork`).
             prepare_for_fork = getattr(fitness, "prepare_for_fork", None)
@@ -757,7 +936,7 @@ class Nautilus(NonLinearSearch):
             pool_context = _LikelihoodWorkerPool(
                 fork_context().Pool(
                     pools.number_of_cores,
-                    initializer=initialize_worker,
+                    initializer=_initialize_worker,
                     initargs=(fitness.call_wrap,),
                 )
             )
@@ -768,7 +947,13 @@ class Nautilus(NonLinearSearch):
                 likelihood=fitness.call_wrap,
                 n_dim=model.prior_count,
                 filepath=self.checkpoint_file,
-                pool=(pool, None) if pool is not None else None,
+                pool=(
+                    pool,
+                    _SamplerWorkerPool(
+                        pool=pool._pool if pool is not None else None,
+                        n_batch=self.n_batch,
+                    ),
+                ),
                 n_live=self.n_live,
                 n_update=self.n_update,
                 enlarge_per_dim=self.enlarge_per_dim,
