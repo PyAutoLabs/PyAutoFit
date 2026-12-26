@@ -72,11 +72,10 @@ Set to ``1`` (or ``true`` / ``yes`` / ``on``) to run the numerical probe.
 
 X64_WARNING = (
     "JAX is running in 32-bit precision (jax_enable_x64 is False), so the likelihood "
-    "of this JAX analysis is evaluated in float32. PyAutoFit enables x64 through an "
-    "environment variable read when autonerves is imported; importing jax before "
-    "autofit (or setting JAX_ENABLE_X64=0) leaves it off. Call "
-    "jax.config.update('jax_enable_x64', True) before building the analysis, or import "
-    "autofit before jax, to fit in float64."
+    "of this JAX analysis is evaluated in float32. PyAutoFit enables x64 when it is "
+    "imported, unless the environment variable JAX_ENABLE_X64 is set to 0 or False. "
+    "Unset it, or call jax.config.update('jax_enable_x64', True) before building the "
+    "analysis, to fit in float64."
 )
 """
 The warning ``check_x64`` emits once per process.
@@ -85,7 +84,7 @@ The warning ``check_x64`` emits once per process.
 X64_REQUIRED_MESSAGE = (
     "{search} requires float64 (requires_fp64=True), but JAX is running in 32-bit "
     "precision (jax_enable_x64 is False). Call jax.config.update('jax_enable_x64', "
-    "True) before building the analysis, or import autofit before jax."
+    "True) before building the analysis, or unset JAX_ENABLE_X64 if it is 0 or False."
 )
 """
 The error ``check_x64`` raises for a search that declares ``requires_fp64``.
