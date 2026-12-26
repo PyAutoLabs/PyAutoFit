@@ -381,12 +381,12 @@ class Sensitivity:
         ]
 
     @cached_property
-    def _headers(self) -> Generator[str, None, None]:
+    def _headers(self) -> List[str]:
         """
-        A name for each of the perturb priors
+        A name for each of the perturb priors, in the order of the values in
+        `_physical_values`.
         """
-        for path, _ in self.perturb_model.prior_tuples:
-            yield path
+        return [name for name, _ in self.perturb_model.prior_tuples_ordered_by_id]
 
     @cached_property
     def _labels(self) -> List[str]:
@@ -394,11 +394,15 @@ class Sensitivity:
         One label for each perturbation, used to distinguish
         fits for each perturbation by placing them in separate
         directories.
+
+        The unit values in `_lists` are in prior-id order, so the names are too.
         """
         labels = []
         for list_ in self._lists:
             strings = list()
-            for value, prior_tuple in zip(list_, self.perturb_model.prior_tuples):
+            for value, prior_tuple in zip(
+                list_, self.perturb_model.prior_tuples_ordered_by_id
+            ):
                 path, prior = prior_tuple
                 value = prior.value_for(value)
                 strings.append(f"{path}_{value}")
