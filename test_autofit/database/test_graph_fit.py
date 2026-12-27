@@ -208,3 +208,76 @@ def test__paths_of_an_analysis_which_is_a_search_of_its_own(session):
         paths.for_sub_analysis("analyses/analysis_12"), DatabaseAnalysisPaths
     )
     assert type(paths.for_sub_analysis("[base]")) is af.DatabasePaths
+
+
+def _assert_loads_as_a_graph(fit, best):
+    """
+    The model of a graph, and every instance made from it, hold one entry per factor and
+    then the graph. Downstream aggregators pair ``instance[0:-1]`` with the children.
+    """
+    names = ["0", "1", "factor"]
+
+    model = fit.model
+    assert [name for name, _ in model.items()] == names
+    assert len(model) == 3
+    assert model.prior_count == 3
+
+    samples = fit.samples
+    assert [name for name, _ in samples.model.items()] == names
+
+    for instance in (
+        fit.instance,
+        samples.max_log_likelihood(),
+        samples.draw_randomly_via_pdf(),
+        model.instance_from_prior_medians(),
+    ):
+        assert list(instance.child_items) == names
+        assert len(instance) == len(list(instance)) == 3
+        *gaussians, graph = instance
+        assert [type(gaussian) for gaussian in gaussians] == [af.ex.Gaussian] * 2
+        # Without its factors, which hold the data.
+        assert isinstance(graph, af.FactorGraphModel)
+        assert graph.model_factors == []
+
+    assert len(fit.children) == 2
+    for loaded, fitted in zip(fit.instance[0:-1], best):
+        assert loaded.normalization == pytest.approx(fitted.normalization)
+
+
+@pytest.mark.parametrize("route", ["written directly", "added from a folder"])
+def test__instance_and_model_have_an_entry_for_each_factor_and_the_graph(
+    route, fit_with_session, database, session, output_directory, monkeypatch
+):
+    graph = _graph()
+
+    if route == "written directly":
+        result = fit_with_session(graph)
+        aggregator = af.Aggregator.from_database(database)
+    else:
+        monkeypatch.setitem(conf.instance["general"]["output"], "samples_to_csv", True)
+        monkeypatch.setitem(conf.instance["general"]["output"], "remove_files", False)
+        search = af.DynestyStatic(name="graph_folder", nlive=30, maxcall=300, seed=1)
+        result = search.fit(model=graph.global_prior_model, analysis=graph)
+        aggregator = af.Aggregator(session)
+        aggregator.add_directory(str(output_directory / "graph_folder"))
+
+    (fit,) = aggregator.fits
+    _assert_loads_as_a_graph(fit, best=result.instance[0:-1])
+
+    # Storing the fit does not take the factors from the graph being fitted.
+    assert len(graph.model_factors) == 2
+
+
+def test__one_factor_fitted_as_a_graph(fit_with_session, database):
+    factor = af.AnalysisFactor(
+        prior_model=_factor(3.0, af.UniformPrior(10.0, 20.0)).prior_model,
+        analysis=af.ex.Analysis(
+            data=np.ones(30), noise_map=np.full(30, 0.5), use_jax=False
+        ),
+    )
+
+    result = fit_with_session(factor)
+
+    (fit,) = af.Aggregator.from_database(database).fits
+    assert fit.instance[0].centre == pytest.approx(result.instance[0].centre)
+    assert fit.model[0].prior_count == 2
