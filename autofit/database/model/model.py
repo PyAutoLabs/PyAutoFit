@@ -213,8 +213,15 @@ class Object(Base):
             Attributes such as floats or priors that are associated
             with the real object
         """
+        from autofit.non_linear.analysis.analysis import Analysis
+
         for key, value in items:
             if isinstance(value, property) or key.startswith("__") or key == "dtype":
+                continue
+            if isinstance(value, Analysis):
+                # The model of a graph, and every instance made from it, refer to the
+                # graph itself (``GlobalPriorModel.factor``), which holds the data and
+                # is not part of the model.
                 continue
             child = Object.from_object(value, name=key)
             self.children.append(child)
