@@ -157,7 +157,8 @@ def write_zip_member(
     tmp = zip_path.with_name(f"{zip_path.name}.{os.getpid()}.tmp")
 
     try:
-        with zipfile.ZipFile(zip_path, "r") as source:
+        # One open file throughout, as another process may replace the zip meanwhile.
+        with open(zip_path, "rb") as original, zipfile.ZipFile(original) as source:
             replaces = arcname in source.NameToInfo
 
             if compress_type is None:
@@ -169,7 +170,8 @@ def write_zip_member(
 
             if not replaces:
                 # Nothing to leave out, so the members need not be compressed again.
-                with open(zip_path, "rb") as original, open(tmp, "wb") as f:
+                original.seek(0)
+                with open(tmp, "wb") as f:
                     shutil.copyfileobj(original, f, 1024 * 1024)
 
             with zipfile.ZipFile(tmp, "w" if replaces else "a") as destination:
