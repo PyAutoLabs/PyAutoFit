@@ -104,6 +104,11 @@ def test__prepare_for_model__refuses_a_graph_a_fit_would_refuse():
     with pytest.raises(exc.SearchException, match="different compute setups"):
         graph.prepare_for_model(graph.global_prior_model)
 
+
+def test__prepare_for_model__refuses_a_jax_graph_of_numpy_analyses():
+    # Without JAX installed `use_jax=True` falls back to NumPy, so the graph matches its analyses.
+    pytest.importorskip("jax")
+
     graph = af.FactorGraphModel(_factor(_Analysis()), _factor(_Analysis()), use_jax=True)
     with pytest.raises(exc.SearchException, match="is_jax"):
         graph.prepare_for_model(graph.global_prior_model)
