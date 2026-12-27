@@ -13,6 +13,7 @@ from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.checkpoint import (
     EMCEE_FILENAME,
     NativeFileCheckpointer,
+    hdf5_shows_damage,
     load_emcee_backend,
     probe_emcee_backend,
 )
@@ -63,6 +64,7 @@ class Emcee(NonLinearSearch):
         loader=load_emcee_backend,
         retain_after_completion=True,
         probe=probe_emcee_backend,
+        shows_damage=hdf5_shows_damage,
     )
     resume_state = checkpointer
 
@@ -174,10 +176,14 @@ class Emcee(NonLinearSearch):
         """
         import emcee
 
+        from .backend import ResumableHDFBackend
+
         model = ctx.model
 
         try:
-            backend = emcee.backends.HDFBackend(filename=self.backend_filename)
+            backend = ResumableHDFBackend(
+                filename=self.backend_filename, holds_chain=ctx.resume is not None
+            )
         except TypeError:
             backend = None
 
@@ -197,7 +203,7 @@ class Emcee(NonLinearSearch):
                 np.random.MT19937(ctx.rng.spawn(1)[0])
             )
 
-        try:
+        if search_internal.iteration > 0:
             state = search_internal.get_last_sample()
             samples = self.samples_from(model=model, search_internal=search_internal)
 
@@ -214,7 +220,7 @@ class Emcee(NonLinearSearch):
                     "Resuming Emcee non-linear search (previous samples found)."
                 )
 
-        except AttributeError:
+        else:
             state, _ = ctx.start_points(search_internal.nwalkers)
 
             self.logger.info(

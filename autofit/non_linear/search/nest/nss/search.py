@@ -8,7 +8,7 @@ from typing import Optional, TYPE_CHECKING, Union
 
 import numpy as np
 
-from autofit.non_linear.checkpoint import NativeFileCheckpointer
+from autofit.non_linear.checkpoint import NativeFileCheckpointer, leaving_alone
 from autofit.non_linear.objective import SCALAR
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import WEIGHTED
@@ -79,13 +79,21 @@ def _save_checkpoint(path, state, dead, run_key, iteration):
     os.replace(tmp_path, path)
 
 
+def _read_checkpoint(path):
+    """
+    Read the NumPy blob ``_save_checkpoint`` wrote. This is all that shows whether the file
+    is damaged: ``_load_checkpoint`` also needs a JAX device with room for the arrays.
+    """
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
 def _load_checkpoint(path):
     """Reverse of ``_save_checkpoint`` — restore a saved blob to JAX pytrees."""
     import jax
     import jax.numpy as jnp
 
-    with open(path, "rb") as f:
-        blob = pickle.load(f)
+    blob = _read_checkpoint(path)
     to_jax = lambda x: jax.tree_util.tree_map(jnp.asarray, x)
     return (
         to_jax(blob["state"]),
@@ -162,7 +170,9 @@ class NSS(NonLinearSearch):
     invalid_value = NSS_INVALID_LOG_LIKELIHOOD
     # The resume state is NSS's own atomic ``nss_checkpoint.pkl`` (``run`` writes,
     # reads and deletes it); the archive is the default ``search_internal.dill``.
-    resume_state = NativeFileCheckpointer(_CHECKPOINT_FILENAME, loader=_load_checkpoint)
+    resume_state = NativeFileCheckpointer(
+        _CHECKPOINT_FILENAME, loader=_load_checkpoint, probe=_read_checkpoint
+    )
 
     __identifier_fields__ = (
         "n_live",
@@ -463,7 +473,8 @@ class NSS(NonLinearSearch):
         checkpoint_path = self.resume_state.path(ctx.paths)
 
         if ctx.resume is not None:
-            state, dead, run_key, iteration = ctx.resume.load(ctx.paths)
+            with leaving_alone(checkpoint_path):
+                state, dead, run_key, iteration = ctx.resume.load(ctx.paths)
             self.logger.info(
                 "Resuming NSS from checkpoint at iteration %d (state file %s).",
                 iteration,

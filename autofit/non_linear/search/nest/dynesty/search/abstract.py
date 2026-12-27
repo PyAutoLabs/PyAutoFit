@@ -13,6 +13,7 @@ import warnings
 
 from autofit import exc
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
+from autofit.non_linear.checkpoint import pickle_shows_damage
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import WEIGHTED
 from autofit.non_linear.samples.nest import SamplesNest
@@ -76,6 +77,14 @@ DYNESTY_FILENAME = "savestate.save"
 """
 dynesty's checkpoint file, the search's resume state.
 """
+
+
+def savestate_shows_damage(error: Exception) -> bool:
+    """
+    Whether an error raised by restoring a ``savestate.save`` says that it is damaged. A
+    ``MemoryError`` does too: a damaged pickle can ask for any amount of memory.
+    """
+    return pickle_shows_damage(error) or isinstance(error, MemoryError)
 
 
 def prior_transform(cube, model):

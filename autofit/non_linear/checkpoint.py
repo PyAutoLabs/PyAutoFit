@@ -35,8 +35,9 @@ called by ``FitContext`` for every search with a ``resume_state``, and by Zeus a
 for the archive they continue from): a damaged file (a truncated HDF5, a poisoned dill)
 has its whole ``search_internal/`` folder moved aside to
 ``search_internal.failed_<utc>/`` and the search starts fresh, instead of failing on the
-same file at every rerun. A file that could not be read for another reason, and may be
-sound, is left where it is and the error is raised (``shows_damage``).
+same file at every rerun. Only an error that shows damage does this
+(``pickle_shows_damage``, ``hdf5_shows_damage``). For any other the file may be sound, so
+it is left where it is and the error is raised.
 
 Only ``DirectoryPaths`` stores anything. ``NullPaths`` (no output) and
 ``DatabasePaths`` (results live in the database) make ``save`` a no-op and ``load``
@@ -47,6 +48,10 @@ import datetime as dt
 import logging
 import os
 import pickle
+import re
+import stat
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -55,6 +60,13 @@ logger = logging.getLogger(__name__)
 DILL_FILENAME = "search_internal.dill"
 PICKLE_FILENAME = "search_internal.pickle"
 EMCEE_FILENAME = "search_internal.hdf"
+
+# A file is only called damaged if it cannot be read twice, this many seconds apart, and did
+# not change in between: a file that another process is writing can look damaged.
+PROBE_INTERVAL = 1.0
+
+# How many times a file that keeps changing is probed before the search gives up.
+PROBE_ATTEMPTS = 5
 
 
 def _directory(paths) -> Optional[Path]:
@@ -84,9 +96,9 @@ def load_emcee_backend(path: Path):
     """
     Open an emcee ``HDFBackend`` file (the emcee archive and resume state).
     """
-    import emcee
+    from autofit.non_linear.search.mcmc.emcee.backend import ResumableHDFBackend
 
-    return emcee.backends.HDFBackend(filename=str(path))
+    return ResumableHDFBackend(filename=str(path))
 
 
 def _load_dill(path: Path):
@@ -169,21 +181,56 @@ def probe_emcee_backend(path: Path):
         backend.get_last_sample()
 
 
-def shows_damage(error: Exception) -> bool:
+def pickle_shows_damage(error: Exception) -> bool:
     """
-    Whether an error raised by reading a file says that its contents are damaged.
+    Whether an error raised by unpickling a file (``pickle`` or ``dill``) says that its
+    contents are damaged, as those of a file cut short are.
 
-    These do not, and the file may be sound:
-
-    - an ``OSError`` with an ``errno``, which the operating system raised: no permission,
-      a lock held by another process, a network filesystem that did not answer. ``h5py``
-      and ``pickle`` set none for a file whose contents they cannot make sense of;
-    - an ``ImportError`` or ``AttributeError``: a package is not installed, or a pickled
-      class has moved or been renamed.
+    Any other error may have a cause outside the file, which may be sound: the operating
+    system could not read it, a package is not installed, a pickled class has moved or
+    raises as it is restored, there is not enough memory, or JAX has no device to put an
+    array on.
     """
-    if isinstance(error, OSError):
-        return error.errno is None
-    return not isinstance(error, (ImportError, AttributeError))
+    return isinstance(error, (EOFError, pickle.UnpicklingError))
+
+
+def hdf5_shows_damage(error: Exception) -> bool:
+    """
+    Whether an error raised by reading a file with ``h5py`` says that its contents are
+    damaged.
+
+    An error of the operating system (e.g. a lock held by another process, or a network
+    filesystem that did not answer) says nothing about them. ``h5py`` sets the ``errno`` of
+    one that is met while the file is opened, but raises a later one as a ``RuntimeError``
+    or ``KeyError`` which only names it in its text.
+    """
+    return (
+        isinstance(error, HDF5_PROBE_ERRORS)
+        and getattr(error, "errno", None) is None
+        and re.search(r"errno = [1-9]", str(error)) is None
+    )
+
+
+def _note_left_alone(error: Exception, path: Path):
+    error.add_note(
+        f"The search was about to resume from {path}. This error does not show that the "
+        f"file is damaged, so it was left where it is: rerun once the cause is fixed to "
+        f"resume, or move {path.parent} elsewhere to start the fit from scratch."
+    )
+
+
+@contextmanager
+def leaving_alone(path: Optional[Path]):
+    """
+    Restore a search from the file at ``path``, adding a note to any exception which says
+    that the file was left where it is. ``path`` is ``None`` when nothing is stored.
+    """
+    try:
+        yield
+    except Exception as e:
+        if path is not None:
+            _note_left_alone(e, path)
+        raise
 
 
 def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
@@ -192,8 +239,9 @@ def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
     ``search_internal.failed_<utc>/`` (next to it, under ``files/``), so the search
     starts fresh while the state it could not resume from is kept for inspection.
 
-    Returns the folder it was moved to, or ``None`` when there was nothing to move.
-    Logs one warning naming ``reason``.
+    Returns the folder it was moved to, or ``None`` when there was nothing to move,
+    e.g. because another job rerunning the same fit has just moved it. Logs one warning
+    naming ``reason``.
     """
     directory = _directory(paths)
     if directory is None or not directory.exists():
@@ -202,11 +250,19 @@ def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     failed = directory.with_name(f"{directory.name}.failed_{stamp}")
     suffix = 1
-    while failed.exists():
+    while True:
+        if not failed.exists():
+            try:
+                os.replace(directory, failed)
+                break
+            except FileNotFoundError:
+                return None
+            except OSError:
+                # Another job took this name since it was looked for.
+                if not failed.exists():
+                    raise
         failed = directory.with_name(f"{directory.name}.failed_{stamp}_{suffix}")
         suffix += 1
-
-    os.replace(directory, failed)
 
     logger.warning(
         f"The search's resume state in {directory} could not be used ({reason!r}). "
@@ -223,16 +279,37 @@ def resume_state_usable(paths, resume_state: "Checkpointer") -> bool:
     folder quarantined (``quarantine_search_internal``) and ``False`` is returned, so
     the caller starts fresh. An error which does not show that the file is damaged is
     raised, and nothing is moved.
+
+    Another job may be using the same output. So the file must fail twice,
+    ``PROBE_INTERVAL`` seconds apart, without having changed since the first time: that
+    tells damage from a file which is being written, and this file from the new one of a
+    job that has already moved the damaged one aside.
     """
-    if resume_state is None or not resume_state.exists(paths):
+    if resume_state is None:
         return False
 
-    error = resume_state.probe(paths)
-    if error is None:
-        return True
+    failed = None
+    for _ in range(PROBE_ATTEMPTS):
+        version = resume_state.version(paths)
+        if version is None:
+            return False
 
-    quarantine_search_internal(paths, reason=error)
-    return False
+        error = resume_state.probe(paths)
+        if error is None:
+            return resume_state.exists(paths)
+
+        if version == failed and version == resume_state.version(paths):
+            quarantine_search_internal(paths, reason=error)
+            return False
+
+        failed = version
+        time.sleep(PROBE_INTERVAL)
+
+    error.add_note(
+        f"{resume_state.path(paths)} kept changing while the search tried to resume from "
+        f"it, so another process is probably writing to it. It was left where it is."
+    )
+    raise error
 
 
 class Checkpointer:
@@ -252,6 +329,9 @@ class Checkpointer:
 
     kind = "abstract"
 
+    # Whether an error raised by the probe says that the file is damaged.
+    shows_damage = staticmethod(pickle_shows_damage)
+
     def __init__(self, filename: str, retain_after_completion: bool = False):
         self.filename = filename
         self.retain_after_completion = retain_after_completion
@@ -265,9 +345,24 @@ class Checkpointer:
             return None
         return directory / self.filename
 
-    def exists(self, paths) -> bool:
+    def version(self, paths) -> Optional[tuple]:
+        """
+        What changes when the file is written or replaced, or ``None`` when there is no
+        file. An error of the operating system is raised, never taken for an absent file.
+        """
         path = self.path(paths)
-        return path is not None and path.is_file()
+        if path is None:
+            return None
+        try:
+            status = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not stat.S_ISREG(status.st_mode):
+            return None
+        return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
+
+    def exists(self, paths) -> bool:
+        return self.version(paths) is not None
 
     def save(self, paths, obj):
         """
@@ -312,19 +407,17 @@ class Checkpointer:
         sound file is not set aside, with a note saying that the file was left alone.
         """
         path = self.path(paths)
-        if path is None or not path.is_file():
+        if not self.exists(paths):
             return None
         try:
             self._probe(path)
         except Exception as e:
-            if shows_damage(e):
+            if self.shows_damage(e):
                 return e
-            e.add_note(
-                f"The search was about to resume from {path}. This error does not show "
-                f"that the file is damaged, so it was left where it is: rerun once the "
-                f"cause is fixed to resume, or move {path.parent} elsewhere to start the "
-                f"fit from scratch."
-            )
+            if isinstance(e, FileNotFoundError) and not self.exists(paths):
+                # Another job moved it aside since it was looked for.
+                return None
+            _note_left_alone(e, path)
             raise
         return None
 
@@ -460,7 +553,10 @@ class NativeFileCheckpointer(Checkpointer):
     probe
         ``probe(path)`` raises if the file cannot be resumed from; defaults to
         ``loader``. Given when the file can only be loaded by the backend mid-run
-        (nautilus: ``probe_hdf5``).
+        (nautilus: ``probe_hdf5``), or when loading does more than read it (NSS).
+    shows_damage
+        Whether an error the probe raises says that the file is damaged; defaults to
+        ``pickle_shows_damage``. Given as ``hdf5_shows_damage`` for an HDF5 file.
     """
 
     kind = "native"
@@ -471,12 +567,14 @@ class NativeFileCheckpointer(Checkpointer):
         loader: Callable[[Path], Any],
         retain_after_completion: bool = False,
         probe: Optional[Callable[[Path], Any]] = None,
+        shows_damage: Callable[[Exception], bool] = pickle_shows_damage,
     ):
         super().__init__(
             filename=filename, retain_after_completion=retain_after_completion
         )
         self.loader = loader
         self.prober = probe
+        self.shows_damage = shows_damage
 
     def _probe(self, path: Path):
         if self.prober is not None:

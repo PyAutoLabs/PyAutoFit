@@ -105,10 +105,35 @@ A corrupt file is never silently replaced by a different source of samples:
   `search_internal/` folder is renamed `search_internal.failed_<utc>/`, a warning says so
   and the search starts fresh (`resume_state_usable`). `FitContext` does this for every
   search with a resume state, and Zeus and BFGS / LBFGS do it for the archive they continue
-  from. An error that does not show damage (`shows_damage`) is raised and the file left
-  alone, because it may be sound: the operating system could not read it (no permission, a
-  lock held by another process, a network filesystem that did not answer), a package is not
-  installed, or a pickled class has moved.
+  from.
+
+Only a short list of errors shows that a file is damaged. Any other is raised, with a note
+saying that the file was left where it is, because the file may be sound: the operating
+system could not read it, a package is not installed, a pickled class has moved, there is
+not enough memory, or JAX has no device for the arrays.
+
+| File | Errors that show damage |
+|---|---|
+| pickle, dill (`pickle_shows_damage`) | `EOFError`, `UnpicklingError` |
+| dynesty's savestate (`savestate_shows_damage`) | those, and `MemoryError` (a damaged pickle can ask for any amount of memory) |
+| HDF5: Emcee, Nautilus (`hdf5_shows_damage`) | `HDF5_PROBE_ERRORS`, unless the error has an `errno` or names one in its text (`h5py` does that for a read which fails once the file is open) |
+
+NSS's checkpoint is probed by unpickling its NumPy arrays only, so no JAX device is needed.
+
+Another job may be using the same output, so a file is only moved if it fails twice,
+`PROBE_INTERVAL` seconds apart, and has not changed in between or since. A file that is
+being written can look damaged for a moment, and a second job rerunning the same damaged
+fit must not move the new folder of the first. A job which finds that the folder has gone
+starts fresh.
+
+A file that was read, but that the search then fails to resume from, is not overwritten
+either: Zeus, BFGS and LBFGS raise, and MultiStart moves a state without the entries it
+needs aside. Emcee reads its chain through `ResumableHDFBackend`, because emcee's own backend
+takes a file it cannot open for an empty one, whose chain the sampler then deletes.
+
+Nothing removes the `search_internal.failed_<utc>/` folders. If the cause persists, each
+rerun can add one: on a full disk, for example, an interrupted HDF5 write damages the file
+again, and the folders use the disk up further. Delete them by hand once they are not needed.
 
 ## Retention precedence
 

@@ -18,6 +18,7 @@ from autofit.mapper.prior.vectorized import PriorVectorized
 from autofit.non_linear.checkpoint import (
     DillCheckpointer,
     NativeFileCheckpointer,
+    hdf5_shows_damage,
     probe_hdf5,
     quarantine_search_internal,
 )
@@ -302,7 +303,10 @@ class Nautilus(NonLinearSearch):
     # once the fit completes.
     checkpointer = DillCheckpointer(strip_attributes=("pool_l", "pool_s"))
     resume_state = NativeFileCheckpointer(
-        NAUTILUS_FILENAME, loader=_resumed_by_nautilus, probe=probe_hdf5
+        NAUTILUS_FILENAME,
+        loader=_resumed_by_nautilus,
+        probe=probe_hdf5,
+        shows_damage=hdf5_shows_damage,
     )
 
     __identifier_fields__ = (

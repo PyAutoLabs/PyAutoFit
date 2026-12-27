@@ -10,7 +10,7 @@ from autofit import exc
 from autofit.mapper.model_mapper import ModelMapper
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.initializer import Initializer
-from autofit.non_linear.checkpoint import resume_state_usable
+from autofit.non_linear.checkpoint import leaving_alone, resume_state_usable
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import CHAIN
 from autofit.non_linear.samples.mcmc import SamplesMCMC
@@ -194,27 +194,33 @@ class Zeus(NonLinearSearch):
 
         try:
             search_internal = ctx.paths.load_search_internal()
+        except FileNotFoundError:
+            search_internal = None
 
-            state = search_internal.get_last_sample()
-            log_posterior_list = search_internal.get_last_log_prob()
+        if search_internal is not None:
+            # An archive that is read but cannot be resumed from raises: starting fresh
+            # would overwrite it.
+            with leaving_alone(self.checkpointer.path(ctx.paths)):
+                state = search_internal.get_last_sample()
+                log_posterior_list = search_internal.get_last_log_prob()
 
-            samples = self.samples_from(model=model, search_internal=search_internal)
+                samples = self.samples_from(model=model, search_internal=search_internal)
 
-            # The whole chain's steps: zeus's `iteration` counts only its last `sample` call.
-            total_iterations = len(search_internal.get_log_prob())
+                # The whole chain's steps: zeus's `iteration` counts only its last `sample` call.
+                total_iterations = len(search_internal.get_log_prob())
 
-            if self.auto_correlation_settings.should_stop(
-                samples=samples, total_steps=total_iterations
-            ):
-                iterations_remaining = 0
-            else:
-                iterations_remaining = self.nsteps - total_iterations
+                if self.auto_correlation_settings.should_stop(
+                    samples=samples, total_steps=total_iterations
+                ):
+                    iterations_remaining = 0
+                else:
+                    iterations_remaining = self.nsteps - total_iterations
 
-                self.logger.info(
-                    "Resuming Zeus non-linear search (previous samples found)."
-                )
+                    self.logger.info(
+                        "Resuming Zeus non-linear search (previous samples found)."
+                    )
 
-        except (FileNotFoundError, AttributeError):
+        else:
             search_internal = zeus.EnsembleSampler(
                 nwalkers=self.nwalkers,
                 ndim=model.prior_count,
