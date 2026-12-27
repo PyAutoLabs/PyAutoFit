@@ -5,6 +5,7 @@ import json
 import numpy as np
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, Union, cast, Type
 import logging
 
@@ -258,12 +259,29 @@ class DirectoryPaths(AbstractPaths):
             If no internal state is stored (for example a summary-only output, or
             ``output.search_internal: false``).
         """
+        return self._load_search_internal_of(self)
+
+    def load_search_internal_from(self, output_path: Path):
+        """
+        As ``load_search_internal``, from the output folder of an earlier fit of this
+        search. Creates no folder.
+        """
+        return self._load_search_internal_of(
+            SimpleNamespace(
+                search_internal_path=Path(output_path) / "files" / "search_internal"
+            )
+        )
+
+    def _load_search_internal_of(self, paths):
+        """
+        Load what is in ``paths.search_internal_path``, in the format of this search.
+        """
         checkpointer = getattr(getattr(self, "search", None), "checkpointer", None)
 
         if checkpointer is not None:
-            return checkpointer.load(self)
+            return checkpointer.load(paths)
 
-        return load_legacy_search_internal(self.search_internal_path)
+        return load_legacy_search_internal(paths.search_internal_path)
 
     def remove_search_internal(self):
         """
@@ -290,15 +308,36 @@ class DirectoryPaths(AbstractPaths):
         """
         Load the samples associated with the search from the output directory.
         """
-        sample_list = self.load_samples()
-        samples_info = self.load_samples_info()
+        return self._samples_via(
+            sample_list=self.load_samples(),
+            samples_info=self.load_samples_info(),
+            model=self.model,
+        )
 
+    def load_samples_from(self, output_path: Path, model) -> Samples:
+        """
+        As ``samples``, from the output folder of an earlier fit of this search, whose
+        model was ``model``. Creates no folder.
+        """
+        files_path = Path(output_path) / "files"
+
+        with open(files_path / "samples_info.json") as f:
+            samples_info = json.load(f)
+
+        return self._samples_via(
+            sample_list=load_from_table(filename=files_path / "samples.csv"),
+            samples_info=samples_info,
+            model=model,
+        )
+
+    @staticmethod
+    def _samples_via(sample_list, samples_info, model) -> Samples:
         cls = cast(Type[Samples], get_class(samples_info["class_path"]))
 
         return cls.from_list_info_and_model(
             sample_list=sample_list,
             samples_info=samples_info,
-            model=self.model,
+            model=model,
         )
 
     def save_latent_samples(

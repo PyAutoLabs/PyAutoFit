@@ -153,9 +153,10 @@ class CacheFiles:
         return output_path.is_dir() or Path(f"{output_path}.zip").is_file()
 
     @property
-    def _current_output_path(self) -> Optional[Path]:
+    def current_output_path(self) -> Optional[Path]:
         """
-        Where the fit's output is, or ``None`` when it is gone.
+        Where the fit's output is now, or ``None`` when it is gone. The folder itself may
+        not exist, when only its zip is there.
         """
         if self._holds_output(self.output_path):
             return self.output_path
@@ -177,7 +178,7 @@ class CacheFiles:
         The folder of the files, which may not exist yet. Under ``remove_files`` the files
         are members of the zip with the same names relative to the output folder.
         """
-        return (self._current_output_path or self.output_path) / self._folder
+        return (self.current_output_path or self.output_path) / self._folder
 
     def read(self, name: str) -> Optional[bytes]:
         """
@@ -185,7 +186,7 @@ class CacheFiles:
         the fit's zip, else ``None``. A file that cannot be read counts as absent, so the
         caller computes its value again.
         """
-        output_path = self._current_output_path
+        output_path = self.current_output_path
         if output_path is None:
             return None
 
@@ -210,7 +211,7 @@ class CacheFiles:
 
         A cache is a convenience, so failing to write it is logged and not raised.
         """
-        output_path = self._current_output_path
+        output_path = self.current_output_path
         if output_path is None:
             return
 
