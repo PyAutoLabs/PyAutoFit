@@ -137,7 +137,8 @@ def write_zip_member(
 
     ``zipfile`` can neither overwrite a member in place nor append without risk: a
     process killed during an append leaves a zip whose central directory is gone,
-    which no later read can open. So every other member is streamed into a new
+    which no later read can open, and two that append at once can lose every other
+    member. So the other members are copied into a new
     archive written next to the original (same directory, so the final
     ``os.replace`` is atomic on one filesystem), and the new archive is only swapped
     in once complete. Every other member keeps its name, compression and content; a
@@ -157,14 +158,22 @@ def write_zip_member(
 
     try:
         with zipfile.ZipFile(zip_path, "r") as source:
-            if compress_type is None:
-                try:
-                    compress_type = source.getinfo(arcname).compress_type
-                except KeyError:
-                    compress_type = compress_type_for(arcname)
+            replaces = arcname in source.NameToInfo
 
-            with zipfile.ZipFile(tmp, "w") as destination:
-                for info in source.infolist():
+            if compress_type is None:
+                compress_type = (
+                    source.getinfo(arcname).compress_type
+                    if replaces
+                    else compress_type_for(arcname)
+                )
+
+            if not replaces:
+                # Nothing to leave out, so the members need not be compressed again.
+                with open(zip_path, "rb") as original, open(tmp, "wb") as f:
+                    shutil.copyfileobj(original, f, 1024 * 1024)
+
+            with zipfile.ZipFile(tmp, "w" if replaces else "a") as destination:
+                for info in source.infolist() if replaces else ():
                     if info.filename == arcname:
                         continue
 
@@ -216,13 +225,12 @@ def open_atomic(filename, mode: str = "w+"):
     try:
         with open(tmp, mode) as f:
             yield f
+        os.replace(tmp, path)
     except BaseException:
         # BaseException, not Exception: a KeyboardInterrupt mid-write leaves
         # exactly the same debris and must not leak a .tmp file either.
         tmp.unlink(missing_ok=True)
         raise
-
-    os.replace(tmp, path)
 
 
 @contextmanager

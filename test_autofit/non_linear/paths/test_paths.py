@@ -1,4 +1,5 @@
 import pickle
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -252,6 +253,32 @@ def test__read_preserved__unreadable_zip_counts_as_absent(tmp_path):
     cache_file = Path(paths.output_path) / "files" / "cache.bin"
     Path(paths._zip_path).parent.mkdir(parents=True)
     Path(paths._zip_path).write_bytes(b"not a zip")
+
+    assert paths.read_preserved(cache_file) is None
+
+
+@pytest.mark.parametrize("error", [NotImplementedError, RuntimeError])
+def test__read_preserved__damaged_zip_directory_counts_as_absent(tmp_path, error):
+    """
+    One wrong byte of the zip's directory can name an unsupported compression method, or mark a member as encrypted.
+    """
+    paths = af.DirectoryPaths(name="read_preserved_damaged", path_prefix=str(tmp_path))
+    cache_file = Path(paths.output_path) / "files" / "cache.bin"
+    zip_path = Path(paths._zip_path)
+    zip_path.parent.mkdir(parents=True)
+    with zipfile.ZipFile(zip_path, "w") as f:
+        f.writestr("files/cache.bin", b"cached")
+
+    data = bytearray(zip_path.read_bytes())
+    entry = data.index(b"PK\x01\x02")
+    if error is NotImplementedError:
+        data[entry + 10] = 99  # the compression method
+    else:
+        data[entry + 8] |= 1  # the flags: encrypted
+    zip_path.write_bytes(bytes(data))
+
+    with pytest.raises(error):
+        zipfile.ZipFile(zip_path).read("files/cache.bin")
 
     assert paths.read_preserved(cache_file) is None
 

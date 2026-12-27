@@ -4,6 +4,7 @@ import os
 import json
 import re
 import shutil
+import struct
 import zipfile
 import zlib
 from abc import ABC, abstractmethod
@@ -20,11 +21,15 @@ from autofit.mapper.identifier import (
     Identifier,
     IdentifierField,
 )
+from autofit.non_linear.paths.cache_files import (
+    CacheFiles,
+    read_zip_member,
+    remove_loose_copy,
+)
 from autofit.non_linear.samples.summary import SamplesSummary
 
 from autofit.text import text_util
 from autofit.tools.util import (
-    compress_type_for,
     open_,
     write_zip_member,
     zip_directory,
@@ -66,18 +71,6 @@ def _matches_archived(info: zipfile.ZipInfo, file_path) -> bool:
             crc = zlib.crc32(chunk, crc)
 
     return crc == info.CRC
-
-
-def _replace_zip_member(zip_path, arcname: str, file_path):
-    """
-    Replace the member ``arcname`` of the zip at ``zip_path`` with the file at
-    ``file_path``, atomically (``write_zip_member``), keeping its compression.
-
-    Rebuilding the archive from the output directory instead (as the search
-    itself does at completion) is not an option here, because with
-    ``remove_files`` the directory holds only the file just written.
-    """
-    write_zip_member(zip_path, arcname, file_path=file_path)
 
 
 _zip_complete_cache = {}
@@ -556,32 +549,17 @@ class AbstractPaths(ABC):
             pass
         return files_path
 
-    def cache_files_path(self, analysis_name: Optional[str] = None) -> Optional[Path]:
+    def cache_files(self) -> Optional[CacheFiles]:
         """
-        The folder that caches derived from this fit's finished result are kept in (e.g.
-        the images and positions a downstream library passes to the next search), or
-        ``None`` when the fit has no output to keep them in (``NullPaths``).
+        Where caches derived from this fit's finished result are kept (e.g. the images and
+        positions a downstream library passes to the next search), or ``None`` when the
+        fit has no output to keep them in (``NullPaths``).
 
-        It is the fit's own ``files/``, or for one analysis of a graph
-        (``FactorGraphModel``) that analysis' own ``<analysis_name>/files``, the folder
-        ``for_sub_analysis`` gives it. The analyses of a graph share one paths object, so
-        a cache in the fit's own ``files/`` would hand the first dataset's values to
-        every other dataset.
-
-        This creates nothing, unlike ``_files_path``, so looking for a
-        cache leaves no empty folder beside a ``remove_files`` zip. A writer makes the
-        folder.
-
-        Parameters
-        ----------
-        analysis_name
-            The graph analysis the cache belongs to (``Result.sub_analysis_name``), or
-            ``None`` for a fit of one analysis.
+        It is the place as it is now and does not follow this object when its search is
+        used for another fit, so a result records it when it is made
+        (``Result.cache_files``).
         """
-        output_path = Path(self.output_path)
-        if analysis_name is not None:
-            output_path = output_path / analysis_name
-        return output_path / "files"
+        return CacheFiles.from_paths(self)
 
     def zip_remove(self):
         """
@@ -642,29 +620,31 @@ class AbstractPaths(ABC):
             return
 
         file_path = Path(file_path)
-        arcname = str(file_path.relative_to(self.output_path))
+        arcname = file_path.relative_to(self.output_path).as_posix()
 
-        replace = False
+        try:
+            with zipfile.ZipFile(self._zip_path, "r") as f:
+                try:
+                    preserved = _matches_archived(f.getinfo(arcname), file_path)
+                except KeyError:
+                    preserved = False
 
-        with zipfile.ZipFile(self._zip_path, "a") as f:
-            try:
-                info = f.getinfo(arcname)
-            except KeyError:
-                f.write(file_path, arcname, compress_type=compress_type_for(file_path))
-                info = None
-
-            if info is not None and not _matches_archived(info, file_path):
-                replace = True
-
-        if replace:
-            _replace_zip_member(
-                zip_path=self._zip_path,
-                arcname=arcname,
-                file_path=file_path,
-            )
+            if not preserved:
+                # Never an append: a reader, a second writer or a crash would meet a zip
+                # without its directory, or one that lost its other members.
+                write_zip_member(self._zip_path, arcname, file_path=file_path)
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            struct.error,
+            NotImplementedError,
+            RuntimeError,
+        ) as e:
+            logger.warning(f"Could not add {file_path} to {self._zip_path}: {e}")
+            return
 
         if self.remove_files:
-            self._remove_preserved_copy(file_path)
+            remove_loose_copy(file_path, Path(self.output_path))
 
     def read_preserved(self, file_path) -> Optional[bytes]:
         """
@@ -689,52 +669,9 @@ class AbstractPaths(ABC):
         except (FileNotFoundError, NotADirectoryError):
             pass
 
-        arcname = file_path.relative_to(self.output_path).as_posix()
-
-        try:
-            with zipfile.ZipFile(self._zip_path, "r") as f:
-                return f.read(arcname)
-        except (KeyError, OSError, zipfile.BadZipFile, zlib.error):
-            return None
-
-    def _remove_preserved_copy(self, file_path: Path):
-        """
-        Delete a file that has just been written into the search's zip, and any
-        directory between it and ``output_path`` that the deletion emptied.
-
-        Called only under ``remove_files``, where the zip is the search's only
-        store; see ``preserve_in_zip``.
-
-        Parameters
-        ----------
-        file_path
-            Absolute path of the loose file, which lives under ``output_path``.
-        """
-        output_path = Path(self.output_path)
-
-        try:
-            file_path.unlink()
-        except FileNotFoundError:
-            return
-        except OSError as e:
-            logger.debug(f"Could not remove the preserved copy at {file_path}: {e}")
-            return
-
-        directory = file_path.parent
-        while True:
-            try:
-                directory.relative_to(output_path)
-            except ValueError:
-                # Walked above the search's own output directory.
-                return
-            try:
-                directory.rmdir()
-            except OSError:
-                # Not empty, or gone already — nothing further to prune.
-                return
-            if directory == output_path:
-                return
-            directory = directory.parent
+        return read_zip_member(
+            self._zip_path, file_path.relative_to(self.output_path).as_posix()
+        )
 
     def restore(self):
         """
