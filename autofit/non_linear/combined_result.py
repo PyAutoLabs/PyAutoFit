@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import List, Optional
 
 from autofit.non_linear.paths.abstract import AbstractPaths
@@ -38,6 +39,15 @@ class CombinedResult(Result):
             analysis=analysis,
         )
         self.child_results = results
+
+    @property
+    def cache_files_path(self) -> Optional[Path]:
+        """
+        The first child's cache folder: attributes this result does not define are read
+        from the first child (``__getattr__``), so what is cached from this result is the
+        first child's.
+        """
+        return self.child_results[0].cache_files_path
 
     def __getattr__(self, item: str):
         """

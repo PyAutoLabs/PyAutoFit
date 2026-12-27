@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
+from pathlib import Path
 import numpy as np
 from typing import TYPE_CHECKING, Optional
 import warnings
@@ -53,6 +54,13 @@ class AbstractResult(ABC):
     @DynamicAttrs
     """
 
+    sub_analysis_name: Optional[str] = None
+    """
+    The folder, inside the fit's output, of the analysis this result belongs to when it is
+    one child of a graph fit (``analyses/analysis_<i>``, set by
+    ``FactorGraphModel.make_result``), else ``None``.
+    """
+
     def __init__(self, samples_summary, paths):
         """
         Abstract result of a non-linear search.
@@ -67,6 +75,29 @@ class AbstractResult(ABC):
 
         self._samples_summary = samples_summary
         self.paths = paths
+
+    @property
+    def cache_files_path(self) -> Optional[Path]:
+        """
+        The folder for files cached from this result, or ``None`` when it cannot cache
+        (no paths, or a fit without output).
+
+        Every child of a graph fit has the same ``paths``, because the samples and the
+        search's internal state are the whole fit's. A cache of something computed from
+        one child must therefore never be kept under ``paths._files_path``: use this
+        folder, which is the child's own (``AbstractPaths.cache_files_path``). It may not
+        exist yet. Pass what is written there to ``paths.preserve_in_zip``.
+        """
+        locate = getattr(self.paths, "cache_files_path", None)
+        if locate is not None:
+            return locate(self.sub_analysis_name)
+
+        # A paths object from outside this package: its own files folder is only safe for
+        # a result that does not share it.
+        files_path = getattr(self.paths, "_files_path", None)
+        if files_path is None or self.sub_analysis_name is not None:
+            return None
+        return Path(files_path)
 
     @property
     def samples_summary(self):

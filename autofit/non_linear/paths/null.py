@@ -119,3 +119,11 @@ class NullPaths(AbstractPaths):
 
     def zip_remove(self):
         pass
+
+    def cache_files_path(self, analysis_name: Optional[str] = None) -> None:
+        """
+        ``None``: a fit without output keeps no caches. The output path of such a fit is
+        shared by every unnamed fit of the same model, whatever it was fitted to, so a
+        cache there would pass between datasets.
+        """
+        return None

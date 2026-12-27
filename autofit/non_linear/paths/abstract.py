@@ -556,6 +556,33 @@ class AbstractPaths(ABC):
             pass
         return files_path
 
+    def cache_files_path(self, analysis_name: Optional[str] = None) -> Optional[Path]:
+        """
+        The folder that caches derived from this fit's finished result are kept in (e.g.
+        the images and positions a downstream library passes to the next search), or
+        ``None`` when the fit has no output to keep them in (``NullPaths``).
+
+        It is the fit's own ``files/``, or for one analysis of a graph
+        (``FactorGraphModel``) that analysis' own ``<analysis_name>/files``, the folder
+        ``for_sub_analysis`` gives it. The analyses of a graph share one paths object, so
+        a cache in the fit's own ``files/`` would hand the first dataset's values to
+        every other dataset.
+
+        This creates nothing, unlike ``_files_path``, so looking for a
+        cache leaves no empty folder beside a ``remove_files`` zip. A writer makes the
+        folder.
+
+        Parameters
+        ----------
+        analysis_name
+            The graph analysis the cache belongs to (``Result.sub_analysis_name``), or
+            ``None`` for a fit of one analysis.
+        """
+        output_path = Path(self.output_path)
+        if analysis_name is not None:
+            output_path = output_path / analysis_name
+        return output_path / "files"
+
     def zip_remove(self):
         """
         Copy files from the sym linked search folder then remove the sym linked folder.

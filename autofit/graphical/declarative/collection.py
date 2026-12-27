@@ -13,6 +13,7 @@ from autofit.mapper.model import ModelInstance
 from autofit.mapper.prior_model.prior_model import Model
 
 from ...non_linear.combined_result import CombinedResult
+from ...non_linear.result import AbstractResult
 
 class FactorGraphModel(AbstractDeclarativeFactor):
     def __init__(
@@ -204,7 +205,9 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         for i, factor in enumerate(factors):
             if not isinstance(factor, (AnalysisFactor, FactorGraphModel)):
                 continue
-            child_paths = paths.for_sub_analysis(analysis_name=f"analyses/analysis_{i}")
+            child_paths = paths.for_sub_analysis(
+                analysis_name=self._sub_analysis_name(i)
+            )
             factor.modify_before_fit(child_paths, self._factor_model(model, i, factor))
 
         self.adopt_shared_backend()
@@ -553,6 +556,14 @@ class FactorGraphModel(AbstractDeclarativeFactor):
     def model_factors(self):
         return self._flat_factors()
 
+    @staticmethod
+    def _sub_analysis_name(index: int) -> str:
+        """
+        The folder of factor ``index`` (its position in ``model_factors``) within the
+        fit's output.
+        """
+        return f"analyses/analysis_{index}"
+
     def make_result(
         self,
         samples_summary: SamplesSummary,
@@ -565,7 +576,9 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         Make a result from the samples summary and paths.
 
         The top level result accounts for the combined model.
-        There is one child result for each model factor.
+        There is one child result for each model factor. Every child has the fit's own
+        ``paths``, and its ``sub_analysis_name`` is the folder of its analysis within
+        them, the one ``_for_each_analysis`` writes its output to.
 
         Parameters
         ----------
@@ -586,15 +599,18 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         for index, model_factor in enumerate(self.model_factors):
             # Use the fitted submodel, which may carry replacement priors in grid cells.
             fitted_model = samples_summary.model[index]
-            child_results.append(
-                model_factor.analysis.make_result(
-                    samples_summary=samples_summary.subsamples(fitted_model),
-                    paths=paths,
-                    samples=samples.subsamples(fitted_model) if samples else None,
-                    search_internal=search_internal,
-                    analysis=model_factor,
-                )
+            child_result = model_factor.analysis.make_result(
+                samples_summary=samples_summary.subsamples(fitted_model),
+                paths=paths,
+                samples=samples.subsamples(fitted_model) if samples else None,
+                search_internal=search_internal,
+                analysis=model_factor,
             )
+            # The children share ``paths`` (the samples are the whole fit's), so each is
+            # told its own folder, where its caches are kept.
+            if isinstance(child_result, AbstractResult):
+                child_result.sub_analysis_name = self._sub_analysis_name(index)
+            child_results.append(child_result)
         return CombinedResult(
             child_results,
             samples_summary=samples_summary,
@@ -628,7 +644,9 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             enumerate(self.model_factors),
             *args,
         ):
-            child_paths = paths.for_sub_analysis(analysis_name=f"analyses/analysis_{i}")
+            child_paths = paths.for_sub_analysis(
+                analysis_name=self._sub_analysis_name(i)
+            )
             func = getattr(analysis, name)
             results.append(
                 func(
