@@ -19,8 +19,9 @@ process. So:
   (``check_factor_search_cores``, a deliberate refusal).
 
 ``effective_number_of_cores`` is the rule; ``PoolFactory`` applies it to a search's fit and
-builds the pools the searches use, with the same pool classes, start method and arguments
-as before (``fork_context``), so pool semantics are unchanged wherever forking is allowed.
+builds the pools the searches use, with the same start method and arguments as before
+(``fork_context``), so pool semantics are unchanged wherever forking is allowed, except that a
+worker which dies raises a ``JobError`` (``WatchedPool``, ``SneakyPool``).
 
 **``number_of_cores="auto"``.** ``resolve_number_of_cores`` turns a search's request into
 the worker count of one fit, after ``Analysis.modify_before_fit`` has resolved the
@@ -50,6 +51,7 @@ from .resources import (
     is_auto,
     validate_number_of_cores,
 )
+from .watched import WatchedPool
 
 logger = logging.getLogger(__name__)
 
@@ -558,7 +560,8 @@ class PoolFactory:
         """
         A ``fork_context().Pool`` of ``n_cores`` workers, or ``None`` when the fit runs
         on one core (no pool at all: a ``Pool(1)`` would push every likelihood call
-        through a forked worker).
+        through a forked worker). It is wrapped in a ``WatchedPool``, whose ``map`` raises
+        a ``JobError`` when a worker dies rather than waiting forever for its job.
 
         Parameters
         ----------
@@ -579,7 +582,7 @@ class PoolFactory:
         self.prepare_for_fork()
 
         getattr(self.search, "logger", logger).info("...using pool")
-        pool = fork_context().Pool(processes=n_cores, **pool_kwargs)
+        pool = WatchedPool(fork_context().Pool(processes=n_cores, **pool_kwargs))
         self._created.append(pool)
         return pool
 

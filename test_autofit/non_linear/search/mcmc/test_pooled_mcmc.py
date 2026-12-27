@@ -1,5 +1,6 @@
 """
-Emcee and Zeus on two cores: the same chain as on one core, and a process that exits.
+Emcee and Zeus on two cores: the same chain as on one core, and a process that exits. Dynesty,
+which shares Zeus's worker pool, is included where a worker dies.
 
 Every fit runs in its own interpreter, started as a plain script with a hard timeout. The fit
 forks, which is unsafe in this pytest process once JAX has started (PyAutoFit#1828), and a worker
@@ -8,6 +9,7 @@ pool left open only shows when the interpreter exits: it waits for the workers f
 """
 import importlib.util
 import json
+import multiprocessing
 import os
 import random
 import signal
@@ -62,6 +64,21 @@ class FailingAnalysis(af.ex.Analysis):
         return super().log_likelihood_function(instance)
 
 
+class KilledAnalysis(af.ex.Analysis):
+    """
+    A likelihood whose pool worker is killed once sampling is under way, as the operating system
+    kills one when memory runs out.
+    """
+
+    calls = 0
+
+    def log_likelihood_function(self, instance, xp=np):
+        KilledAnalysis.calls += 1
+        if KilledAnalysis.calls > 20 and multiprocessing.parent_process() is not None:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return super().log_likelihood_function(instance)
+
+
 def _fit(search_name, number_of_cores, analysis_name, output_path):
     """
     The script run in each fresh interpreter: fit, and print the samples as JSON.
@@ -80,10 +97,15 @@ def _fit(search_name, number_of_cores, analysis_name, output_path):
     analysis = globals()[analysis_name](data=data, noise_map=np.full(100, 0.05))
     model = af.Model(af.ex.Gaussian)
 
+    settings = (
+        dict(nlive=30, maxcall=1000)
+        if search_name == "DynestyStatic"
+        else dict(nwalkers=12, nsteps=20)
+    )
+
     result = getattr(af, search_name)(
         name="pooled",
-        nwalkers=12,
-        nsteps=20,
+        **settings,
         number_of_cores=number_of_cores,
         seed=1,
     ).fit(model=model, analysis=analysis)
@@ -180,6 +202,15 @@ def test_exception_in_worker_propagates_and_exits(search_name, tmp_path):
 
     assert returncode == 1, log[-2000:]
     assert "RuntimeError: likelihood failed in a worker" in log
+
+
+@pytest.mark.parametrize("search_name", [*SEARCHES, "DynestyStatic"])
+def test_killed_worker_raises_and_exits(search_name, tmp_path):
+    returncode, log = _run(search_name, 2, "KilledAnalysis", str(tmp_path))
+
+    assert returncode == 1, log[-2000:]
+    assert "worker processes died before returning their results" in log
+    assert "exit code -9" in log
 
 
 if __name__ == "__main__":

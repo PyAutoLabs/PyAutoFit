@@ -10,7 +10,13 @@ from autonerves import conf
 
 from autofit.non_linear.paths.abstract import AbstractPaths
 from .context import fork_context
-from .process import AbstractJob, JobError, Process, StopCommand, _PickledResult
+from .process import (
+    AbstractJob,
+    Process,
+    StopCommand,
+    _PickledResult,
+    dead_worker_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -339,21 +345,9 @@ class SneakyPool:
         if not dead:
             return
 
-        detail = ", ".join(
-            f"process {process.name} (pid {process.pid}, exit code {process.exitcode})"
-            for process in dead
-        )
-
         self.terminate()
 
-        raise JobError(
-            f"{len(dead)} of the pool's {len(self.processes)} worker processes died before "
-            f"returning their results: {detail}. A negative exit code is the signal that "
-            f"killed the worker (-9 SIGKILL is typically an out-of-memory kill, -11 SIGSEGV "
-            f"a crash in a native library). The pool cannot continue. Give the job more "
-            f"memory or run with fewer cores; number_of_cores=1 uses no worker processes "
-            f"and shows the underlying error."
-        )
+        raise dead_worker_error(dead, total=len(self.processes))
 
     def close(self):
         """
