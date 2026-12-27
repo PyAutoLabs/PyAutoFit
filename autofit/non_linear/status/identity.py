@@ -114,6 +114,17 @@ def _input_entry(path, sha256: bool) -> Dict:
     return entry
 
 
+def named_inputs(inputs) -> Dict:
+    """
+    The ``inputs`` of an ``Analysis.dataset_identity()`` as a dict of name to path: a list
+    of paths is named by file name, ``None`` is empty.
+    """
+    inputs = inputs or {}
+    if not isinstance(inputs, dict):
+        inputs = {Path(path).name: path for path in inputs}
+    return inputs
+
+
 def dataset_identity_document(
     identity: Optional[Dict],
     unique_tag: Optional[str],
@@ -141,9 +152,7 @@ def dataset_identity_document(
     """
     identity = dict(identity or {})
 
-    inputs = identity.get("inputs") or {}
-    if not isinstance(inputs, dict):
-        inputs = {Path(path).name: path for path in inputs}
+    inputs = named_inputs(identity.get("inputs"))
 
     centre = identity.get("centre")
     if centre is not None:
