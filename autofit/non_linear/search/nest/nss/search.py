@@ -235,7 +235,15 @@ class NSS(NonLinearSearch):
             config on the HST MGE problem (recovered ``einstein_radius=1.5996``
             in 7 min wall time).
         num_mcmc_steps
-            Number of slice-MCMC inner steps per dead-point batch.
+            Number of slice-MCMC inner steps each new particle takes from the
+            live particle it starts at. blackjax advises at least
+            ``max(5, 2 * dim)``, where ``dim`` is the number of free parameters,
+            and calls ``dim`` itself the minimum. The default of 5 therefore only
+            suits models with one or two free parameters: set it higher for
+            others, which includes most lens models. With too few steps the new
+            particles stay close to those they started from, which can make the
+            log evidence wrong, or end the run in a wrong mode. A good best fit
+            does not show that the evidence is right.
         num_delete
             Number of particles killed per outer iteration. Larger
             ``num_delete`` reduces JIT overhead per iteration at the cost of
