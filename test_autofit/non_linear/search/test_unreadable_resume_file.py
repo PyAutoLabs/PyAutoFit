@@ -529,3 +529,24 @@ def test_a_folder_moved_at_the_last_moment_counts_as_moved(tmp_path, monkeypatch
     monkeypatch.setattr(checkpoint.os, "replace", lost_the_race)
 
     assert quarantine_search_internal(paths) is None
+
+
+def test_the_claim_of_a_job_that_was_killed_is_named(tmp_path, warnings):
+    """
+    A job that is killed between claiming a damaged folder and moving it leaves the claim, which stops
+    every later rerun. The error must say which file to delete.
+    """
+    paths, checkpointer, path = _state(tmp_path, EOFError())
+    claim = path.parent / checkpoint.CLAIM_FILENAME
+    claim.touch()
+
+    with pytest.raises(EOFError) as raised:
+        resume_state_usable(paths, checkpointer)
+
+    note = raised.value.__notes__[0]
+    assert f"delete {claim}" in note
+    assert "another process" not in note
+
+    assert path.is_file()
+    assert _moved(path) == []
+    assert warnings == []

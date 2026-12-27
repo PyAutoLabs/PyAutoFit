@@ -353,11 +353,21 @@ def resume_state_usable(paths, resume_state: "Checkpointer") -> bool:
         failed = version
         time.sleep(PROBE_INTERVAL)
 
-    error.add_note(
-        f"{resume_state.path(paths)} could not be read, but another process is probably "
-        f"writing to it or moving it aside, so it was left where it is. If no other fit is "
-        f"using this output, move its folder elsewhere to start the fit from scratch."
-    )
+    path = resume_state.path(paths)
+    claim = path.with_name(CLAIM_FILENAME)
+    if claim.exists():
+        error.add_note(
+            f"{path} is damaged, and another job has claimed its folder to move it aside but "
+            f"has not done so. That job was probably killed. If no other fit is using this "
+            f"output, delete {claim} and rerun: the damaged file is then moved aside and the "
+            f"fit starts from scratch."
+        )
+    else:
+        error.add_note(
+            f"{path} could not be read, but another process is probably writing to it or "
+            f"moving it aside, so it was left where it is. If no other fit is using this "
+            f"output, move its folder elsewhere to start the fit from scratch."
+        )
     raise error
 
 

@@ -127,6 +127,9 @@ fit must not move the new folder of the first. So the job that moves a folder fi
 by creating the file `.moving_aside` in it, which only one job can do, and then checks the file
 once more. A job which finds that the folder has gone starts fresh.
 
+A job killed between the two leaves its claim, and later reruns then raise and say to delete it.
+It is not taken over automatically: two jobs could both judge it abandoned.
+
 A file that was read, but that the search then fails to resume from, is not overwritten
 either: Zeus, BFGS and LBFGS raise, and MultiStart moves a state without the entries it
 needs aside. Emcee reads its chain through `ResumableHDFBackend`, because emcee's own backend
