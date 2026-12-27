@@ -160,8 +160,9 @@ class WatchedPool:
         """
         Wait for the workers to exit, after `close` or `terminate`.
 
-        A worker that died can stop the others from being told to exit, in which case they are
-        terminated: every job has been returned by now, so nothing is lost.
+        If a worker died the pool is terminated: every job has been returned by now, so nothing
+        is lost. The dead worker can stop the others from being told to exit. Even if none is
+        left, a queue lock it held would block Python forever once it cleans the pool up.
         """
         if self._stopped:
             return
@@ -170,8 +171,6 @@ class WatchedPool:
 
         while True:
             thread.join(WORKER_CHECK_INTERVAL)
-            if not thread.is_alive():
-                break
             if any(worker.exitcode for worker in self._workers):
                 logger.warning(
                     "A worker process of the pool died after returning its results. The "
@@ -179,6 +178,8 @@ class WatchedPool:
                 )
                 self.terminate()
                 return
+            if not thread.is_alive():
+                break
 
         if thread.error is not None:
             raise thread.error

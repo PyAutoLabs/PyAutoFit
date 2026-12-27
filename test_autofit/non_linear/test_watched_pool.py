@@ -181,6 +181,26 @@ def _killed_before_a_successful_close():
     return time.monotonic() - start, len(mp.active_children())
 
 
+def _killed_and_not_replaced_before_a_successful_close():
+    """
+    The pool closes before it notices that its workers have died, so no worker is left to wait for.
+    Python cleans the pool up when it is deleted, which needs the lock that a dead worker held.
+    """
+    import gc
+    import multiprocessing.pool
+
+    multiprocessing.pool.Pool._maintain_pool = staticmethod(lambda *_: None)
+
+    pool = _pool()
+    _kill_idle_workers(pool)
+    start = time.monotonic()
+    pool.close()
+    pool.join()
+    del pool
+    gc.collect()
+    return time.monotonic() - start, len(mp.active_children())
+
+
 def _block_sigterm():
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 
@@ -200,6 +220,7 @@ def _worker_ignores_sigterm():
         _killed_while_idle,
         _killed_while_idle_and_not_yet_replaced,
         _killed_before_a_successful_close,
+        _killed_and_not_replaced_before_a_successful_close,
         _worker_ignores_sigterm,
     ],
 )
