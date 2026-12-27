@@ -206,3 +206,21 @@ def test__the_temporary_file_of_a_killed_writer_is_removed_by_a_later_one(tmp_pa
         with zipfile.ZipFile(zip_path) as f:
             assert f.testzip() is None
             assert "a.txt" in f.namelist()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no group permissions")
+@pytest.mark.parametrize("arcname", ["new.json", "old.json"])
+def test__write_zip_member__keeps_the_permissions_of_the_zip(arcname, tmp_path):
+    """The group of a shared project must still be able to write to a zip that another member of it updated."""
+    zip_path = tmp_path / "fit.zip"
+    with zipfile.ZipFile(zip_path, "w") as f:
+        f.writestr("old.json", "{}")
+
+    zip_path.chmod(0o664)
+    umask = os.umask(0o022)
+    try:
+        util.write_zip_member(zip_path, arcname, data=b"[]")
+    finally:
+        os.umask(umask)
+
+    assert zip_path.stat().st_mode & 0o777 == 0o664

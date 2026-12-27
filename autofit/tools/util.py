@@ -4,9 +4,10 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Optional, Union
@@ -181,8 +182,8 @@ def write_zip_member(
     member. So the other members are copied into a new
     archive written next to the original (same directory, so the final
     ``os.replace`` is atomic on one filesystem), and the new archive is only swapped
-    in once complete. Every other member keeps its name, compression and content; a
-    failure part-way leaves the original zip untouched.
+    in once complete. Every other member keeps its name, compression and content, and
+    the zip its permissions; a failure part-way leaves the original zip untouched.
 
     Parameters
     ----------
@@ -227,6 +228,10 @@ def write_zip_member(
                     destination.write(file_path, arcname, compress_type=compress_type)
                 else:
                     destination.writestr(arcname, data, compress_type=compress_type)
+
+            # Some shared filesystems do not let permissions be changed.
+            with suppress(OSError):
+                os.chmod(tmp, stat.S_IMODE(os.fstat(original.fileno()).st_mode))
 
         os.replace(tmp, zip_path)
     except BaseException:
