@@ -628,8 +628,8 @@ class AbstractPaths(ABC):
         ``Aggregator.from_directory``, which then sees a search output with
         no ``.completed`` file. The loose copy is therefore deleted once the
         member is in the archive, along with any parent directory that
-        emptied as a result, and the cache it holds is recomputed the next
-        time it is asked for. With ``remove_files`` unset the output
+        emptied as a result, and ``read_preserved`` reads the member the next
+        time the cache is asked for. With ``remove_files`` unset the output
         directory is the primary store and the loose copy stays.
 
         Parameters
@@ -665,6 +665,37 @@ class AbstractPaths(ABC):
 
         if self.remove_files:
             self._remove_preserved_copy(file_path)
+
+    def read_preserved(self, file_path) -> Optional[bytes]:
+        """
+        The contents of a file ``preserve_in_zip`` keeps: from disk when it is there, else
+        from the search's ``.zip``, else ``None``.
+
+        Under ``remove_files`` the zip is the only store of a completed search, so its
+        caches have no copy on disk. Nothing is extracted, created or deleted. A zip that
+        cannot be read, or that another process removes meanwhile, counts as not holding
+        the file, so the caller computes the value again.
+
+        Parameters
+        ----------
+        file_path
+            The path of the file; must be under ``output_path``, from which its name in
+            the zip is derived.
+        """
+        file_path = Path(file_path)
+
+        try:
+            return file_path.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+
+        arcname = file_path.relative_to(self.output_path).as_posix()
+
+        try:
+            with zipfile.ZipFile(self._zip_path, "r") as f:
+                return f.read(arcname)
+        except (KeyError, OSError, zipfile.BadZipFile, zlib.error):
+            return None
 
     def _remove_preserved_copy(self, file_path: Path):
         """

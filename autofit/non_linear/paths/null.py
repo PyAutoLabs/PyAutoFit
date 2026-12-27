@@ -127,3 +127,9 @@ class NullPaths(AbstractPaths):
         cache there would pass between datasets.
         """
         return None
+
+    def read_preserved(self, file_path) -> None:
+        """
+        ``None``: a fit without output keeps no files.
+        """
+        return None

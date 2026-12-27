@@ -216,6 +216,52 @@ def test__preserve_in_zip__keeps_the_loose_copy_without_remove_files(tmp_path):
     assert cache_file.read_text() == '{"cached": true}'
 
 
+@pytest.mark.parametrize("folder", ["files", "analyses/analysis_1/files"])
+def test__read_preserved__from_disk_else_the_zip(tmp_path, folder):
+    paths = af.DirectoryPaths(name="read_preserved", path_prefix=str(tmp_path))
+    paths.remove_files = True
+    (paths._files_path / "samples_summary.json").write_text("{}")
+    cache_file = Path(paths.output_path) / folder / "cache.bin"
+
+    assert paths.read_preserved(cache_file) is None
+
+    paths.zip_remove()
+    assert not Path(paths.output_path).exists()
+    assert paths.read_preserved(cache_file) is None
+
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_bytes(b"first")
+    paths.preserve_in_zip(cache_file)
+    assert not cache_file.exists()
+
+    # From the zip, extracting nothing.
+    assert paths.read_preserved(cache_file) == b"first"
+    assert not Path(paths.output_path).exists()
+
+    # The same name in another folder is another file.
+    assert paths.read_preserved(Path(paths.output_path) / "analyses/analysis_0/files/cache.bin") is None
+
+    # A file on disk is the newer one.
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_bytes(b"second")
+    assert paths.read_preserved(cache_file) == b"second"
+
+
+def test__read_preserved__unreadable_zip_counts_as_absent(tmp_path):
+    paths = af.DirectoryPaths(name="read_preserved_bad", path_prefix=str(tmp_path))
+    cache_file = Path(paths.output_path) / "files" / "cache.bin"
+    Path(paths._zip_path).parent.mkdir(parents=True)
+    Path(paths._zip_path).write_bytes(b"not a zip")
+
+    assert paths.read_preserved(cache_file) is None
+
+
+def test__read_preserved__null_paths(tmp_path):
+    from autofit.non_linear.paths.null import NullPaths
+
+    assert NullPaths().read_preserved(tmp_path / "files" / "cache.bin") is None
+
+
 def test__preserve_in_zip__replaces_stale_member(tmp_path):
     import zipfile
 
