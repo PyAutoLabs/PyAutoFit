@@ -408,6 +408,7 @@ def test_an_error_which_shows_damage_moves_the_file(error, tmp_path, warnings):
     assert resume_state_usable(paths, checkpointer) is False
 
     (moved,) = _moved(path)
+    assert os.listdir(moved) == [path.name]
     assert (moved / path.name).read_bytes() == b"state"
     assert len(warnings) == 1
 
@@ -452,7 +453,7 @@ def test_a_file_which_another_process_is_writing_is_not_damaged(tmp_path, warnin
     with pytest.raises(EOFError) as raised:
         resume_state_usable(paths, checkpointer)
 
-    assert "kept changing" in raised.value.__notes__[0]
+    assert "another process" in raised.value.__notes__[0]
     assert path.is_file()
     assert _moved(path) == []
     assert warnings == []
@@ -487,6 +488,34 @@ def test_another_job_has_moved_the_damaged_file(
     assert _moved(path) == []
     assert path.is_file() is restarted
     assert warnings == []
+
+
+def test_only_one_job_can_move_a_damaged_folder(tmp_path, warnings, monkeypatch):
+    """
+    Another job has claimed the folder and moves it before this one looks again.
+    """
+    paths, checkpointer, path = _state(tmp_path, EOFError())
+    (path.parent / checkpoint.CLAIM_FILENAME).touch()
+    looks = []
+
+    def sleep(_):
+        looks.append(path.is_file())
+        if len(looks) == 2:
+            os.rename(path.parent, path.parent.with_name("moved_by_the_other_job"))
+
+    monkeypatch.setattr(checkpoint.time, "sleep", sleep)
+
+    assert resume_state_usable(paths, checkpointer) is False
+    assert looks == [True, True]
+    assert _moved(path) == []
+    assert warnings == []
+
+
+def test_a_folder_that_changed_before_it_was_claimed_is_not_moved(tmp_path):
+    paths, _, path = _state(tmp_path, EOFError())
+
+    assert quarantine_search_internal(paths, confirm=lambda: False) is None
+    assert os.listdir(path.parent) == [path.name]
 
 
 def test_a_folder_moved_at_the_last_moment_counts_as_moved(tmp_path, monkeypatch):

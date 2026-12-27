@@ -123,8 +123,9 @@ NSS's checkpoint is probed by unpickling its NumPy arrays only, so no JAX device
 Another job may be using the same output, so a file is only moved if it fails twice,
 `PROBE_INTERVAL` seconds apart, and has not changed in between or since. A file that is
 being written can look damaged for a moment, and a second job rerunning the same damaged
-fit must not move the new folder of the first. A job which finds that the folder has gone
-starts fresh.
+fit must not move the new folder of the first. So the job that moves a folder first claims it,
+by creating the file `.moving_aside` in it, which only one job can do, and then checks the file
+once more. A job which finds that the folder has gone starts fresh.
 
 A file that was read, but that the search then fails to resume from, is not overwritten
 either: Zeus, BFGS and LBFGS raise, and MultiStart moves a state without the entries it

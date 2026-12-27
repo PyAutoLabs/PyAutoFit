@@ -65,6 +65,9 @@ EMCEE_FILENAME = "search_internal.hdf"
 # not change in between: a file that another process is writing can look damaged.
 PROBE_INTERVAL = 1.0
 
+# Created in a damaged folder by the one job that may move it aside.
+CLAIM_FILENAME = ".moving_aside"
+
 # How many times a file that keeps changing is probed before the search gives up.
 PROBE_ATTEMPTS = 5
 
@@ -80,6 +83,9 @@ def _directory(paths) -> Optional[Path]:
         directory = getattr(paths, "search_internal_path", None)
     except TypeError:
         return None
+    except FileExistsError:
+        # The folder was moved aside by another job while it was being looked for.
+        directory = paths.search_internal_path
     if directory is None:
         return None
     return Path(directory)
@@ -233,7 +239,34 @@ def leaving_alone(path: Optional[Path]):
         raise
 
 
-def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
+def _claim(directory: Path) -> bool:
+    """
+    Claim the folder ``directory`` for this job to move aside. ``False`` if another job has
+    claimed it, or has moved it already.
+
+    The claim is a file in the folder which only one job can create. It moves with the
+    folder, so a folder that replaces it is unclaimed.
+    """
+    try:
+        os.close(os.open(directory / CLAIM_FILENAME, os.O_CREAT | os.O_EXCL))
+    except (FileExistsError, FileNotFoundError):
+        return False
+    except OSError:
+        # e.g. a full disk, on which the folder can still be moved.
+        pass
+    return True
+
+
+def _release(directory: Path):
+    try:
+        os.remove(directory / CLAIM_FILENAME)
+    except OSError:
+        pass
+
+
+def quarantine_search_internal(
+    paths, reason=None, confirm: Optional[Callable[[], bool]] = None
+) -> Optional[Path]:
     """
     Move the ``search_internal/`` folder of ``paths`` aside to
     ``search_internal.failed_<utc>/`` (next to it, under ``files/``), so the search
@@ -242,10 +275,20 @@ def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
     Returns the folder it was moved to, or ``None`` when there was nothing to move,
     e.g. because another job rerunning the same fit has just moved it. Logs one warning
     naming ``reason``.
+
+    If ``confirm`` is given, the folder is first claimed, so that no other job can move or
+    replace it, and is only moved if ``confirm()`` is then still true.
     """
     directory = _directory(paths)
     if directory is None or not directory.exists():
         return None
+
+    if confirm is not None:
+        if not _claim(directory):
+            return None
+        if not confirm():
+            _release(directory)
+            return None
 
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     failed = directory.with_name(f"{directory.name}.failed_{stamp}")
@@ -263,6 +306,8 @@ def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
                     raise
         failed = directory.with_name(f"{directory.name}.failed_{stamp}_{suffix}")
         suffix += 1
+
+    _release(failed)
 
     logger.warning(
         f"The search's resume state in {directory} could not be used ({reason!r}). "
@@ -298,16 +343,20 @@ def resume_state_usable(paths, resume_state: "Checkpointer") -> bool:
         if error is None:
             return resume_state.exists(paths)
 
-        if version == failed and version == resume_state.version(paths):
-            quarantine_search_internal(paths, reason=error)
+        if version == failed and quarantine_search_internal(
+            paths,
+            reason=error,
+            confirm=lambda: resume_state.version(paths) == version,
+        ):
             return False
 
         failed = version
         time.sleep(PROBE_INTERVAL)
 
     error.add_note(
-        f"{resume_state.path(paths)} kept changing while the search tried to resume from "
-        f"it, so another process is probably writing to it. It was left where it is."
+        f"{resume_state.path(paths)} could not be read, but another process is probably "
+        f"writing to it or moving it aside, so it was left where it is. If no other fit is "
+        f"using this output, move its folder elsewhere to start the fit from scratch."
     )
     raise error
 
