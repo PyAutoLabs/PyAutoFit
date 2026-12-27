@@ -12,7 +12,8 @@ Members filled by later phases:
 
 - ``ctx.checkpointer`` is the search's archive strategy (``NonLinearSearch.checkpointer``)
   and ``ctx.resume`` its resume state (``NonLinearSearch.resume_state``) when the
-  interrupted run's file exists, else ``None`` (phase A3, ``autofit.non_linear.checkpoint``);
+  interrupted run's file exists and can be read, else ``None`` (phase A3,
+  ``autofit.non_linear.checkpoint``; a damaged file is moved aside);
   ``ctx.resume`` is the ``Checkpointer`` handle, not the loaded state, because some
   backends reopen their own native file (``Nautilus``);
 - ``ctx.rng`` is the ``numpy.random.SeedSequence`` of the search-level ``seed`` (phase
@@ -26,6 +27,7 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from autofit.non_linear.checkpoint import resume_state_usable
 from autofit.non_linear.samples.adapter import RawSamples, samples_from_raw
 from autofit.non_linear.search.seed import seed_sequence
 from autofit.non_linear.status import status_notify
@@ -92,7 +94,7 @@ class FitContext:
         resume_state = search.resume_state
         self.resume = (
             resume_state
-            if resume_state is not None and resume_state.exists(search.paths)
+            if resume_state_usable(search.paths, resume_state)
             else None
         )
         self.schedule = UpdateSchedule(search)

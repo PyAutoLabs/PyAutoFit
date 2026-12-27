@@ -1,10 +1,13 @@
 import inspect
 import json
+import logging
 import os
+import re
 import shutil
+import stat
 import sys
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 from pathlib import Path
 from typing import Optional, Union
@@ -12,6 +15,8 @@ from typing import Optional, Union
 import numpy as np
 
 from autonerves import conf
+
+logger = logging.getLogger(__name__)
 
 
 class NumpyEncoder(json.JSONEncoder):
@@ -93,6 +98,41 @@ def compress_type_for(file_path) -> int:
     return zipfile.ZIP_DEFLATED
 
 
+LEFTOVER_AGE_S = 24 * 60 * 60
+"""
+How long the temporary file of a zip must have been untouched to count as left over.
+"""
+
+
+def _remove_leftovers(zip_path: Path):
+    """
+    Remove the temporary files (``<zip>.<pid>.tmp``) that writers of ``zip_path`` left
+    because they were killed. Each is as large as the zip. Called by a writer that has
+    just put its own zip in place.
+
+    The pid in the name says nothing, as the writer may run on another machine that
+    shares the disk. A live writer writes all the time, so a file that has not changed
+    for ``LEFTOVER_AGE_S`` has none. The age is measured against the new zip and not the
+    clock of this machine, because the filesystem dates both. A writer suspended for
+    longer than that cannot rename its file when it continues: its write fails and the
+    zip stays as it is.
+    """
+    pattern = re.compile(rf"{re.escape(zip_path.name)}\.\d+\.tmp")
+    try:
+        now = zip_path.stat().st_mtime
+        with os.scandir(zip_path.parent) as entries:
+            leftovers = [
+                entry.path
+                for entry in entries
+                if pattern.fullmatch(entry.name)
+                and now - entry.stat().st_mtime > LEFTOVER_AGE_S
+            ]
+        for path in leftovers:
+            os.unlink(path)
+    except OSError as e:
+        logger.debug(f"Could not remove the leftovers of {zip_path}: {e}")
+
+
 def zip_directory(source_directory, output=None):
     """
     Archive ``source_directory`` into ``output`` (default ``<source>.zip``).
@@ -122,6 +162,7 @@ def zip_directory(source_directory, output=None):
         raise
 
     os.replace(tmp, output)
+    _remove_leftovers(output)
 
 
 def write_zip_member(
@@ -137,11 +178,12 @@ def write_zip_member(
 
     ``zipfile`` can neither overwrite a member in place nor append without risk: a
     process killed during an append leaves a zip whose central directory is gone,
-    which no later read can open. So every other member is streamed into a new
+    which no later read can open, and two that append at once can lose every other
+    member. So the other members are copied into a new
     archive written next to the original (same directory, so the final
     ``os.replace`` is atomic on one filesystem), and the new archive is only swapped
-    in once complete. Every other member keeps its name, compression and content; a
-    failure part-way leaves the original zip untouched.
+    in once complete. Every other member keeps its name, compression and content, and
+    the zip its group and permissions; a failure part-way leaves the original zip untouched.
 
     Parameters
     ----------
@@ -156,15 +198,25 @@ def write_zip_member(
     tmp = zip_path.with_name(f"{zip_path.name}.{os.getpid()}.tmp")
 
     try:
-        with zipfile.ZipFile(zip_path, "r") as source:
-            if compress_type is None:
-                try:
-                    compress_type = source.getinfo(arcname).compress_type
-                except KeyError:
-                    compress_type = compress_type_for(arcname)
+        # One open file throughout, as another process may replace the zip meanwhile.
+        with open(zip_path, "rb") as original, zipfile.ZipFile(original) as source:
+            replaces = arcname in source.NameToInfo
 
-            with zipfile.ZipFile(tmp, "w") as destination:
-                for info in source.infolist():
+            if compress_type is None:
+                compress_type = (
+                    source.getinfo(arcname).compress_type
+                    if replaces
+                    else compress_type_for(arcname)
+                )
+
+            if not replaces:
+                # Nothing to leave out, so the members need not be compressed again.
+                original.seek(0)
+                with open(tmp, "wb") as f:
+                    shutil.copyfileobj(original, f, 1024 * 1024)
+
+            with zipfile.ZipFile(tmp, "w" if replaces else "a") as destination:
+                for info in source.infolist() if replaces else ():
                     if info.filename == arcname:
                         continue
 
@@ -177,10 +229,21 @@ def write_zip_member(
                 else:
                     destination.writestr(arcname, data, compress_type=compress_type)
 
+            # Another member of a project's group may have made the zip. Some shared filesystems do not let the group or
+            # the permissions be changed.
+            status = os.fstat(original.fileno())
+            if hasattr(os, "chown"):
+                with suppress(OSError):
+                    os.chown(tmp, -1, status.st_gid)
+            with suppress(OSError):
+                os.chmod(tmp, stat.S_IMODE(status.st_mode))
+
         os.replace(tmp, zip_path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+    _remove_leftovers(zip_path)
 
 
 def open_(filename, *flags):
@@ -216,13 +279,12 @@ def open_atomic(filename, mode: str = "w+"):
     try:
         with open(tmp, mode) as f:
             yield f
+        os.replace(tmp, path)
     except BaseException:
         # BaseException, not Exception: a KeyboardInterrupt mid-write leaves
         # exactly the same debris and must not leak a .tmp file either.
         tmp.unlink(missing_ok=True)
         raise
-
-    os.replace(tmp, path)
 
 
 @contextmanager

@@ -23,6 +23,31 @@ class JobError(Exception):
     """
 
 
+def dead_worker_error(dead, total: int) -> JobError:
+    """
+    The `JobError` for a pool whose worker processes died before returning their results.
+
+    Parameters
+    ----------
+    dead
+        The worker processes that died.
+    total
+        The number of workers in the pool.
+    """
+    detail = ", ".join(
+        f"process {process.name} (pid {process.pid}, exit code {process.exitcode})"
+        for process in dead
+    )
+    return JobError(
+        f"{len(dead)} of the pool's {total} worker processes died before "
+        f"returning their results: {detail}. A negative exit code is the signal that "
+        f"killed the worker (-9 SIGKILL is typically an out-of-memory kill, -11 SIGSEGV "
+        f"a crash in a native library). The pool cannot continue. Give the job more "
+        f"memory or run with fewer cores; number_of_cores=1 uses no worker processes "
+        f"and shows the underlying error."
+    )
+
+
 class _PickledResult:
     """
     A job's result (or exception), pickled by the worker before it is queued.

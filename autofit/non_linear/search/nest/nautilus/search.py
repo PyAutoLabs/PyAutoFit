@@ -18,9 +18,9 @@ from autofit.mapper.prior.vectorized import PriorVectorized
 from autofit.non_linear.checkpoint import (
     DillCheckpointer,
     NativeFileCheckpointer,
+    hdf5_shows_damage,
     probe_hdf5,
     quarantine_search_internal,
-    resume_state_usable,
 )
 from autofit.non_linear.parallel import fork_context
 from autofit.non_linear.search.abstract_search import NonLinearSearch
@@ -303,7 +303,10 @@ class Nautilus(NonLinearSearch):
     # once the fit completes.
     checkpointer = DillCheckpointer(strip_attributes=("pool_l", "pool_s"))
     resume_state = NativeFileCheckpointer(
-        NAUTILUS_FILENAME, loader=_resumed_by_nautilus, probe=probe_hdf5
+        NAUTILUS_FILENAME,
+        loader=_resumed_by_nautilus,
+        probe=probe_hdf5,
+        shows_damage=hdf5_shows_damage,
     )
 
     __identifier_fields__ = (
@@ -556,12 +559,14 @@ class Nautilus(NonLinearSearch):
         # directly.
         self.check_model(model=ctx.model)
 
-        # A checkpoint that cannot be opened (e.g. truncated by a killed job) is
-        # moved aside with its search_internal folder and the search starts fresh.
-        if ctx.paths.supports_checkpointing and self.checkpoint_file is not None:
-            checkpoint_exists = resume_state_usable(ctx.paths, self.resume_state)
-        else:
-            checkpoint_exists = False
+        # `ctx.resume` is `None` when the checkpoint cannot be opened (e.g. truncated by a
+        # killed job): it was moved aside with its search_internal folder and the search
+        # starts fresh.
+        checkpoint_exists = (
+            ctx.paths.supports_checkpointing
+            and self.checkpoint_file is not None
+            and ctx.resume is not None
+        )
 
         if checkpoint_exists:
             self.logger.info(

@@ -99,6 +99,36 @@ class AnalysisFactor(AbstractModelFactor):
         self.rebind_analysis(self.analysis.modify_before_fit(paths=paths, model=model))
         return self
 
+    def prepare_for_model(self, model: AbstractPriorModel):
+        """
+        Forward ``prepare_for_model`` to the wrapped analysis (``Analysis.prepare_for_model``).
+        """
+        self.analysis.prepare_for_model(model)
+
+    def modify_after_fit(self, paths: AbstractPaths, model: AbstractPriorModel, result):
+        """
+        Forward ``modify_after_fit`` to the wrapped analysis and rebind this factor to the
+        analysis it returns, as ``modify_before_fit`` does.
+
+        Returns
+        -------
+        This factor.
+        """
+        analysis = self.analysis.modify_after_fit(
+            paths=paths, model=model, result=result
+        )
+        # An override written for a fit of one analysis may return nothing, which that fit
+        # ignores.
+        if analysis is not None:
+            self.rebind_analysis(analysis)
+        return self
+
+    def dataset_identity(self):
+        """
+        The wrapped analysis's ``dataset_identity`` (``Analysis.dataset_identity``).
+        """
+        return self.analysis.dataset_identity()
+
     def rebind_analysis(self, analysis: Analysis):
         """
         Point both of this factor's analysis references at ``analysis``: the factor's own
@@ -317,6 +347,13 @@ class AnalysisFactor(AbstractModelFactor):
             The result of the analysis
         """
         self.analysis.save_results(paths=paths, result=result)
+
+    def save_results_combined(self, paths: AbstractPaths, result):
+        """
+        Forward ``save_results_combined`` to the wrapped analysis
+        (``Analysis.save_results_combined``).
+        """
+        self.analysis.save_results_combined(paths=paths, result=result)
 
     def log_likelihood_function(self, instance: ModelInstance, shared=None) -> float:
         if shared is None:

@@ -1,8 +1,9 @@
 from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
+from pathlib import Path
 import numpy as np
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Union
 import warnings
 
 if TYPE_CHECKING:
@@ -12,6 +13,11 @@ if TYPE_CHECKING:
 from autofit import exc
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.paths.abstract import AbstractPaths
+from autofit.non_linear.paths.cache_files import (
+    CacheFiles,
+    FolderCacheFiles,
+    cache_files_from,
+)
 from autofit.non_linear.samples import Samples
 from autofit.non_linear.samples.summary import SamplesSummary
 from autofit.text import text_util
@@ -53,6 +59,13 @@ class AbstractResult(ABC):
     @DynamicAttrs
     """
 
+    sub_analysis_name: Optional[str] = None
+    """
+    The folder, inside the fit's output, of the analysis this result belongs to when it is
+    one child of a graph fit (``analyses/analysis_<i>``, set by
+    ``FactorGraphModel.make_result``), else ``None``.
+    """
+
     def __init__(self, samples_summary, paths):
         """
         Abstract result of a non-linear search.
@@ -67,6 +80,53 @@ class AbstractResult(ABC):
 
         self._samples_summary = samples_summary
         self.paths = paths
+
+    @property
+    def paths(self) -> Optional[AbstractPaths]:
+        """
+        The paths to the results of the search. This is the search's own object: when the
+        search is used again it is the paths of the later fit.
+        """
+        return self.__dict__.get("paths")
+
+    @paths.setter
+    def paths(self, paths: Optional[AbstractPaths]):
+        self.__dict__["paths"] = paths
+        self.__dict__["_cache_files"] = cache_files_from(paths)
+
+    @property
+    def cache_files(self) -> Optional[Union[CacheFiles, FolderCacheFiles]]:
+        """
+        Where files cached from this result are kept, with its ``path``, ``read`` and
+        ``write``, or ``None`` when this result cannot cache (no paths, or a fit without
+        output).
+
+        The place is recorded when the result is made, so it stays this result's when the
+        search fits another model. Every child of a graph fit has the same ``paths``,
+        because the samples and the search's internal state are the whole fit's, but its
+        own ``cache_files``: never keep something computed from a result under
+        ``paths._files_path``.
+        """
+        if "_cache_files" not in self.__dict__:
+            # Pickled before the place was recorded.
+            self.__dict__["_cache_files"] = cache_files_from(self.paths)
+
+        cache_files = self.__dict__["_cache_files"]
+
+        if self.sub_analysis_name is None:
+            return cache_files
+        if isinstance(cache_files, CacheFiles):
+            return cache_files.for_analysis(self.sub_analysis_name)
+        # The folder of a foreign paths object is shared by every child of the graph.
+        return None
+
+    @property
+    def cache_files_path(self) -> Optional[Path]:
+        """
+        The folder of ``cache_files``, which may not exist yet, or ``None``.
+        """
+        cache_files = self.cache_files
+        return None if cache_files is None else cache_files.path
 
     @property
     def samples_summary(self):

@@ -4,6 +4,7 @@ missing-seed tasks come out in the right classes, lists and proposals.
 """
 import json
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -385,3 +386,98 @@ def test_results_library_agrees_with_the_check(tmp_path, zip_complete):
     assert first.exact and first.location == str(root / "output/dr1/Tile000/vis_lp/aaaa")
     assert expected["dr1 Tile001"].error == check_success(campaign, stage, 1)[1]
     assert expected["dr1 Tile002"].location is not None
+
+
+def _sed_campaign(root, status_root=None):
+    """The demo campaign with a ``success`` check on ``sed`` and, if given, its ``status_root``."""
+    from test_autofit.campaign.conftest import CAMPAIGN, write_campaign
+
+    folder = status_root or "output"
+    target = "    script: scripts/fit.py --stage=sed"
+    assert target in CAMPAIGN
+    extra = f'\n    success: {{{{zip_complete: "{folder}/{{{{sample}}}}/{{{{tile}}}}/sed/*.zip"}}}}'
+    if status_root is not None:
+        extra += f"\n    status_root: {status_root}"
+    text = CAMPAIGN.replace(target, target + extra)
+    return Campaign.load(write_campaign(root, text=text, n=1))
+
+
+def _search_zip(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as f:
+        f.writestr("files/search.json", '{"type": "instance", "arguments": {"name": "sed"}}')
+        f.writestr(".completed", "")
+
+
+@pytest.mark.parametrize("status_root", [None, "output_sed", "output/own", "."])
+def test_results_library_finds_a_stage_with_its_own_status_root(tmp_path, status_root):
+    """
+    The library agrees with the collector's success check wherever the stage's results are: in the campaign's
+    root, beside it, inside it, or in a root that holds it.
+    """
+    from autofit.campaign.collector import check_success
+    from autofit.results.library import ResultsLibrary
+
+    root = tmp_path / "project"
+    campaign = _sed_campaign(root, status_root)
+    _search_zip(root / (status_root or "output") / "dr1/Tile000/sed/aaaa.zip")
+    assert check_success(campaign, campaign.stages["sed"], 0) == (True, None)
+
+    library = ResultsLibrary.from_campaign(campaign, stages=["sed"])
+    report = library.check()
+
+    assert report.counts()["done"] == 1
+    assert report.counts()["unexpected"] == 0
+    assert len(library.index().records()) == 1
+
+    # The index stays where it was, whatever the roots.
+    assert library.index().index_dir == (root / "output" / ".autofit_index").resolve()
+
+    expected_roots = {
+        None: ["output"],
+        "output_sed": ["output", "output_sed"],
+        "output/own": ["output"],
+        ".": ["."],
+    }
+    assert [path.resolve() for path in library.roots] == [
+        (root / path).resolve() for path in expected_roots[status_root]
+    ]
+
+
+def test_results_library_roots_that_are_given_are_kept(tmp_path):
+    from autofit.results.library import ResultsLibrary
+
+    campaign = _sed_campaign(tmp_path / "project", "output_sed")
+
+    library = ResultsLibrary.from_campaign(campaign, roots=tmp_path / "elsewhere")
+    assert library.roots == [tmp_path / "elsewhere"]
+    assert library.index_dir is None
+
+    # Only the expected stages' roots are added.
+    library = ResultsLibrary.from_campaign(campaign, stages=["vis_lp"], index_dir=tmp_path / "index")
+    assert library.roots == [campaign.path("output")]
+    assert library.index_dir == tmp_path / "index"
+
+
+def test_results_library_stages_with_the_same_layout_do_not_supersede_each_other(tmp_path):
+    """
+    Two stages with their own roots may name their folders and search alike. The later one's result does not replace
+    the other's; a later result in the same root does.
+    """
+    from autofit.results.library import ResultsLibrary
+
+    root = tmp_path / "project"
+    campaign = _sed_campaign(root, "output_sed")
+    folder = "dr1/Tile000/sed"
+    old, new = root / "output_sed" / folder / "aaaa.zip", root / "output_sed" / folder / "bbbb.zip"
+    other = root / "output" / folder / "cccc.zip"
+    for year, path in ((2020, old), (2021, new), (2022, other)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as f:
+            f.writestr("files/search.json", '{"type": "instance", "arguments": {"name": "sed"}}')
+            f.writestr(zipfile.ZipInfo(".completed", (year, 1, 1, 0, 0, 0)), "")
+
+    library = ResultsLibrary.from_campaign(campaign)
+    library.check()
+    states = {Path(record.output_path).name: record.state for record in library.index().records()}
+    assert states == {"aaaa": "superseded", "bbbb": "completed", "cccc": "completed"}

@@ -5,6 +5,7 @@ from typing import Dict, Optional, TYPE_CHECKING
 from autofit import exc
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
+from autofit.non_linear.checkpoint import leaving_alone, resume_state_usable
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import POINT
 from autofit.non_linear.analysis import Analysis
@@ -261,31 +262,39 @@ class AbstractBFGS(NonLinearSearch):
         # immediately rather than after the first chunk of iterations.
         bounds = self._bounds_from(model=model)
 
+        # A damaged archive is moved aside, so the search starts fresh.
+        resume_state_usable(ctx.paths, self.checkpointer)
+
         try:
+            # NullPaths returns None rather than raising when no checkpoint exists.
             search_internal = ctx.paths.load_search_internal()
+        except FileNotFoundError:
+            search_internal = None
 
-            # NullPaths returns None rather than raising when no checkpoint
-            # exists. Subscription preserves the TypeError fresh-run fallback.
-            x0 = search_internal["x"]
-            # Older checkpoints only recorded the last scipy chunk's nit.
-            # Preserve those checkpoints while recording the cumulative budget
-            # explicitly for all new runs; nit retains its scipy meaning.
-            total_iterations = search_internal.get(
-                "total_iterations", search_internal.nit
-            )
-            if self.should_plot_start_point:
-                fitness.parameters_history_list = list(
-                    search_internal.parameters_history_list
+        if search_internal is not None:
+            # An archive that is read but cannot be resumed from raises: starting fresh
+            # would overwrite it.
+            with leaving_alone(self.checkpointer.path(ctx.paths)):
+                x0 = search_internal["x"]
+                # Older checkpoints only recorded the last scipy chunk's nit.
+                # Preserve those checkpoints while recording the cumulative budget
+                # explicitly for all new runs; nit retains its scipy meaning.
+                total_iterations = search_internal.get(
+                    "total_iterations", search_internal.nit
                 )
-                fitness.log_likelihood_history_list = list(
-                    search_internal.log_likelihood_history_list
+                if self.should_plot_start_point:
+                    fitness.parameters_history_list = list(
+                        search_internal.parameters_history_list
+                    )
+                    fitness.log_likelihood_history_list = list(
+                        search_internal.log_likelihood_history_list
+                    )
+
+                self.logger.info(
+                    f"Resuming {self.method} non-linear search (previous samples found)."
                 )
 
-            self.logger.info(
-                f"Resuming {self.method} non-linear search (previous samples found)."
-            )
-
-        except (FileNotFoundError, TypeError):
+        else:
 
             parameters, _ = ctx.start_points(1)
 

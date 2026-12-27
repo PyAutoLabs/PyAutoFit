@@ -119,3 +119,15 @@ class NullPaths(AbstractPaths):
 
     def zip_remove(self):
         pass
+
+    def cache_files(self) -> None:
+        """
+        ``None``: there is no output to keep a cache in.
+        """
+        return None
+
+    def read_preserved(self, file_path) -> None:
+        """
+        ``None``: a fit without output keeps no files.
+        """
+        return None

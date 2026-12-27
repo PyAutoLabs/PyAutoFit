@@ -132,7 +132,8 @@ pins the following details the table left open; each is flagged for review in th
 - **`ctx.checkpointer`** is the search's archive strategy, the class attribute
   `NonLinearSearch.checkpointer` (A3, `autofit/non_linear/checkpoint.py`,
   `docs/design/checkpointing.md`). **`ctx.resume`** is the search's
-  `NonLinearSearch.resume_state` when the interrupted run's file exists, else `None`: the
+  `NonLinearSearch.resume_state` when the interrupted run's file exists and can be read
+  (a damaged one is moved aside), else `None`: the
   `Checkpointer` handle, not the loaded state, because a backend may reopen its own native
   file (`Nautilus` resumes through `Sampler(filepath=...)`). **`ctx.rng`** is a
   `SeedSequence` of the search's `seed` attribute, if any, until A4's search-level seed.
