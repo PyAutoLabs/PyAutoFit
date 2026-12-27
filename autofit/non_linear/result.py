@@ -125,21 +125,21 @@ class AbstractResult(ABC):
         if self.paths is None:
             return None
 
-        if self.__dict__.get("_paths_model", self.paths) is None:
-            # Made before the paths were given the model of any fit, so there is no
-            # place of its own to go back to.
-            return from_paths()
-
-        if isinstance(self.paths, DatabasePaths):
-            # Without an identifier it was pickled before this was recorded.
-            identifier = self.__dict__.get("_paths_identifier")
-            if identifier is None or identifier == self.paths.identifier:
-                return from_paths()
-            return from_row(identifier)
-
-        cache_files = self._recorded_cache_files
-
         try:
+            if self.__dict__.get("_paths_model", self.paths) is None:
+                # Made before the paths were given the model of any fit, so there is no
+                # place of its own to go back to.
+                return from_paths()
+
+            if isinstance(self.paths, DatabasePaths):
+                # Without an identifier it was pickled before this was recorded.
+                identifier = self.__dict__.get("_paths_identifier")
+                if identifier is None or identifier == self.paths.identifier:
+                    return from_paths()
+                return from_row(identifier)
+
+            cache_files = self._recorded_cache_files
+
             if (
                 not isinstance(cache_files, CacheFiles)
                 or Path(self.paths.output_path) == cache_files.output_path

@@ -288,6 +288,13 @@ def test__database__result_made_by_hand(
     _assert_samples_and_model_agree(result.samples, 1.0)
 
 
+def test__result_of_paths_never_fitted(output_directory):
+    result = af.Result(samples_summary=None, paths=af.DirectoryPaths(name="no_fit"))
+
+    assert result.samples is None
+    assert result.search_internal is None
+
+
 @pytest.mark.parametrize("in_database", [False, True])
 def test__result_made_before_the_fit(session, output_directory, in_database):
     search = af.Drawer(
