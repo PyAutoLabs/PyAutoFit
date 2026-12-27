@@ -56,19 +56,25 @@ class WatchedPool:
         """
         `multiprocessing.Pool.map`, raising a `JobError` if a worker process has died.
         """
-        return self._get(self.pool.map_async(func, iterable, chunksize))
+        return self._get(self.pool.map_async, func, iterable, chunksize)
 
     def starmap(self, func, iterable, chunksize=None):
         """
         `multiprocessing.Pool.starmap`, raising a `JobError` if a worker process has died.
         """
-        return self._get(self.pool.starmap_async(func, iterable, chunksize))
+        return self._get(self.pool.starmap_async, func, iterable, chunksize)
 
-    def _get(self, result):
+    def _get(self, submit, *args):
         """
-        The value of an `AsyncResult`, waiting for it as long as every worker is alive.
+        The value of the `AsyncResult` that `submit(*args)` returns, waiting for it as long as
+        every worker is alive.
         """
+        # The workers are checked before the pool is given the jobs: while it replaces dead
+        # workers it can have none, and then raises a `ZeroDivisionError`.
+        self.pool._check_running()
         self._check_workers_alive()
+
+        result = submit(*args)
         while not result.ready():
             result.wait(WORKER_CHECK_INTERVAL)
             if not result.ready():

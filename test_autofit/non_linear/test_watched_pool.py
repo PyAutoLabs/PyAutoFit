@@ -73,6 +73,8 @@ def _healthy():
         pool.map(raise_timeout, [1])
     pool.close()
     pool.join()
+    with pytest.raises(ValueError, match="not running"):
+        pool.map(slow_square, [1])
     return squares, sums, empty, mp.active_children()
 
 
@@ -153,6 +155,23 @@ def _killed_while_idle():
     return time.monotonic() - start, len(mp.active_children())
 
 
+def _killed_while_idle_and_not_yet_replaced():
+    """
+    The pool has no workers at all for a moment while it replaces them, and cannot take jobs then.
+    """
+    pool = _pool()
+    _kill_idle_workers(pool)
+
+    def map_async(*_):
+        raise ZeroDivisionError("the pool has no workers")
+
+    pool.pool.map_async = map_async
+    start = time.monotonic()
+    with pytest.raises(JobError, match="2 of the pool's 2 worker processes died"):
+        pool.map(slow_square, range(4))
+    return time.monotonic() - start, len(mp.active_children())
+
+
 def _killed_before_a_successful_close():
     pool = _pool()
     _kill_idle_workers(pool)
@@ -177,7 +196,12 @@ def _worker_ignores_sigterm():
 
 @pytest.mark.parametrize(
     "function",
-    [_killed_while_idle, _killed_before_a_successful_close, _worker_ignores_sigterm],
+    [
+        _killed_while_idle,
+        _killed_while_idle_and_not_yet_replaced,
+        _killed_before_a_successful_close,
+        _worker_ignores_sigterm,
+    ],
 )
 def test_the_pool_stops(fresh_interpreter, function):
     seconds, workers = fresh_interpreter(function, timeout=TIMEOUT)
