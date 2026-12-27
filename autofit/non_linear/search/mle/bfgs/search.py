@@ -5,6 +5,7 @@ from typing import Dict, Optional, TYPE_CHECKING
 from autofit import exc
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
+from autofit.non_linear.checkpoint import resume_state_usable
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import POINT
 from autofit.non_linear.analysis import Analysis
@@ -260,6 +261,9 @@ class AbstractBFGS(NonLinearSearch):
         # Resolved once, before any stepping: an unsupported method should fail
         # immediately rather than after the first chunk of iterations.
         bounds = self._bounds_from(model=model)
+
+        # A damaged archive is moved aside, so the search starts fresh.
+        resume_state_usable(ctx.paths, self.checkpointer)
 
         try:
             search_internal = ctx.paths.load_search_internal()

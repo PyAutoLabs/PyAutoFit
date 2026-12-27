@@ -101,11 +101,14 @@ A corrupt file is never silently replaced by a different source of samples:
 - `NonLinearSearch.samples_from` falls back to `samples.csv` (with a WARNING) only for
   `FileNotFoundError` and `NotImplementedError` (A0b's narrowed fallback), so a
   corrupt archive surfaces as an error rather than as silently older samples.
-- On the resume path a search decides. MultiStart treats a corrupt dill as absent and
-  starts a fresh run with a warning (the state is only a resume aid). Dynesty, Nautilus
-  and NSS let their backend's error propagate, because resuming from a damaged
-  checkpoint is not safe and starting over silently would discard the run; deleting
-  the named file restarts the fit.
+- On the resume path, a damaged file is moved aside, never deleted: its
+  `search_internal/` folder is renamed `search_internal.failed_<utc>/`, a warning says so
+  and the search starts fresh (`resume_state_usable`). `FitContext` does this for every
+  search with a resume state, and Zeus and BFGS / LBFGS do it for the archive they continue
+  from. An error that does not show damage (`shows_damage`) is raised and the file left
+  alone, because it may be sound: the operating system could not read it (no permission, a
+  lock held by another process, a network filesystem that did not answer), a package is not
+  installed, or a pickled class has moved.
 
 ## Retention precedence
 

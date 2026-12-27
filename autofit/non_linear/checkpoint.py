@@ -30,10 +30,13 @@ Every strategy offers ``save``, ``load``, ``exists`` and ``finalize`` and declar
 search's ``paths`` on every call, so one class-level instance serves every copy of a
 search (``copy_with_paths``) and is never serialised with it.
 
-A resume state is probed before a search resumes from it (``resume_state_usable``):
-a file that cannot be opened (a truncated HDF5, a poisoned dill) has its whole
-``search_internal/`` folder moved aside to ``search_internal.failed_<utc>/`` and the
-search starts fresh, instead of failing on the same file at every rerun.
+A resume state is probed before a search resumes from it (``resume_state_usable``,
+called by ``FitContext`` for every search with a ``resume_state``, and by Zeus and BFGS
+for the archive they continue from): a damaged file (a truncated HDF5, a poisoned dill)
+has its whole ``search_internal/`` folder moved aside to
+``search_internal.failed_<utc>/`` and the search starts fresh, instead of failing on the
+same file at every rerun. A file that could not be read for another reason, and may be
+sound, is left where it is and the error is raised (``shows_damage``).
 
 Only ``DirectoryPaths`` stores anything. ``NullPaths`` (no output) and
 ``DatabasePaths`` (results live in the database) make ``save`` a no-op and ``load``
@@ -62,7 +65,7 @@ def _directory(paths) -> Optional[Path]:
     if paths is None or not getattr(paths, "stores_search_internal", True):
         return None
     try:
-        directory = paths.search_internal_path
+        directory = getattr(paths, "search_internal_path", None)
     except TypeError:
         return None
     if directory is None:
@@ -153,6 +156,36 @@ def probe_hdf5(path: Path):
         f.visit(lambda name: f[name])
 
 
+def probe_emcee_backend(path: Path):
+    """
+    Raise if emcee cannot continue the chain in the ``HDFBackend`` file at ``path``.
+    Opening the backend reads nothing, so the file is checked as HDF5 and then its last
+    sample is read. A file without samples yet is sound: the search starts afresh in it.
+    """
+    probe_hdf5(path)
+
+    backend = load_emcee_backend(path)
+    if backend.initialized and backend.iteration > 0:
+        backend.get_last_sample()
+
+
+def shows_damage(error: Exception) -> bool:
+    """
+    Whether an error raised by reading a file says that its contents are damaged.
+
+    These do not, and the file may be sound:
+
+    - an ``OSError`` with an ``errno``, which the operating system raised: no permission,
+      a lock held by another process, a network filesystem that did not answer. ``h5py``
+      and ``pickle`` set none for a file whose contents they cannot make sense of;
+    - an ``ImportError`` or ``AttributeError``: a package is not installed, or a pickled
+      class has moved or been renamed.
+    """
+    if isinstance(error, OSError):
+        return error.errno is None
+    return not isinstance(error, (ImportError, AttributeError))
+
+
 def quarantine_search_internal(paths, reason=None) -> Optional[Path]:
     """
     Move the ``search_internal/`` folder of ``paths`` aside to
@@ -188,7 +221,8 @@ def resume_state_usable(paths, resume_state: "Checkpointer") -> bool:
     Whether the search can resume from ``resume_state``: the file exists and passes
     ``resume_state.probe``. A file that fails the probe has its ``search_internal/``
     folder quarantined (``quarantine_search_internal``) and ``False`` is returned, so
-    the caller starts fresh.
+    the caller starts fresh. An error which does not show that the file is damaged is
+    raised, and nothing is moved.
     """
     if resume_state is None or not resume_state.exists(paths):
         return False
@@ -268,12 +302,14 @@ class Checkpointer:
 
     def probe(self, paths) -> Optional[Exception]:
         """
-        Check that this strategy's file can be read back, without raising.
+        Check that this strategy's file can be read back.
 
-        Returns ``None`` when the file is absent or loads, and the exception
-        otherwise. The default probe is a full ``load``: any failure (a truncated
-        or poisoned dill, an unpicklable class) means the file cannot be resumed
-        from. Used by ``resume_state_usable`` before a search resumes.
+        Returns ``None`` when the file is absent or loads, and the exception when it
+        is damaged. The default probe is a full ``load``. Used by
+        ``resume_state_usable`` before a search resumes.
+
+        An error which does not show damage (``shows_damage``) is raised, so that a
+        sound file is not set aside, with a note saying that the file was left alone.
         """
         path = self.path(paths)
         if path is None or not path.is_file():
@@ -281,7 +317,15 @@ class Checkpointer:
         try:
             self._probe(path)
         except Exception as e:
-            return e
+            if shows_damage(e):
+                return e
+            e.add_note(
+                f"The search was about to resume from {path}. This error does not show "
+                f"that the file is damaged, so it was left where it is: rerun once the "
+                f"cause is fixed to resume, or move {path.parent} elsewhere to start the "
+                f"fit from scratch."
+            )
+            raise
         return None
 
     def _probe(self, path: Path):

@@ -27,7 +27,7 @@ from autofit.non_linear.clipper import (
 )
 from autofit.non_linear.scaler import AbstractScaler, ScalerNone
 from autofit.non_linear.initializer import AbstractInitializer
-from autofit.non_linear.checkpoint import DillCheckpointer
+from autofit.non_linear.checkpoint import DillCheckpointer, quarantine_search_internal
 from autofit.non_linear.samples.adapter import RawSamples
 from autofit.non_linear.search import capabilities as cap
 from autofit.non_linear.search.mle.multi_start_gradient.convergence import (
@@ -1044,7 +1044,9 @@ class AbstractMultiStartGradient(NonLinearSearch):
         # same search name, because nothing rewrites the file until a run
         # finishes. ``save_search_internal`` is atomic now, so this is the
         # belt to that braces: it also covers files left by older versions,
-        # killed processes and full disks.
+        # killed processes and full disks. ``FitContext`` has already moved a
+        # file that cannot be read aside; one that is read but holds no state
+        # this search can use is moved aside here, never overwritten.
         except (
             FileNotFoundError,
             TypeError,
@@ -1055,12 +1057,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
         ) as e:
 
             if not isinstance(e, FileNotFoundError):
-                self.logger.warning(
-                    f"Could not restore the previous MultiStartGradient state "
-                    f"({type(e).__name__}: {e}); starting a fresh run. This "
-                    f"usually means an earlier run was interrupted while "
-                    f"writing its output."
-                )
+                quarantine_search_internal(ctx.paths, reason=e)
 
             state = self._fresh_state(
                 model=ctx.model,

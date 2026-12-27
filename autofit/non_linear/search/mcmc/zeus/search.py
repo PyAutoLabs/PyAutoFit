@@ -10,6 +10,7 @@ from autofit import exc
 from autofit.mapper.model_mapper import ModelMapper
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.initializer import Initializer
+from autofit.non_linear.checkpoint import resume_state_usable
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import CHAIN
 from autofit.non_linear.samples.mcmc import SamplesMCMC
@@ -187,6 +188,9 @@ class Zeus(NonLinearSearch):
             )
 
         model = ctx.model
+
+        # A damaged archive is moved aside, so the search starts fresh.
+        resume_state_usable(ctx.paths, self.checkpointer)
 
         try:
             search_internal = ctx.paths.load_search_internal()

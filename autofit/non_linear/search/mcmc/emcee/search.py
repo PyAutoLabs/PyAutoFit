@@ -14,6 +14,7 @@ from autofit.non_linear.checkpoint import (
     EMCEE_FILENAME,
     NativeFileCheckpointer,
     load_emcee_backend,
+    probe_emcee_backend,
 )
 from autofit.non_linear.initializer import Initializer
 from autofit.non_linear.search.abstract_search import NonLinearSearch
@@ -58,7 +59,10 @@ class Emcee(NonLinearSearch):
     # emcee's own HDF backend is both the archive and the resume state; it is kept
     # after completion because the samples cannot be rebuilt without it.
     checkpointer = NativeFileCheckpointer(
-        EMCEE_FILENAME, loader=load_emcee_backend, retain_after_completion=True
+        EMCEE_FILENAME,
+        loader=load_emcee_backend,
+        retain_after_completion=True,
+        probe=probe_emcee_backend,
     )
     resume_state = checkpointer
 
