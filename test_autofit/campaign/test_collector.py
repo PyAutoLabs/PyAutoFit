@@ -4,6 +4,7 @@ missing-seed tasks come out in the right classes, lists and proposals.
 """
 import json
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -456,3 +457,27 @@ def test_results_library_roots_that_are_given_are_kept(tmp_path):
     library = ResultsLibrary.from_campaign(campaign, stages=["vis_lp"], index_dir=tmp_path / "index")
     assert library.roots == [campaign.path("output")]
     assert library.index_dir == tmp_path / "index"
+
+
+def test_results_library_stages_with_the_same_layout_do_not_supersede_each_other(tmp_path):
+    """
+    Two stages with their own roots may name their folders and search alike. The later one's result does not replace
+    the other's; a later result in the same root does.
+    """
+    from autofit.results.library import ResultsLibrary
+
+    root = tmp_path / "project"
+    campaign = _sed_campaign(root, "output_sed")
+    folder = "dr1/Tile000/sed"
+    old, new = root / "output_sed" / folder / "aaaa.zip", root / "output_sed" / folder / "bbbb.zip"
+    other = root / "output" / folder / "cccc.zip"
+    for year, path in ((2020, old), (2021, new), (2022, other)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as f:
+            f.writestr("files/search.json", '{"type": "instance", "arguments": {"name": "sed"}}')
+            f.writestr(zipfile.ZipInfo(".completed", (year, 1, 1, 0, 0, 0)), "")
+
+    library = ResultsLibrary.from_campaign(campaign)
+    library.check()
+    states = {Path(record.output_path).name: record.state for record in library.index().records()}
+    assert states == {"aaaa": "superseded", "bbbb": "completed", "cccc": "completed"}

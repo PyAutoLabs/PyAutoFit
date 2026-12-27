@@ -322,6 +322,9 @@ class ResultsLibrary:
             )
             if kwargs.get("index_dir") is None:
                 kwargs["index_dir"] = campaign_root / INDEX_DIRNAME
+            # Stages with their own roots may lay out and name their results alike; a
+            # result replaces only an earlier one of its own root.
+            kwargs.setdefault("latest_key", ("root", *DEFAULT_LATEST_KEY))
         return cls(expected, roots=roots, **kwargs)
 
     @classmethod
