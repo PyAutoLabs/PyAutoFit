@@ -835,6 +835,19 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         """
         self._for_each_analysis("save_results", paths, result)
 
+    def save_results_combined(self, paths: AbstractPaths, result):
+        """
+        Call ``save_results_combined`` once for the whole fit, on the analysis of the
+        first factor that has one (the lead).
+
+        It gets the fit's own ``paths``, so what it writes describes the fit rather than
+        one dataset, and the lead's own child of ``result``: the hook is written for the
+        result of one analysis, whose samples are of that analysis' model.
+        """
+        for i, factor in self._indexed_analysis_factors():
+            factor.save_results_combined(paths=paths, result=result[i])
+            return
+
     def _factors_grouped_by_visualizer(self, instance):
         """
         ``(factors, instances)`` pairs grouped by each factor's analysis ``Visualizer``

@@ -219,6 +219,51 @@ def test__dataset_identity__written_by_a_fit(output_directory):
     assert len(set(hashes)) == 2
 
 
+# ===== save_results_combined =====
+
+
+class _MarginalizeAnalysis(_Analysis):
+    """
+    `save_results_combined` as PyAutoCTI writes it: one number for the whole fit, marginalized over the samples of
+    the analysis' own model.
+    """
+
+    calls = 0
+
+    def save_results_combined(self, paths, result):
+        type(self).calls += 1
+        samples = result.samples
+        centres = [
+            sample.instance_for_model(model=samples.model).centre for sample in samples.sample_list
+        ]
+        with open(paths._files_path / "combined.json", "w") as f:
+            json.dump({"value": self.value, "centres": centres}, f)
+
+
+@with_config("general", "output", "remove_files", value=False)
+def test__save_results_combined__called_once_on_the_lead_with_its_own_result(
+    output_directory,
+):
+    _MarginalizeAnalysis.calls = 0
+    factors = [_factor(_MarginalizeAnalysis(1.0)), _factor(_MarginalizeAnalysis(2.0))]
+    # The hierarchical factors come first, so the lead's result is not `result[0]`.
+    graph = af.FactorGraphModel(_hierarchical(*factors), *factors)
+
+    result = _fit("combined", graph)
+
+    assert _MarginalizeAnalysis.calls == 1
+    output_path = Path(result.paths.output_path)
+    (path,) = output_path.rglob("combined.json")
+    assert path == output_path / "files/combined.json"
+
+    document = json.loads(path.read_text())
+    assert document["value"] == 1.0
+    assert document["centres"] == [
+        sample.instance_for_model(model=result[2].samples.model).centre
+        for sample in result[2].samples.sample_list
+    ]
+
+
 # ===== output location =====
 
 

@@ -348,6 +348,13 @@ class AnalysisFactor(AbstractModelFactor):
         """
         self.analysis.save_results(paths=paths, result=result)
 
+    def save_results_combined(self, paths: AbstractPaths, result):
+        """
+        Forward ``save_results_combined`` to the wrapped analysis
+        (``Analysis.save_results_combined``).
+        """
+        self.analysis.save_results_combined(paths=paths, result=result)
+
     def log_likelihood_function(self, instance: ModelInstance, shared=None) -> float:
         if shared is None:
             return self.analysis.log_likelihood_function(instance)
