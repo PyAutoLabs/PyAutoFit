@@ -183,7 +183,7 @@ def write_zip_member(
     archive written next to the original (same directory, so the final
     ``os.replace`` is atomic on one filesystem), and the new archive is only swapped
     in once complete. Every other member keeps its name, compression and content, and
-    the zip its permissions; a failure part-way leaves the original zip untouched.
+    the zip its group and permissions; a failure part-way leaves the original zip untouched.
 
     Parameters
     ----------
@@ -229,9 +229,14 @@ def write_zip_member(
                 else:
                     destination.writestr(arcname, data, compress_type=compress_type)
 
-            # Some shared filesystems do not let permissions be changed.
+            # Another member of a project's group may have made the zip. Some shared filesystems do not let the group or
+            # the permissions be changed.
+            status = os.fstat(original.fileno())
+            if hasattr(os, "chown"):
+                with suppress(OSError):
+                    os.chown(tmp, -1, status.st_gid)
             with suppress(OSError):
-                os.chmod(tmp, stat.S_IMODE(os.fstat(original.fileno()).st_mode))
+                os.chmod(tmp, stat.S_IMODE(status.st_mode))
 
         os.replace(tmp, zip_path)
     except BaseException:

@@ -224,3 +224,27 @@ def test__write_zip_member__keeps_the_permissions_of_the_zip(arcname, tmp_path):
         os.umask(umask)
 
     assert zip_path.stat().st_mode & 0o777 == 0o664
+
+
+@pytest.mark.skipif(not hasattr(os, "chown"), reason="Windows has no groups")
+def test__write_zip_member__keeps_the_group_of_the_zip(tmp_path, monkeypatch):
+    """
+    Without it, a zip which others may not read is lost to its owner when another member of the group adds to it.
+    Only root can give a file any group, so the call is recorded, and refused as a shared filesystem may do.
+    """
+    zip_path = tmp_path / "fit.zip"
+    with zipfile.ZipFile(zip_path, "w") as f:
+        f.writestr("old.json", "{}")
+
+    calls = []
+
+    def chown(path, uid, gid):
+        calls.append((uid, gid))
+        raise PermissionError()
+
+    monkeypatch.setattr(util.os, "chown", chown)
+    util.write_zip_member(zip_path, "new.json", data=b"[]")
+
+    assert calls == [(-1, zip_path.stat().st_gid)]
+    with zipfile.ZipFile(zip_path) as f:
+        assert sorted(f.namelist()) == ["new.json", "old.json"]
