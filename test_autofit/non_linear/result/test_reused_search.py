@@ -202,11 +202,99 @@ def test__result_without_output(paths):
     assert result.samples is None
 
 
-def test__database(session):
+class TaggedAnalysis(Analysis):
+    """With a tag, every fit of a reused search has a database row of its own."""
+
+    def __init__(self, tag):
+        super().__init__()
+        self.tag = tag
+
+    def identifier_tag(self):
+        return self.tag
+
+
+def _reuse_with_database(session, analyses):
+    """
+    The results of fits A and B by one search with a session, with nothing in memory.
+    """
     search = af.Drawer(name="reused_database", total_draws=5, session=session)
-    result_a = search.fit(model=_model(1.0), analysis=Analysis())
+    results = [
+        search.fit(model=_model(normalization), analysis=analysis)
+        for normalization, analysis in zip((1.0, 2.0), analyses)
+    ]
+    for result in results:
+        result._samples = None
+        result.release_search_internal()
+    return results
+
+
+def _assert_samples_and_model_agree(samples, normalization):
+    """The samples were sampled with ``normalization``, and their model has it too."""
+    assert samples.max_log_likelihood().normalization == normalization
+    best = max(samples.log_likelihood_list)
+    assert 10.0 * (normalization - 1.0) < best <= 10.0 * normalization
+
+
+def test__database(session, output_directory):
+    result_a, result_b = _reuse_with_database(session, (Analysis(), Analysis()))
+
+    _assert_samples_and_model_agree(result_a.samples, 1.0)
+    assert result_a.search_internal is None
+
+    # The untagged search still has the row of A, whose samples are not said to be of the
+    # model of B.
+    samples = result_b.samples
+    _assert_samples_and_model_agree(samples, samples.max_log_likelihood().normalization)
+
+
+def test__database__a_row_for_each_fit(session, output_directory):
+    result_a, result_b = _reuse_with_database(
+        session, (TaggedAnalysis("a"), TaggedAnalysis("b"))
+    )
+
+    _assert_samples_and_model_agree(result_a.samples, 1.0)
+    _assert_samples_and_model_agree(result_b.samples, 2.0)
+
+    # Without a session only the last row the paths had can be read.
+    restored = pickle.loads(pickle.dumps(result_a))
+    assert restored.samples is None
+
+
+def test__database__model_changed_in_place(session, output_directory):
+    search = af.Drawer(name="reused_in_place", total_draws=5, session=session)
+    model = _model(1.0)
+    result_a = search.fit(model=model, analysis=Analysis())
     result_a._samples = None
 
-    search.fit(model=_model(2.0), analysis=Analysis())
+    model.normalization = 2.0
+    search.fit(model=model, analysis=Analysis())
 
-    assert result_a.samples is None
+    _assert_samples_and_model_agree(result_a.samples, 1.0)
+
+
+def test__database__result_made_by_hand(
+    session, output_directory, tmp_path, monkeypatch
+):
+    search = af.Drawer(name="by_hand", total_draws=5, session=session)
+    fitted = search.fit(model=_model(1.0), analysis=Analysis())
+    result = af.Result(samples_summary=fitted.samples_summary, paths=search.paths)
+    _assert_samples_and_model_agree(result.samples, 1.0)
+
+    # The database is not in the output folder.
+    monkeypatch.setattr(conf.instance, "output_path", str(tmp_path / "elsewhere"))
+    _assert_samples_and_model_agree(result.samples, 1.0)
+
+    search.fit(model=_model(2.0), analysis=Analysis())
+    _assert_samples_and_model_agree(result.samples, 1.0)
+
+
+@pytest.mark.parametrize("in_database", [False, True])
+def test__result_made_before_the_fit(session, output_directory, in_database):
+    search = af.Drawer(
+        name="made_before", total_draws=5, session=session if in_database else None
+    )
+    result = af.Result(samples_summary=None, paths=search.paths)
+
+    search.fit(model=_model(1.0), analysis=Analysis())
+
+    _assert_samples_and_model_agree(result.samples, 1.0)

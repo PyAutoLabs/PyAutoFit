@@ -191,6 +191,9 @@ def test__same_rows_as_an_output_folder_added_to_a_database(
 
     assert scraped.id == fit.id
     assert _identifiers(scraped.children) == _identifiers(fit.children)
+    for child in fit.children:
+        factor = graph.model_factors[int(child.id[-1])]
+        assert child["data"] == pytest.approx(factor.analysis.data)
     assert scraped.instance[1].normalization == pytest.approx(
         result.instance[1].normalization
     )

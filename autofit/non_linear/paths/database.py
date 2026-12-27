@@ -165,9 +165,10 @@ class DatabasePaths(AbstractPaths):
     def holds_prior_fit_in_archive(self) -> bool:
         return False
 
-    def _existing_fit(self) -> Optional["Fit"]:
+    def _existing_fit(self, identifier: Optional[str] = None) -> Optional["Fit"]:
         """
-        The row stored under the current identifier, or ``None`` when there is none.
+        The row stored under ``identifier``, by default the current one, or ``None``
+        when there is none.
 
         A row added to the session but not yet flushed (``session.new``) is found
         first: the query below suppresses autoflush (checking must not write), so
@@ -175,7 +176,7 @@ class DatabasePaths(AbstractPaths):
         """
         from autofit.database.model import Fit
 
-        identifier = self.identifier
+        identifier = identifier or self.identifier
         if self._fit is not None and self._fit.id == identifier:
             return self._fit
         for pending in self.session.new:
@@ -237,11 +238,33 @@ class DatabasePaths(AbstractPaths):
         has. The model stored with them is a copy whose priors have the identifiers of
         the run that wrote it, so the samples of one analysis of a graph could not be
         told apart by the priors of that analysis.
+
+        The row of another fit, which an untagged search used again keeps (see ``fit``),
+        is returned with the model it was sampled with.
         """
-        samples = self.fit.samples
-        if samples is not None and self.model is not None:
+        fit = self.fit
+        samples = fit.samples
+        if (
+            samples is not None
+            and self.model is not None
+            and fit.id == self.identifier
+        ):
             samples.model = self.model
         return samples
+
+    def load_samples_of(self, identifier: str):
+        """
+        The samples of the fit stored under ``identifier``, an earlier fit of this search,
+        with the model stored with them. ``None`` when there are none.
+        """
+        if hasattr(self, "session"):
+            fit = self._existing_fit(identifier)
+        else:
+            # Pickled, so only the row it had is there.
+            fit = self._fit
+            if fit is not None and fit.id != identifier:
+                fit = None
+        return None if fit is None else fit.samples
 
     @conditional_output
     def save_array(self, name, array: np.ndarray):

@@ -18,6 +18,7 @@ from autofit.non_linear.paths.cache_files import (
     FolderCacheFiles,
     cache_files_from,
 )
+from autofit.non_linear.paths.database import DatabasePaths
 from autofit.non_linear.samples import Samples
 from autofit.non_linear.samples.summary import SamplesSummary
 from autofit.text import text_util
@@ -94,8 +95,13 @@ class AbstractResult(ABC):
         self.__dict__["paths"] = paths
         self.__dict__["_cache_files"] = cache_files_from(paths)
         self.__dict__["_paths_model"] = getattr(paths, "model", None)
+        self.__dict__["_paths_identifier"] = (
+            paths.identifier if isinstance(paths, DatabasePaths) else None
+        )
 
-    def _load_from_output(self, from_paths: Callable, from_folder: Callable):
+    def _load_from_output(
+        self, from_paths: Callable, from_folder: Callable, from_row: Callable
+    ):
         """
         Load something from the output of the fit this result is of, or ``None`` when it
         is not there.
@@ -104,15 +110,32 @@ class AbstractResult(ABC):
         while it is still the paths of this fit. After that the folder recorded when the
         result was made is read, so what another fit wrote is never returned.
 
+        A fit written to a database is in the row of its identifier, wherever the output
+        folder is, so for one the identifier is what is recorded and compared.
+
         Parameters
         ----------
         from_paths
             Loads it from ``paths``, called without arguments.
         from_folder
             Loads it from the output folder and the model of the fit.
+        from_row
+            Loads it from the database, called with the identifier of the fit.
         """
         if self.paths is None:
             return None
+
+        if self.__dict__.get("_paths_model", self.paths) is None:
+            # Made before the paths were given the model of any fit, so there is no
+            # place of its own to go back to.
+            return from_paths()
+
+        if isinstance(self.paths, DatabasePaths):
+            # Without an identifier it was pickled before this was recorded.
+            identifier = self.__dict__.get("_paths_identifier")
+            if identifier is None or identifier == self.paths.identifier:
+                return from_paths()
+            return from_row(identifier)
 
         cache_files = self._recorded_cache_files
 
@@ -535,6 +558,7 @@ class Result(AbstractResult):
             from_folder=lambda folder, model: self.paths.load_samples_from(
                 folder, model=model
             ),
+            from_row=lambda identifier: self.paths.load_samples_of(identifier),
         )
 
     @property
@@ -562,6 +586,8 @@ class Result(AbstractResult):
         return self._load_from_output(
             from_paths=lambda: self.paths.load_search_internal(),
             from_folder=lambda folder, _: self.paths.load_search_internal_from(folder),
+            # A database does not store it.
+            from_row=lambda identifier: None,
         )
 
     def release_search_internal(self):
