@@ -1,6 +1,8 @@
 import inspect
 import json
+import logging
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -12,6 +14,8 @@ from typing import Optional, Union
 import numpy as np
 
 from autonerves import conf
+
+logger = logging.getLogger(__name__)
 
 
 class NumpyEncoder(json.JSONEncoder):
@@ -93,6 +97,41 @@ def compress_type_for(file_path) -> int:
     return zipfile.ZIP_DEFLATED
 
 
+LEFTOVER_AGE_S = 24 * 60 * 60
+"""
+How long the temporary file of a zip must have been untouched to count as left over.
+"""
+
+
+def _remove_leftovers(zip_path: Path):
+    """
+    Remove the temporary files (``<zip>.<pid>.tmp``) that writers of ``zip_path`` left
+    because they were killed. Each is as large as the zip. Called by a writer that has
+    just put its own zip in place.
+
+    The pid in the name says nothing, as the writer may run on another machine that
+    shares the disk. A live writer writes all the time, so a file that has not changed
+    for ``LEFTOVER_AGE_S`` has none. The age is measured against the new zip and not the
+    clock of this machine, because the filesystem dates both. A writer suspended for
+    longer than that cannot rename its file when it continues: its write fails and the
+    zip stays as it is.
+    """
+    pattern = re.compile(rf"{re.escape(zip_path.name)}\.\d+\.tmp")
+    try:
+        now = zip_path.stat().st_mtime
+        with os.scandir(zip_path.parent) as entries:
+            leftovers = [
+                entry.path
+                for entry in entries
+                if pattern.fullmatch(entry.name)
+                and now - entry.stat().st_mtime > LEFTOVER_AGE_S
+            ]
+        for path in leftovers:
+            os.unlink(path)
+    except OSError as e:
+        logger.debug(f"Could not remove the leftovers of {zip_path}: {e}")
+
+
 def zip_directory(source_directory, output=None):
     """
     Archive ``source_directory`` into ``output`` (default ``<source>.zip``).
@@ -122,6 +161,7 @@ def zip_directory(source_directory, output=None):
         raise
 
     os.replace(tmp, output)
+    _remove_leftovers(output)
 
 
 def write_zip_member(
@@ -192,6 +232,8 @@ def write_zip_member(
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+    _remove_leftovers(zip_path)
 
 
 def open_(filename, *flags):

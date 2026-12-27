@@ -1,9 +1,13 @@
 import json
+import os
+import time
+import zipfile
 
 import numpy as np
 import pytest
 
 import autofit as af
+from autofit.tools import util
 from autofit.tools.util import open_atomic
 
 
@@ -170,3 +174,35 @@ class TestCorruptOutputDoesNotPoisonTheNextRun:
         """
         assert issubclass(json.JSONDecodeError, ValueError)
         assert not issubclass(json.JSONDecodeError, (TypeError, KeyError))
+
+
+def test__the_temporary_file_of_a_killed_writer_is_removed_by_a_later_one(tmp_path):
+    """
+    A killed writer leaves a file as large as the zip. It is removed once it is a day older than the zip a later
+    writer makes. A younger one may be that of a live writer, here or on another machine.
+    """
+    folder = tmp_path / "output"
+    folder.mkdir()
+    (folder / "a.txt").write_text("a")
+    zip_path = tmp_path / "output.zip"
+
+    def _write_member():
+        util.write_zip_member(zip_path, "cache.bin", data=b"cache")
+
+    for write in (lambda: util.zip_directory(folder), _write_member, _write_member):
+        old, young, other = (
+            tmp_path / f"output.zip.{name}.tmp" for name in ("123", "456", "restore")
+        )
+        another_zip = tmp_path / "another_output.zip.123.tmp"
+        for path in (old, young, other, another_zip):
+            path.write_bytes(b"partial")
+            age = 3600.0 if path == young else 25 * 3600.0
+            os.utime(path, (time.time() - age,) * 2)
+
+        write()
+
+        assert not old.exists()
+        assert young.exists() and other.exists() and another_zip.exists()
+        with zipfile.ZipFile(zip_path) as f:
+            assert f.testzip() is None
+            assert "a.txt" in f.namelist()
