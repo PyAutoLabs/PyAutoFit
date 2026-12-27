@@ -43,7 +43,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Uni
 
 import yaml
 
-from autofit.results.index import DEFAULT_LATEST_KEY, ResultsIndex
+from autofit.results.index import DEFAULT_LATEST_KEY, INDEX_DIRNAME, ResultsIndex
 
 PathLike = Union[str, os.PathLike]
 
@@ -117,6 +117,21 @@ def _products_and_location(value) -> Tuple[Tuple[str, ...], Optional[str]]:
     raise LibraryException(
         f"A search is a list of products or a mapping, not {value!r}."
     )
+
+
+def _outermost_roots(roots: Iterable[Path]) -> List[Path]:
+    """
+    ``roots`` without repeats and without any that is inside another, in order: a root is
+    searched recursively, so a nested one would be indexed twice.
+    """
+    by_path = {}
+    for root in roots:
+        by_path.setdefault(root.resolve(), root)
+    return [
+        root
+        for path, root in by_path.items()
+        if not any(other in path.parents for other in by_path)
+    ]
 
 
 class ResultsLibrary:
@@ -216,7 +231,10 @@ class ResultsLibrary:
         products
             Required products added per stage to its ``success.members``.
         roots
-            Where to index (default: the campaign's ``status_root``).
+            Where to index. By default the campaign's ``status_root`` and the
+            ``status_root`` of every expected stage that has its own, where the stage's
+            success check reads its zips. A root inside another is not listed. The index
+            is then kept in the campaign's ``status_root``, unless ``index_dir`` is given.
         """
         from autofit.campaign.collector import resolve_zip_complete
         from autofit.campaign.spec import Campaign
@@ -296,11 +314,15 @@ class ResultsLibrary:
                 )
 
         kwargs.setdefault("name", str(campaign.name))
-        return cls(
-            expected,
-            roots=roots if roots is not None else campaign.path(campaign.status_root),
-            **kwargs,
-        )
+        if roots is None:
+            campaign_root = campaign.path(campaign.status_root)
+            roots = _outermost_roots(
+                [campaign_root]
+                + [campaign.path(campaign.stage_status_root(name)) for name in stages]
+            )
+            if kwargs.get("index_dir") is None:
+                kwargs["index_dir"] = campaign_root / INDEX_DIRNAME
+        return cls(expected, roots=roots, **kwargs)
 
     @classmethod
     def from_yaml(cls, path: PathLike) -> "ResultsLibrary":
