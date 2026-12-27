@@ -36,6 +36,7 @@ def test__fit_of_a_model_with_an_assertion_finishes(entry, monkeypatch):
         pytest.importorskip(module)
 
     monkeypatch.setenv("PYAUTO_TEST_MODE", "1")
+    monkeypatch.setenv("PYAUTO_SKIP_VISUALIZATION", "1")
     monkeypatch.setitem(conf.instance["general"]["output"], "samples_to_csv", True)
 
     model = af.Collection(
