@@ -7,7 +7,8 @@ import numpy as np
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.optimiser import AbstractFactorOptimiser
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.graphical.laplace import moments, newton
+from autofit.graphical.laplace import gauss_hermite, moments, newton
+from autofit.graphical.laplace.gradient_check import lost_gradient_variable
 from autofit.graphical.mean_field import MeanField, FactorApproximation
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
 from autofit.mapper.variable_operator import VariableData, VariableFullOperator
@@ -15,6 +16,10 @@ from autofit.mapper.variable_operator import VariableData, VariableFullOperator
 FactorApprox = Union[EPMeanField, FactorApproximation, Factor]
 
 logger = logging.getLogger(__name__)
+
+
+#: How often the steps of the mode Hessian are divided by four
+MAX_STEP_REDUCTIONS = 20
 
 
 def make_posdef_hessian(mean_field, variables):
@@ -40,7 +45,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
     A failed optimisation (line-search failure) returns the mean field it was
     handed, unchanged, so that the caller's projection reproduces the previous
-    message exactly.
+    message exactly. So does one that stopped where the factor's finite-difference
+    gradient is zero only because its step was lost to precision, as it is for a
+    likelihood computed in 32-bit (`laplace.gradient_check`): that is a ``FAILURE``,
+    and is logged once for each factor.
 
     ``projection="moments"`` replaces the mode/curvature pair by a moment match
     of the tilted distribution, computed by nested quadrature
@@ -58,7 +66,24 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     ``moment_max_size`` flattened free parameters, or deterministic variables
     takes the mode path unchanged. The default ``"mode"`` is the Laplace
     projection described above.
+
+    ``n_gauss_hermite`` (off by default) refines the mode path: the mean, covariance
+    and evidence of the tilted distribution replace the mode, curvature and Laplace
+    evidence, by an adaptive Gauss–Hermite rule of that many nodes per free
+    parameter started at the Laplace projection (`laplace.gauss_hermite`). 15 nodes
+    suit one parameter and 11 suit two or three. An update makes about 3 to 5 times
+    ``n_gauss_hermite ** n_parameters`` factor calls on top of the Laplace fit. A
+    factor with more than ``gauss_hermite_max_size`` flattened free parameters or
+    with deterministic variables, or for which the rule is not reliable, keeps the
+    Laplace projection, and the status messages say so.
     """
+
+    # Gauss-Hermite refinement of the mode path (`laplace.gauss_hermite`): nodes per
+    # free parameter, or None for the plain Laplace projection. Set on an instance only
+    # when it is on: an `Identifier` reads the instance's settings, and the output
+    # folders of existing fits must keep their names.
+    n_gauss_hermite: Optional[int] = None
+    gauss_hermite_max_size: int = 3
 
     def __init__(
         self,
@@ -86,6 +111,8 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         quadrature_half_width: float = 8.0,
         moment_max_size: int = 4,
         moment_max_outer: int = 2,
+        n_gauss_hermite: Optional[int] = None,
+        gauss_hermite_max_size: int = 3,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -98,6 +125,14 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             raise ValueError(
                 f"projection must be 'mode' or 'moments', got {projection!r}"
             )
+        if n_gauss_hermite is not None:
+            if n_gauss_hermite < gauss_hermite.MIN_NODES:
+                raise ValueError(
+                    f"n_gauss_hermite must be at least {gauss_hermite.MIN_NODES}, "
+                    f"got {n_gauss_hermite!r}"
+                )
+            if hessian != "fd":
+                raise ValueError("n_gauss_hermite needs hessian='fd'")
 
         self.make_hessian = make_hessian
         self.make_det_hessian = make_det_hessian or make_hessian
@@ -137,6 +172,13 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         self.quadrature_half_width = quadrature_half_width
         self.moment_max_size = moment_max_size
         self.moment_max_outer = moment_max_outer
+
+        if n_gauss_hermite is not None:
+            self.n_gauss_hermite = n_gauss_hermite
+            self.gauss_hermite_max_size = gauss_hermite_max_size
+
+        # The ids of the factors already warned about (`_lost_gradient_message`)
+        self._lost_gradient_factors = set()
 
     @property
     def default_kws(self):
@@ -221,6 +263,16 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             }
         )
 
+    @staticmethod
+    def _narrowed_steps(step: np.ndarray, curvature: np.ndarray):
+        """
+        A quarter of each ``step`` that is wider than the width ``curvature`` gives, or
+        ``None`` if there is no such step.
+        """
+        with np.errstate(all="ignore"):
+            too_wide = np.isfinite(curvature) & (step**2 * -curvature > 1)
+        return np.where(too_wide, step / 4, step) if np.any(too_wide) else None
+
     def make_mode_hessian(
         self, state: newton.OptimisationState, mean_field: MeanField
     ) -> Tuple[Optional[VariableFullOperator], str]:
@@ -231,9 +283,16 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         Returns ``(operator, "")`` or ``(None, reason)`` when the Hessian is not
         finite or not negative definite.
         """
-        H, shapes = newton.finite_difference_hessian(
-            state, self.fd_steps(state, mean_field)
-        )
+        step = self.fd_steps(state, mean_field)
+        H, shapes = newton.finite_difference_hessian(state, step)
+        # A step wider than the posterior, as below a very wide cavity, reads the
+        # curvature of the tails and gives a width far too small.
+        for _ in range(MAX_STEP_REDUCTIONS):
+            narrowed = self._narrowed_steps(shapes.flatten(step), np.diag(H))
+            if narrowed is None:
+                break
+            step = shapes.unflatten(narrowed)
+            H, shapes = newton.finite_difference_hessian(state, step)
         if not np.all(np.isfinite(H)):
             return None, "non-finite Hessian at mode (mode on a limit / outside support)"
         try:
@@ -279,6 +338,9 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         shapes = hessian.param_shapes
         x = shapes.flatten(state.parameters)
         step = shapes.flatten(self.fd_steps(state, mean_field))
+        curvature = -shapes.flatten(hessian.diagonal())
+        while (narrowed := self._narrowed_steps(step, curvature)) is not None:
+            step = narrowed
 
         jacobian = np.empty((det_shapes.splits[-1], x.size))
         for i in range(x.size):
@@ -321,6 +383,17 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
         state = self.prepare_state(factor_approx, mean_field, params)
         next_state, status = self.optimise_state(state, **kwargs)
+        lost_gradient = self._lost_gradient_message(
+            factor_approx, next_state, mean_field
+        )
+        if lost_gradient:
+            status = Status(
+                success=False,
+                messages=status.messages + (lost_gradient,),
+                updated=False,
+                flag=StatusFlag.FAILURE,
+                result=status.result,
+            )
         if not status.success:
             # The optimiser did not land anywhere: hand back the mean field
             # unchanged so the projection reproduces the previous message.
@@ -369,7 +442,58 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             )
 
         projection = mean_field.from_opt_state(next_state)
+        if self.n_gauss_hermite is not None:
+            return gauss_hermite.refine_projection(
+                self,
+                factor_approx,
+                mean_field,
+                projection,
+                next_state.parameters,
+                status,
+            )
         return projection, status
+
+    def _lost_gradient_message(
+        self,
+        factor_approx: FactorApprox,
+        state: newton.OptimisationState,
+        mean_field: MeanField,
+    ) -> Optional[str]:
+        """
+        Why the point the optimiser stopped at is no mode, if the finite-difference
+        step of the factor was lost to precision there, or ``None``. Also logged, the
+        first time for each factor.
+        """
+        # `variance` rather than `std`: TransformedMessage exposes only the former
+        variance = MeanField.variance.fget(mean_field)
+        widths = {
+            v: np.sqrt(np.abs(np.asanyarray(variance[v], dtype=float)))
+            for v in state.parameters
+        }
+        variable = lost_gradient_variable(factor_approx, state, widths)
+        if variable is None:
+            return None
+
+        factor = factor_approx.factor
+        message = (
+            f"the finite-difference gradient of factor {factor.name} is exactly zero, "
+            f"but the factor does change with {variable.name}: its step "
+            f"eps={factor.eps:g} is lost in the precision of the likelihood, which "
+            f"probably computes in 32-bit"
+        )
+        if factor.id not in self._lost_gradient_factors:
+            self._lost_gradient_factors.add(factor.id)
+            step = 1e-3 * min(float(np.min(w)) for w in widths.values())
+            logger.warning(
+                "Laplace: %s. Its updates are skipped. Compute the likelihood in "
+                "64-bit (with JAX, enable jax_enable_x64). Failing that, set the "
+                "factor's `eps` to about %.0e and loosen the optimiser's tolerances to "
+                "match, with LaplaceOptimiser(stop_kws=dict(gtol=1e-2, ftol=1e-3, "
+                "xtol=1e-4)).",
+                message,
+                step,
+            )
+        return message
 
     def _moment_projection(
         self,

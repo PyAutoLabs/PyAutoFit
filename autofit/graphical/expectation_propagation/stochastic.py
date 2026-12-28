@@ -36,18 +36,21 @@ class StochasticEPOptimiser(EPOptimiser):
                 messages=messages,
                 updated=status.updated,
                 flag=status.flag,
+                result=status.result,
+                changed=status.changed,
+                held=status.held,
             )
         except (
             ValueError,
             ArithmeticError,
             RuntimeError,
+            exc.FitException,
             exc.InitializerException,
         ) as e:
             logger.exception(e)
             status = Status(
                 success=False,
-                messages=status.messages
-                + (f"Factor: {factor} experienced error {e}",),
+                messages=(f"Factor: {factor} experienced error {e}",),
                 updated=False,
                 flag=StatusFlag.EXCEPTION,
             )
@@ -63,6 +66,7 @@ class StochasticEPOptimiser(EPOptimiser):
         visualise_interval: int = 100,
         output_interval: int = 10,
         inplace=False,
+        max_consecutive_failures: int = 3,
     ) -> EPMeanField:
         """
         Run the optimisation on an approximation of the model.
@@ -84,22 +88,44 @@ class StochasticEPOptimiser(EPOptimiser):
             How steps should we wait before outputting information?
             This includes the model.results file which describes the current mean values
             of each message.
+        max_consecutive_failures
+            How many batches in a row the optimiser of one factor may raise on before
+            the run stops, as in `EPOptimiser.run`. Set to 0 to never stop.
 
         Returns
         -------
         An updated approximation of the model
         """
+        if self.ep_history.residual_tol is not None:
+            raise ValueError(
+                "StochasticEPOptimiser does not support residual_tol: each batch has "
+                "a different fixed point"
+            )
+
         should_log = IntervalCounter(log_interval)
         should_visualise = IntervalCounter(visualise_interval)
         should_output = IntervalCounter(output_interval)
 
-        for batch in batches:
+        self._reset_failures()
+
+        for sweep, batch in enumerate(batches):
+            self.updater.start_sweep(sweep)
             subset_approx = model_approx[batch]
+            all_held = True
 
             for factor, optimiser in self.factor_optimisers.items():
                 subset_approx, status = self.factor_step(
                     factor, subset_approx, optimiser
                 )
+                if self._check_consecutive_failures(
+                    factor,
+                    status,
+                    max_consecutive_failures,
+                    raised=status.flag is StatusFlag.EXCEPTION,
+                ):
+                    break
+
+                all_held = all_held and status.held
 
                 if status and should_log():
                     self._log_factor(factor)
@@ -115,18 +141,22 @@ class StochasticEPOptimiser(EPOptimiser):
                 else:
                     model_approx = model_approx.merge(batch, subset_approx)
 
-                if self.ep_history(model_approx.factor_graph, model_approx):
+                if self.ep_history(
+                    model_approx.factor_graph, model_approx, Status(held=all_held)
+                ):
                     logger.info("Terminating optimisation")
                     break  # callback controls convergence
 
-                if should_visualise():
+                if should_visualise() and self.visualiser:
                     self.visualiser()
                 if should_output():
                     self._output_results(model_approx)
                 continue
             break  # stop iterations
 
-        self.visualiser()
+        if self.visualiser:
+            self.visualiser()
         self._output_results(model_approx)
+        self._warn_stale_factors()
 
         return model_approx

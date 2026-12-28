@@ -43,6 +43,17 @@ class FactorGraph(AbstractNode):
     def copy(self):
         return type(self)(self.factors)
 
+    @cached_property
+    def _variable_factors(self) -> Dict[Variable, List[Factor]]:
+        """
+        The factors that take each variable as an argument, in graph order.
+        """
+        variable_factors = defaultdict(list)
+        for factor in self._factors:
+            for variable in factor.variables:
+                variable_factors[variable].append(factor)
+        return dict(variable_factors)
+
     def related_factors(self, variable: Variable, excluded_factor=None) -> List[Factor]:
         """
         A list of factors which contain the variable.
@@ -62,9 +73,8 @@ class FactorGraph(AbstractNode):
         return sorted(
             {
                 factor
-                for factor in self._factors
-                if variable in factor.variables
-                   and (excluded_factor is None or factor != excluded_factor)
+                for factor in self._variable_factors.get(variable, ())
+                if excluded_factor is None or factor != excluded_factor
             }
         )
 

@@ -377,6 +377,35 @@ def line_search_wolfe2(
     return stepsize, next_state
 
 
+def backtrack_from_invalid(
+    state: OptimisationState, c1=1e-4, max_halvings=40
+) -> Tuple[Optional[float], OptimisationState]:
+    """
+    Halve the step until it lands where the function is finite and has increased.
+
+    The Wolfe searches interpolate between function values, so they fail if a trial
+    step leaves the support of a variable, where the function is ``-inf`` or NaN: the
+    first Newton step often does for a ``UniformPrior``. This is only for that case,
+    and returns no step if the full step is finite.
+    """
+    slope = -state.derphi(0)
+    if not slope > 0 or np.isfinite(state.step(1.0).value):
+        return None, state
+
+    stepsize = 1.0
+    for _ in range(max_halvings):
+        stepsize /= 2
+        next_state = state.step(stepsize)
+        if (
+            np.isfinite(next_state.value)
+            and next_state.value >= state.value + c1 * stepsize * slope
+            and np.isfinite(state.derphi(stepsize))
+        ):
+            return stepsize, next_state
+
+    return None, state
+
+
 def line_search(
     state: OptimisationState, old_state: Optional[FactorValue] = None, **kwargs
 ) -> Tuple[Optional[float], OptimisationState]:
@@ -390,7 +419,7 @@ def line_search(
             warnings.simplefilter("ignore", linesearch.LineSearchWarning)
             stepsize, next_state = line_search_wolfe2(state, old_state, **kwargs)
 
-    # if stepsize is None:
-    #     raise _LineSearchError()
+    if stepsize is None or not np.isfinite(next_state.value):
+        stepsize, next_state = backtrack_from_invalid(state)
 
     return stepsize, next_state

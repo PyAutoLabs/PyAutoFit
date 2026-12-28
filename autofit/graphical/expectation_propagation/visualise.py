@@ -52,6 +52,7 @@ class Visualise:
         self.output_path = output_path
         self.factor_graph = factor_graph
         self._model_written = False
+        self._warned_overlays = set()
 
         os.makedirs(output_path, exist_ok=True)
 
@@ -101,6 +102,10 @@ class Visualise:
         third of a second, which is why it rides `visualise_interval` rather
         than every sweep.
 
+        The overlays of `graph_state.png` are those of the `model_figure_ep_overlays`
+        key, none by default. A name that is not an overlay is left out with a warning.
+        Without a `model_approx` those read from the mean field are left out.
+
         A figure must never kill a fit, so the whole body is guarded exactly as
         `DirectoryPaths._save_model_info`'s is: anything that goes wrong is
         logged and the run carries on.
@@ -109,12 +114,13 @@ class Visualise:
             return
 
         try:
-            from autofit.model_figure.config import model_figure_enabled
+            from autofit.model_figure.config import ep_overlays, model_figure_enabled
             from autofit.non_linear.test_mode import skip_visualization
 
             if not model_figure_enabled() or skip_visualization():
                 return
 
+            from autofit.model_figure.ep.overlays import MEAN_FIELD_OVERLAYS, OVERLAYS
             from autofit.model_figure.ep.plotter import EPPlotter, FILENAMES
 
             if not self._model_written:
@@ -126,6 +132,20 @@ class Visualise:
                 )
                 self._model_written = True
 
+            overlays = []
+            for name in ep_overlays():
+                if name not in OVERLAYS:
+                    # Called after every sweep, so said once.
+                    if str(name) not in self._warned_overlays:
+                        self._warned_overlays.add(str(name))
+                        logger.warning(
+                            f"{name!r} in model_figure_ep_overlays (output.yaml) is not an "
+                            f"overlay and is ignored. The overlays are "
+                            f"{', '.join(OVERLAYS)}."
+                        )
+                elif model_approx is not None or name not in MEAN_FIELD_OVERLAYS:
+                    overlays.append(name)
+
             EPPlotter(
                 self.factor_graph,
                 ep_history=self.ep_history,
@@ -135,6 +155,7 @@ class Visualise:
                 filename=FILENAMES["state"],
                 format="png",
                 kind="state",
+                overlays=tuple(overlays),
             )
         except Exception as e:
             logger.info(f"graph_model.png / graph_state.png not written: {e!r}")

@@ -31,16 +31,19 @@ are enabled:
   ``step, factor, variable, mean, std``
 - ``mean_field_evolution.png`` — per-variable mean ± std vs update.
 """
+from copy import copy
 import csv
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 import numpy as np
 
 from autofit.graphical.expectation_propagation.ep_mean_field import (
     _NONFINITE_EVIDENCE_CAUSES,
+    EPMeanField,
 )
+from autofit.graphical.expectation_propagation.factor_messages import MeanFieldKL
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +87,16 @@ class EPDiagnostics:
         and every variable's (mean, std).
         """
         self.factor_rows: List[dict] = []
-        self.variable_rows: List[dict] = []
         self.scale_variables: Set[str] = set()
-        self._previous_mean_field = None
+        self._previous_approx: Optional[EPMeanField] = None
+        self._mean_field_kl = MeanFieldKL()
+        # Per step, the (position, mean, std) of each variable whose message the
+        # update replaced: every variable at step 0, those of one factor after it.
+        # `variable_rows` spells out the rest, a row per variable at every step.
+        self._variable_names: List[str] = []
+        self._variable_changes: List[List[Tuple[int, float, float]]] = []
+        # The rows themselves, once assigned or no longer expressible as changes.
+        self._explicit_rows: Optional[List[dict]] = None
         self._step = 0
         # {term label: (first step, kind)} for every non-finite term of the
         # log evidence seen during the run (PyAutoFit#1713).
@@ -132,10 +142,10 @@ class EPDiagnostics:
         status
             The update's ``Status``.
         """
-        mean_field = model_approx.mean_field
+        self._record_variables(factor, model_approx)
 
         try:
-            log_evidence = float(model_approx.log_evidence)
+            log_evidence = float(model_approx.tracked_log_evidence)
         except Exception as e:  # diagnostics must never kill the fit
             logger.warning(f"EPDiagnostics: log_evidence failed: {e}")
             log_evidence = float("nan")
@@ -152,9 +162,11 @@ class EPDiagnostics:
             for label, kind in terms.items():
                 self.evidence_nonfinite.setdefault(label, (self._step, kind))
 
-        if self._previous_mean_field is not None:
+        if self._previous_approx is not None:
             try:
-                kl = float(np.sum(mean_field.kl(self._previous_mean_field)))
+                kl = float(
+                    np.sum(self._mean_field_kl(model_approx, self._previous_approx))
+                )
             except Exception as e:
                 logger.warning(f"EPDiagnostics: kl computation failed: {e}")
                 kl = float("nan")
@@ -190,9 +202,43 @@ class EPDiagnostics:
             }
         )
 
-        for variable, message in mean_field.items():
+        # A copy, which shares the messages: a callback may change the approximation
+        # in place, and this has to stay the version of this step.
+        self._previous_approx = copy(model_approx)
+        self._step += 1
+
+    def _record_variables(self, factor, model_approx) -> None:
+        """
+        Record every variable's mean and std after an update of ``factor``.
+        """
+        messages = model_approx._factor_mean_field
+        previous = self._previous_approx
+        variables = messages.layout.variables
+
+        if (
+            self._explicit_rows is None
+            and len(self._variable_changes) == self._step
+            and messages.layout.is_complete
+            and (
+                previous is None
+                or messages.layout.has_variables_of(previous._factor_mean_field.layout)
+            )
+        ):
+            marginals = messages.marginals
+            if previous is None:
+                self._variable_names = [variable.name for variable in variables]
+                changed = range(len(variables))
+            else:
+                changed = marginals.diff(previous._factor_mean_field.marginals)
+            self._variable_changes.append(
+                [(i, *_scalar_mean_std(marginals[i])) for i in changed]
+            )
+            return
+
+        rows = self._explicit_rows = self.variable_rows
+        for variable, message in model_approx.mean_field.items():
             mean, std = _scalar_mean_std(message)
-            self.variable_rows.append(
+            rows.append(
                 {
                     "step": self._step,
                     "factor": factor.name,
@@ -202,8 +248,57 @@ class EPDiagnostics:
                 }
             )
 
-        self._previous_mean_field = mean_field
-        self._step += 1
+    def _iter_variable_rows(self) -> Iterator[dict]:
+        """
+        One row per variable per update, in order.
+        """
+        if self._explicit_rows is not None:
+            yield from self._explicit_rows
+            return
+        state: List[Optional[Tuple[float, float]]] = [None] * len(self._variable_names)
+        for step, changes in enumerate(self._variable_changes):
+            for i, mean, std in changes:
+                state[i] = mean, std
+            factor_name = self.factor_rows[step]["factor"]
+            for name, (mean, std) in zip(self._variable_names, state):
+                yield {
+                    "step": step,
+                    "factor": factor_name,
+                    "variable": name,
+                    "mean": mean,
+                    "std": std,
+                }
+
+    @property
+    def variable_rows(self) -> List[dict]:
+        """
+        One row per variable per update: ``step, factor, variable, mean, std``.
+        """
+        if self._explicit_rows is not None:
+            return self._explicit_rows
+        return list(self._iter_variable_rows())
+
+    @variable_rows.setter
+    def variable_rows(self, rows: List[dict]):
+        self._explicit_rows = rows
+
+    @property
+    def variable_updates(self) -> Dict[str, List[Tuple[int, float, float]]]:
+        """
+        ``variable_history`` without the steps at which a variable's message was not
+        replaced, which repeat the row before. Falls back to ``variable_history`` for
+        variables that share a name, whose rows alternate.
+        """
+        names = self._variable_names
+        if self._explicit_rows is not None or len(set(names)) != len(names):
+            return self.variable_history
+        history: Dict[str, List[Tuple[int, float, float]]] = {
+            name: [] for name in names
+        }
+        for step, changes in enumerate(self._variable_changes):
+            for i, mean, std in changes:
+                history[names[i]].append((step, mean, std))
+        return history
 
     @property
     def variable_history(self) -> Dict[str, List[Tuple[int, float, float]]]:
@@ -212,7 +307,7 @@ class EPDiagnostics:
         (step, mean, std) tuples in update order.
         """
         history: Dict[str, List[Tuple[int, float, float]]] = {}
-        for row in self.variable_rows:
+        for row in self._iter_variable_rows():
             history.setdefault(row["variable"], []).append(
                 (row["step"], row["mean"], row["std"])
             )
@@ -228,14 +323,16 @@ class EPDiagnostics:
         output_path.mkdir(parents=True, exist_ok=True)
 
         for filename, rows in (
-            ("ep_history.csv", self.factor_rows),
-            ("mean_field_history.csv", self.variable_rows),
+            ("ep_history.csv", iter(self.factor_rows)),
+            ("mean_field_history.csv", self._iter_variable_rows()),
         ):
-            if not rows:
+            first = next(rows, None)
+            if first is None:
                 continue
             with open(output_path / filename, "w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                writer = csv.DictWriter(f, fieldnames=list(first.keys()))
                 writer.writeheader()
+                writer.writerow(first)
                 writer.writerows(rows)
 
     def plot(self, output_path: Path) -> None:
@@ -243,12 +340,11 @@ class EPDiagnostics:
         Write ``mean_field_evolution.png``: each variable's mean with a
         ± std band against factor-update number.
         """
-        if not self.variable_rows:
+        history = self.variable_history
+        if not history:
             return
 
         import matplotlib.pyplot as plt
-
-        history = self.variable_history
 
         fig, ax = plt.subplots(figsize=(10, 6))
         for name, rows in history.items():
@@ -421,7 +517,8 @@ def check_sigma_collapse(
     warnings_list = []
     scale_variables = getattr(diagnostics, "scale_variables", set())
 
-    for name, rows in diagnostics.variable_history.items():
+    # Steps that repeat a variable's row change none of the tests below.
+    for name, rows in diagnostics.variable_updates.items():
         stds = np.array([std for _, _, std in rows], dtype=float)
         means = np.array([mean for _, mean, _ in rows], dtype=float)
         if len(stds) == 0:

@@ -59,6 +59,9 @@ def ep_identity_from(factors: List[Factor], optimisers: Dict, updater) -> List[s
                 model.path_priors_tuples, key=lambda item: tuple(map(str, item[0]))
             )
             identity.extend(f"prior_{number_of(prior)}" for _, prior in paths)
+            if model.gathered_assertions():
+                # Earlier versions ignored them, so their results must not be reloaded.
+                identity.append("assertions_enforced")
         identity.extend(Identifier(optimisers[factor]).hash_list)
 
     for factor in sorted(prior_factors, key=lambda factor: number_of(factor.prior)):

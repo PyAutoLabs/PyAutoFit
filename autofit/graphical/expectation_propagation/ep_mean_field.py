@@ -7,10 +7,11 @@ import numpy as np
 from autonerves import cached_property
 from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.factor_graphs.graph import FactorGraph
-from autofit.graphical.mean_field import MeanField, FactorApproximation
+from autofit.graphical.mean_field import MeanField, FactorApproximation, is_message
 from autofit.graphical.utils import Status
 from autofit.mapper.variable import Variable, Plate, VariableData
 from autofit.messages.abstract import AbstractMessage
+from .factor_messages import FactorMessages
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +79,29 @@ class EPMeanField(FactorGraph):
             self, factor_graph: FactorGraph, factor_mean_field: Dict[Factor, MeanField]
     ):
         self._factor_graph = factor_graph
+        self._adopt_graph(factor_graph)
+
+        # Versions made by an update share their messages and the index of them.
+        if not isinstance(factor_mean_field, FactorMessages):
+            factor_mean_field = FactorMessages(factor_mean_field, self.all_variables)
         self._factor_mean_field = factor_mean_field
 
-        super().__init__(self.factor_graph.factors)
+    def _adopt_graph(self, factor_graph: FactorGraph):
+        """
+        Take the structure of the graph being approximated, rather than work it out
+        again from its factors for every version of the approximation.
+        """
+        for name in (
+            "_name",
+            "_factors",
+            "_factor_all_variables",
+            "_call_sequence",
+            "_plates",
+            "_kwargs",
+            "_factor_out",
+        ):
+            setattr(self, name, getattr(factor_graph, name))
+        self.id = next(self._id)
 
     @property 
     def parameters(self):
@@ -156,10 +177,20 @@ class EPMeanField(FactorGraph):
             new_dist: MeanField,
             index: Optional[Dict[Plate, List[int]]] = None, 
     ):
+        """
+        Replace a factor's mean field in this object, or the plates of it at `index`.
+
+        The latter writes into the messages themselves, which any version made from
+        this one by an update of another factor shares.
+        """
         if index:
-            self._factor_mean_field[factor][index] = new_dist
-        else:
-            self._factor_mean_field[factor] = new_dist
+            factor_dist = self._factor_mean_field[factor]
+            factor_dist[index] = new_dist
+            factor_dist.__dict__.pop("fixed_values", None)
+            new_dist = factor_dist
+
+        self._factor_mean_field = self._factor_mean_field.replaced(factor, new_dist)
+        self.__dict__.pop("fixed_values", None)
 
     @property
     def name(self):
@@ -171,6 +202,10 @@ class EPMeanField(FactorGraph):
             k: v for mf in self._factor_mean_field.values() 
             for k, v in mf.fixed_values.items()
         }
+
+    @property
+    def all_variables(self):
+        return self.factor_graph.all_variables
 
     @property
     def variables(self):
@@ -225,20 +260,24 @@ class EPMeanField(FactorGraph):
         An object comprising distributions with a specific distribution excluding
         that factor
         """
-        factor_mean_field = self._factor_mean_field.copy()
-        factor_dist = factor_mean_field.pop(factor)
-        cavity_dist = MeanField({
-            v: 1.0
-            for v in factor_dist.all_variables
-        }).prod(
-            *factor_mean_field.values(),
-        )
-
+        factor_dist = self._factor_mean_field[factor]
+        cavity_dist = self._cavity_dist(factor, factor_dist)
         model_dist = factor_dist.prod(cavity_dist, default=factor)
 
         return FactorApproximation(factor, cavity_dist, factor_dist, model_dist)
 
     get_factor_approx = factor_approximation
+
+    def _cavity_dist(self, factor: Factor, factor_dist: MeanField) -> MeanField:
+        """
+        The product of every other factor's messages on the variables of `factor`,
+        without those variables on which no other factor has a message.
+        """
+        products = (
+            (v, self._factor_mean_field.product(v, excluded=factor))
+            for v in factor_dist.all_variables
+        )
+        return MeanField({v: m for v, m in products if is_message(m)})
 
     def project_mean_field(
         self,
@@ -246,6 +285,7 @@ class EPMeanField(FactorGraph):
         factor_approx: FactorApproximation,
         delta: float = 1.0,
         status: Status = Status(),
+        invalid_projection: str = "revert",
     ) -> Tuple["EPMeanField", Status]:
 
         new_factor_dist, status = new_dist.update_factor_mean_field(
@@ -253,13 +293,13 @@ class EPMeanField(FactorGraph):
             factor_approx.factor_dist,
             delta=delta,
             status=status,
+            invalid_projection=invalid_projection,
         )
-        factor_mean_field = self.factor_mean_field
-        factor_mean_field[factor_approx.factor] = new_factor_dist
-
         new_approx = type(self)(
-            factor_graph=self._factor_graph, 
-            factor_mean_field=factor_mean_field,
+            factor_graph=self._factor_graph,
+            factor_mean_field=self._factor_mean_field.replaced(
+                factor_approx.factor, new_factor_dist
+            ),
         )
         return new_approx, status
 
@@ -269,12 +309,11 @@ class EPMeanField(FactorGraph):
             status: Optional[Status] = None,
     ) -> Tuple["EPMeanField", Status]:
         """ """
-        factor_mean_field = self.factor_mean_field
-        factor_mean_field[projection.factor] = projection.factor_dist
-
         new_approx = type(self)(
-            factor_graph=self._factor_graph, 
-            factor_mean_field=factor_mean_field
+            factor_graph=self._factor_graph,
+            factor_mean_field=self._factor_mean_field.replaced(
+                projection.factor, projection.factor_dist
+            ),
         )
         return new_approx, status
 
@@ -282,9 +321,10 @@ class EPMeanField(FactorGraph):
 
     @property
     def mean_field(self) -> MeanField:
-        return MeanField({v: 1.0 for v in self.all_variables}).prod(
-            *self._factor_mean_field.values()
+        products = (
+            (v, self._factor_mean_field.product(v)) for v in self.all_variables
         )
+        return MeanField({v: m for v, m in products if is_message(m)})
 
     model_dist = mean_field
 
@@ -435,6 +475,20 @@ class EPMeanField(FactorGraph):
         with np.errstate(invalid="ignore", over="ignore"):
             return sum(factor_log_norm.values()) + sum(variable_evidence.values())
 
+    @property
+    def tracked_log_evidence(self):
+        """
+        ``log_evidence``, brought up to date from the version of this approximation it
+        was last computed for: O(degree) message operations per update of an EP run.
+
+        The two are equal unless a message was changed in place other than by
+        ``update_factor_mean_field``, or the ``log_norm`` of a mean field it already
+        holds was set, which only ``log_evidence`` sees. Not safe to read from several
+        threads at a time.
+        """
+        log_evidence = self._factor_mean_field.log_evidence
+        return self.log_evidence if log_evidence is None else log_evidence
+
     def _warn_nonfinite(self, nonfinite: Dict) -> None:
         """
         Log the non-finite evidence terms once per distinct set of terms.
@@ -574,6 +628,7 @@ class EPMeanFieldSubset(EPMeanField):
         factor_approx: FactorApproximation,
         delta: float = 1.0,
         status: Status = Status(),
+        invalid_projection: str = "revert",
     ) -> Tuple["EPMeanField", Status]:
 
         factor_mean_field = self.factor_mean_field
@@ -597,6 +652,8 @@ class EPMeanFieldSubset(EPMeanField):
                 factor_approx.factor_dist * subset_cavity_dist,
                 delta=delta,
                 status=status,
+                invalid_projection=invalid_projection,
+                kept_dist=subset_cavity_dist,
             )
         else:
             new_factor_dist, status = new_model_dist.update_factor_mean_field(
@@ -604,6 +661,7 @@ class EPMeanFieldSubset(EPMeanField):
                 factor_approx.factor_dist,
                 delta=delta,
                 status=status,
+                invalid_projection=invalid_projection,
             )
             factor_mean_field[factor_approx.factor] = new_factor_dist  * subset_cavity_dist
             
@@ -641,14 +699,8 @@ class EPMeanFieldSubset(EPMeanField):
         """
         factor = self._factor_subset_factor.get(factor, factor)
 
-        factor_mean_field = self._factor_mean_field.copy()
-
-        factor_dist = factor_mean_field.pop(factor)
-        cavity_dist = dict(
-            MeanField({v: 1.0 for v in factor_dist.all_variables}).prod(
-                *factor_mean_field.values()
-            )
-        )
+        factor_dist = self._factor_mean_field[factor]
+        cavity_dist = dict(self._cavity_dist(factor, factor_dist))
         model_dist = factor_dist.prod(cavity_dist)
 
         factor_dist = dict(factor_dist)

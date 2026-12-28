@@ -210,6 +210,9 @@ class ResultsFormatter(DeclarativeGraphFormatter):
             An approximation of the model at the point of output
         """
         self.model_approx = model_approx
+        # `EPMeanField.mean_field` is a property that multiplies every message in the
+        # graph, so it is read once here and not once per variable.
+        self._mean_field = model_approx.mean_field
         super().__init__(graph)
 
     def variable_formatter(
@@ -220,9 +223,7 @@ class ResultsFormatter(DeclarativeGraphFormatter):
         Returns the mean value for the message corresponding to the
         variable
         """
-        return self.model_approx.mean_field[
-            variable
-        ].mean
+        return self._mean_field[variable].mean
 
 
 class DeclarativeFactorGraph(FactorGraph):

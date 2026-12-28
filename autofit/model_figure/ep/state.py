@@ -39,13 +39,12 @@ stronger claim wins; a factor that reverted a variable on its last projection
 is not reported as converged, because that rejection is precisely what the
 diagnostic figure exists to show.
 
-Not in scope
-------------
+Not here
+--------
 
-Posterior values -- mean, std, precision, KL sparklines -- are a separate
-overlay (the epic's prompt items 4-6) and are deliberately absent here.
-``model_approx`` is accepted by :meth:`EPState.from_history` so that the
-signature does not have to change when they arrive, and is ignored.
+The numbers of the run -- mean, std, precision, KL divergences -- are the opt-in overlays of
+:mod:`~autofit.model_figure.ep.overlays`. ``model_approx`` is accepted by
+:meth:`EPState.from_history` and ignored.
 """
 
 import logging
@@ -190,8 +189,7 @@ class EPState:
             missing (a collapsed ``PriorFactor`` stub stands for a group and
             has no single history) is reported ``absent``.
         model_approx
-            Accepted and ignored. Posterior values are a later overlay; see
-            the module docstring.
+            Accepted and ignored: see the module docstring.
         """
         del model_approx
 

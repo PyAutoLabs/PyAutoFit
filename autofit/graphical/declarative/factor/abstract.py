@@ -67,9 +67,8 @@ class AbstractModelFactor(FactorKW, AbstractDeclarativeFactor, ABC):
         A string containing the name of this factor with the names and
         values of each associated variable in the mean field.
         """
-        arguments = {
-            prior: model_approx.mean_field[prior] for prior in self.prior_model.priors
-        }
+        mean_field = model_approx.mean_field
+        arguments = {prior: mean_field[prior] for prior in self.prior_model.priors}
         updated_model = self.prior_model.gaussian_prior_model_for_arguments(arguments)
 
         formatter = TextFormatter()

@@ -46,7 +46,13 @@ The approximation is fully factorised over both factors and variables
 - `MeanField` (`mean_field.py`) is one factor's `{Variable → message}`
   dictionary, i.e. one `qₐ`.
 - `EPMeanField` (`expectation_propagation/ep_mean_field.py`) is the full
-  `{Factor → MeanField}` map, i.e. `q(x)`.
+  `{Factor → MeanField}` map, i.e. `q(x)`. Every update makes a new one; it
+  shares the messages of all other factors, and the index from each variable
+  to the factors with a message on it, with the one before
+  (`FactorMessages`, `expectation_propagation/factor_messages.py`). Factors
+  are looked up by equality, never by identity: the declarative `graph`
+  rebuilds its `PriorFactor`s. No version is modified by an update, as
+  `EPHistory` holds them all.
 
 Because messages are exponential-family, products and quotients are
 sums and differences of natural parameters
@@ -77,8 +83,10 @@ Everything except factor `a`:
 
     q^{\a}(x) = ∏_{b ≠ a} q_b(x)          η_cav,i = Σ_{b≠a} η_{bi}   (5)
 
-The code builds this as `MeanField({v: 1.0}).prod(*other_factor_fields)`
-and packages `(factor, cavity_dist, factor_dist, model_dist)` into a
+The code multiplies, for each variable of `a`, the messages of the other
+factors that have one on it, in factor order, so it costs the degree of
+those variables and not the size of the graph. It packages
+`(factor, cavity_dist, factor_dist, model_dist)` into a
 `FactorApproximation` (`mean_field.py`), where
 `model_dist = factor_dist × cavity_dist` is the current full
 approximation restricted to factor `a`'s variables.
@@ -164,12 +172,43 @@ tilted distribution is then *fitted* by the factor's optimiser:
   a node carrying more than 1e-10 of the mass is a `BAD_PROJECTION`, an
   inner search that does not converge at such a node a `FAILURE`; both
   return the mean field unchanged.
+- **Gauss–Hermite refinement** (`LaplaceOptimiser(n_gauss_hermite=15)`,
+  `graphical/laplace/gauss_hermite.py`, PyAutoFit#1823): the tilted moments
+  of Eq. (8) for a general factor with few parameters, started at the
+  Laplace path's result. A tensor rule of `n_gauss_hermite` nodes per
+  parameter is placed on a Gaussian `N(m, C)` in the base coordinates `u`,
+
+      Ẑₐ ≈ Σ_k w_k p̂(u_k) / N(u_k | m, C),   u_k = m + L z_k,  L Lᵀ = C   (6b)
+
+  where `p̂ = fₐ q^{\a}` is unnormalised. The tilted mean and covariance under
+  the rule give the next `N(m, C)`, until they agree (at most 12 passes). As
+  for Eq. (6a) there is no Jacobian. The projection goes through
+  `MeanField.from_weighted_nodes` and carries `log_norm = log Ẑₐ`. The rule is
+  then checked against one with a node fewer per parameter on a Gaussian 1.4
+  times as wide, and against a fine grid along each principal axis through the
+  mean, which finds a narrow peak between the nodes. If they differ by more than 0.05 std in the mean, 10 % in the
+  covariance or 0.05 in `log Ẑₐ` (heavy tails, edges, several modes), if more
+  than 1e-6 of the mass lies beyond a truncation limit, or if the factor
+  cannot be evaluated at a node, the Laplace projection is kept and the status
+  messages say why. A second mode goes unnoticed if it is much narrower than a
+  tenth of the cavity or, with more than one parameter, away from the axes.
+  Not applied to a factor with more than `gauss_hermite_max_size` (3)
+  flattened free parameters or with deterministic variables, nor when the
+  Laplace path itself fails: a tilted density without an interior mode needs
+  `projection="moments"`. It costs about 3 to 5 times `n^d` factor calls per
+  update, and `21 n d` more for the grids. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
+  15 nodes bring the error in the mean from 0.32 std to below 0.001.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
   itself a message of the same family as the cavity
   (`Factor.has_exact_projection`), the tilted distribution is conjugate
   and the update is the closed-form natural-parameter sum — no sampler.
-  `EPOptimiser.from_meanfield` auto-selects this path.
+  A factor of any other form can supply its own closed form, see *The
+  contract of an exact factor* below. `EPOptimiser.from_meanfield`
+  auto-selects this path for every factor that claims it;
+  `EPOptimiser(...)`, and so `FactorGraphModel.optimise`, selects it only
+  for a `PriorFactor` and takes `factor_optimisers={factor: ExactFactorFit()}`
+  for any other.
   A `PriorFactor` takes this path under every `EPOptimiser` unless an
   optimiser is given for it explicitly: its site message is the prior's own,
   and its `Ẑₐ` is the integral of prior times cavity. A numerical fit is not
@@ -177,6 +216,75 @@ tilted distribution is then *fitted* by the factor's optimiser:
   physical space the prior's density multiplies a cavity density that already
   carries the transform's Jacobian, and the prior's message is lost
   (PyAutoFit#1861).
+
+**The contract of an exact factor.** `Factor(f, *variables)` reads three
+optional methods from the callable `f` (`AbstractFactor._set_factor`). Each is
+given one message per argument of `f`, in order, then one per deterministic
+variable (`factor_out`):
+
+- `has_exact_projection(*messages) -> bool`: whether the closed form holds for
+  messages of these families. `EPOptimiser.from_meanfield` asks it once, with
+  the factor's starting messages.
+- `calc_exact_projection(*cavity) -> tuple`: the **model** distribution, one
+  message per argument: the tilted distribution of Eq. (6) projected by its
+  moments, Eq. (8). The factor sets the evidence: the sum of `log_norm` over
+  the returned messages (and over the elements of each) must be `log Ẑₐ`, so a
+  joint factor of several variables puts it on one of them.
+  `AbstractFactor.calc_exact_projection` moves the sum onto
+  `MeanField.log_norm`, where §5 reads it. A factor that leaves every
+  `log_norm` at 0 is fitted correctly but the evidence of the graph lacks its
+  term.
+- `calc_exact_update(*cavity) -> tuple`: the **factor's own** normalised
+  messages, which `ExactFactorFit` multiplies into the cavity. It needs no
+  `log_norm`: the evidence is the integral of the messages times the cavity. It
+  is for a factor that is a message; it is preferred when both are defined.
+
+A variable that no other factor constrains reaches both `calc_` methods as a
+message of zero precision (`zeros_like`), and counts as a flat density of 1 in
+`Ẑₐ`. `PriorFactor` and `ProbitModel`
+(`test_autofit/graphical/regression/test_exact.py`) are examples.
+
+**Factors with exact projections** (`graphical/factors/`, exported from
+`autofit.graphical`):
+
+- `LinearGaussianFactor(x, y, sigma, A, b)`: `y ~ N(A x + b, sigma²)`, with
+  `y` data or a variable and `x` one variable or several. Exact when every
+  cavity message is a `NormalMessage`. With `v = 0` for data, and `m`, `V` the
+  cavity's means and (diagonal) variances,
+
+      P    = V_x⁻¹ + Aᵀ diag(σ² + v_y)⁻¹ A
+      E[x] = m_x + P⁻¹ Aᵀ diag(σ² + v_y)⁻¹ (m_y − A m_x − b)
+      E[y] = g (A E[x] + b) + (1 − g) m_y,       g = v_y / (σ² + v_y)
+      Var[y] = g σ² + g² diag(A P⁻¹ Aᵀ)
+      log Ẑₐ = log N( m_y ; A m_x + b, diag(σ² + v_y) + A V_x Aᵀ )
+
+  A `y` that no other factor constrains (`v_y = ∞`) is a prediction: `x` keeps
+  its cavity and `log Ẑₐ = 0`. An `x` that neither this factor nor a prior
+  determines is an error. `P⁻¹` is full, and `Var[y]` is taken over all of it; it is cut to its
+  diagonal only in the messages returned for `x`. Two factors that share two
+  or more elements of `x` therefore lose their correlation: the means EP
+  converges to are still exact, the variances are not. `log Ẑₐ` includes the
+  constant `−Σ log(σ √2π)` unless `normalised=False`. `sigma` cannot be a
+  variable: a scatter to be fitted is a `HierarchicalFactor`. With any other
+  cavity the factor has an analytic gradient and is fitted numerically.
+- `TruncatedNormalFactor(x, mean, sigma, lower_limit, upper_limit)`: limits on
+  a variable whose messages are Normal. Exact for a `NormalMessage` cavity:
+  the tilted distribution is a truncated normal, and its mean, variance and
+  mass (`truncated_normal_moments`) give the projected message and `log Ẑₐ`.
+- `PoissonCountFactor(rate, counts, exposure)`: `k ~ Poisson(λ E)`. Exact for a
+  `GammaMessage` cavity `(α, β)`, whose posterior is `(α + Σk, β + ΣE)`, with
+
+      log Ẑₐ = Σ (k log E − log k!) + A(α + Σk, β + ΣE) − A(α, β),
+      A(α, β) = log Γ(α) − α log β
+
+- `BinomialFactor(probability, successes, trials)`: `k ~ Binomial(n, p)`, a
+  Bernoulli factor for `n = 1`. Exact for a `BetaMessage` cavity `(α, β)`,
+  whose posterior is `(α + Σk, β + Σ(n − k))`, with
+
+      log Ẑₐ = Σ log C(n, k) + log B(α + Σk, β + Σ(n − k)) − log B(α, β)
+
+  A `GammaMessage` or `BetaMessage` variable has no prior class in the
+  declarative layer, so both are for graphs built from `Factor`s.
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
@@ -187,6 +295,19 @@ and the EP run hangs to the wall clock rather than failing (RAL job 342351_0,
 27 hours). Factor searches are therefore built with `number_of_cores=1`, and
 parallelism comes from a vectorised JAX likelihood — `Analysis(use_jax=True)`,
 which puts Nautilus on `fit_x1_cpu` with `vectorized=True` and no pool at all.
+
+**One compile per factor, not per sweep.** The JAX likelihood of an
+`AnalysisFactor` is compiled in the factor's first search and reused by its
+later ones (`autofit/non_linear/compile_cache.py`). The cavity distribution is
+not part of a log likelihood, so this holds for searches whose objective is
+one (the nested samplers). A log posterior has the cavity compiled into it, so
+MCMC searches and minimizers compile at every step, as do factors that are
+handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
+the factor's analysis, or the constants, classes or assertions of its model,
+have changed, and at every step if the analysis holds something whose state
+cannot be read (a lock, an object of a compiled extension). A changed module
+global or class attribute is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to
+compile at every step. The compiled code of every factor stays in memory with the factor.
 
 ### 3.3 Projection (moment matching) — `AbstractMessage.project`
 
@@ -223,7 +344,8 @@ has `log_norm` 0 and the projection carries `log_norm = log Ẑₐ`
 matched `(E, Var)` as its *parent* mean and variance
 (`invert_sufficient_statistics`), so its own truncated moments differ
 from the matched ones when the mass is near a limit; exact inversion of
-truncated moments is out of scope.
+truncated moments is out of scope. The moments of the truncated message
+itself are `TruncatedNormalMessage.truncated_moments()`.
 
 ### 3.4 Factor update with damping — `MeanField.update_factor_mean_field`
 
@@ -236,7 +358,8 @@ equivalently, an exponential moving average on natural parameters:
     ηₐ ← (1 − δ) ηₐ + δ ( η_{q*} − η_cav )                            (11)
 
 `δ` is supplied by an `ApproxUpdater` (`optimiser.py`): `SimplerUpdater`
-(one fixed value), `FactorUpdater` (per factor), or `DynamicUpdater`
+(one fixed value), `FactorUpdater` (per factor), `ScheduledUpdater` (per
+sweep), or `DynamicUpdater`
 (per variable, `δᵢ ∝ min_count / count(i)` — variables shared by more
 factors update more slowly). `δ` may therefore be a scalar or a
 per-variable `MeanField` of scalars.
@@ -247,6 +370,14 @@ The declarative API accepts this policy explicitly:
         optimiser,
         updater=af.SimplerUpdater(delta=0.5),
     )
+
+`ScheduledUpdater` sets `δ` by the sweep, from a sequence or a function of the
+sweep's index: `af.ScheduledUpdater([0.3, 0.6, 1.0])`. The optimiser calls
+`ApproxUpdater.start_sweep(sweep)` at the start of every sweep, from 0 in each
+run, which an updater of your own may override; one that only defines `delta`
+needs no change. In a `StochasticEPOptimiser` a sweep is one batch.
+A `δ` of 0 holds a factor's message. A run does not take such an update for
+convergence.
 
 `updater=None` is the default and preserves the existing undamped
 `SimplerUpdater(delta=1.0)` behaviour. Damping is problem-dependent rather
@@ -261,10 +392,32 @@ subtraction of natural parameters is not closed in the family),
 previous message per-parameter (`update_invalid`) and flags
 `StatusFlag.BAD_PROJECTION`.
 
+The updater's `invalid_projection` replaces the invalid parameters instead
+(PyAutoFit#1823), e.g. `af.SimplerUpdater(invalid_projection="flat")`:
+
+- `"revert"` (default): the previous message, as above.
+- `"flat"`: a message that carries no information, `(q^{\a})^ε` with
+  `ε = 1e-12` (`FLAT_PRECISION`). The factor then says nothing about the
+  variable, and its posterior is the cavity. `ε` is not zero because a Normal
+  message of zero precision has an infinite log-partition, which would make
+  the evidence NaN; with this one `log sₐ` and `Zᵢ` stay finite and their
+  large terms cancel. The flat message is not damped by `δ`. A family that
+  cannot represent it reverts, and the status says so.
+- `"damp"`: Eq. (10) with `δ` halved for those parameters until they are
+  valid, at most 10 times (`MAX_DELTA_HALVINGS`), after which they revert.
+
+Every mode flags the update `BAD_PROJECTION` with `success=False`, so a
+replaced projection cannot end the run as converged, and the status messages
+name each variable and what became of it. A replaced parameter counts as
+changed: it is not in `reverted_variables` or a **STALE FACTORS** line, as its
+message is not the one it started with. A factor that is flat in every sweep
+is therefore seen only in its `BAD_PROJECTION` flags. A mode other than the
+default is part of the output folder's identifier.
+
 **Failed factor update**: a factor's own optimiser may *raise* rather
 than return — most commonly `InitializerException`, when EP has driven
 the factor to a state where every drawn start point has the same figure
-of merit. `factor_step` catches this, degrades to the factor's previous
+of merit, or where the cavity contradicts the assertions of its model. `factor_step` catches this, degrades to the factor's previous
 message, and flags `StatusFlag.EXCEPTION`, so one bad factor costs one
 sweep's update rather than the whole graph fit. This is distinct from a
 *returned* `StatusFlag.FAILURE` (e.g. the Laplace optimiser's "line
@@ -295,6 +448,25 @@ is named stale instead of passing silently. A skipped update does not
 count towards `max_consecutive_failures` (only raises do), but a factor
 that is skipped on every sweep never updates, and the **STALE FACTORS**
 warning covers that case too.
+
+**A gradient lost to 32-bit precision**: a `Factor` differentiates itself by
+forward differences with a step of `eps = 1e-8`, which a 32-bit likelihood
+cannot resolve: every difference is exactly zero, and the start point passes
+for the mode. When the factor's own gradient is exactly zero where the
+optimiser stopped, `LaplaceOptimiser` therefore evaluates the factor at
+larger steps (`laplace/gradient_check.py`; the dtype alone does not tell,
+as a likelihood may return a Python float). If they show a slope that moves
+the mode by more than 0.1 of its width, the update is skipped as a `FAILURE`
+and one warning for the factor names the remedy: compute in 64-bit, or raise
+the factor's `eps` together with the optimiser's tolerances. A larger `eps`
+alone is not enough, because the forward difference is then biased and the
+line search fails near the mode. The slope has to show on both sides of the
+point, so a mode at a kink or at the edge of a flat region stays `NO_CHANGE`,
+as a smooth one does. A gradient that really is zero costs up to about 20 more
+factor calls per parameter in each update.
+Not checked: a factor with its own gradient or with deterministic variables,
+a gradient lost in only some of the parameters, and the moments path
+(PyAutoFit#1823).
 
 The result is still returned in that state — a partly-failed graph may
 still hold converged messages worth having — but never quietly. If
@@ -371,7 +543,13 @@ check for this section:
 
 ## 4. Convergence — `EPHistory` (`expectation_propagation/history.py`)
 
-After each factor update the history records the new `EPMeanField`.
+After each factor update the history records the new `EPMeanField`. The
+marginals, the evidence and the KL divergences of the history and of
+`EPDiagnostics` are brought up to date from the variables the update touched
+(`FactorMessages`, `MeanFieldKL`), and are equal to the last bit to those of
+the whole graph. A variable shared by `n` factors still costs `n` message
+products per update of any of them.
+
 Termination when either:
 
     KL( q_t ‖ q_{t−1} ) = Σᵢ KL( q_t(xᵢ) ‖ q_{t−1}(xᵢ) ) < kl_tol     (12)
@@ -380,11 +558,31 @@ Termination when either:
 default `kl_tol = 1e-1`), or the log-evidence change drops below
 `evidence_tol`, or a user callback fires.
 
-**KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`. (As of
-the 2026-07 audit, `NormalMessage` and `TruncatedNormalMessage` satisfy
-this; `GammaMessage` and `BetaMessage` compute the reverse direction,
-and `TruncatedNormalMessage` uses the untruncated formula — tracked in
-issue #1332, findings F2/F6.)
+Eq. (12) is a sum over the graph, is read off the update of one factor, and
+shrinks with the damping: with a small `δ` it is met far from the fixed point.
+`EPHistory(kl_tol=None, residual_tol=1e-4)` instead ends a run after a whole
+sweep whose largest *undamped* residual,
+
+    max_{a,i} KL( q*ₐ(xᵢ) ‖ q(xᵢ) ) ,                                (12a)
+
+is below `residual_tol`, where `q*ₐ` is the fit of factor `a`'s tilted
+distribution and `q` the global mean field it was fitted against; the two are
+equal at a fixed point of EP. It never ends a run in the first sweep, nor
+after a sweep in which an update failed or was rejected.
+`EPHistory.sweep_residuals` lists the residual of each sweep, which factor and
+variable it is from, and the updates that were not made. A stochastic factor
+search has a residual of the order of its noise, which the tolerance has to
+allow for. The residual is the size of one step, not the distance to the fixed
+point: on a loopy graph with strong links, where each sweep moves the messages
+little, `1e-4` can stop a run many posterior widths away. Check that a much
+smaller tolerance gives the same result.
+
+**KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`, for every
+message family. `TruncatedNormalMessage.kl` is the KL of the truncated
+densities, not of the Gaussians they are cut from. (Findings F2 and F6 of
+issue #1332, both fixed.) It holds far outside the limits too, with an absolute
+error of about 1e-6 for a `mean` 1e5 `sigma` away that grows as the distance
+squared.
 
 ## 5. Evidence — `EPMeanField.log_evidence`
 
@@ -469,18 +667,19 @@ re-verify (see the seam tests in
 |---|---|---|
 | `FactorGraphModel(*factors)` | `FactorGraph` = the product Eq. (1) | one graph; `mean_field_approximation()` builds the `EPMeanField` |
 | `AnalysisFactor(prior_model, analysis, optimiser)` | one `Factor` whose value is `analysis.log_likelihood_function` on the instance built from its variables | carries its own tilted-fit optimiser (§3.2) |
-| each free `Prior` | one graph `Variable` **and** one `PriorFactor` | priors are ordinary factors (§1); `PriorFactor` currently wraps the message's bound `factor` method, which strips the exact-update hooks — the conjugate update of §3.2 is *not* auto-selected declaratively (tracked: #1337 / plan #1338 WP1) |
+| each free `Prior` | one graph `Variable` **and** one `PriorFactor` | priors are ordinary factors (§1); a `PriorFactor` is updated in closed form (§3.2) unless `factor_optimisers` names an optimiser for it |
 | the *same prior object* assigned to several models | one shared `Variable` connecting those factors | this is how information flows between datasets |
 | `optimise(..., updater=...)` | `EPOptimiser(updater=...)` | the supplied update policy survives lowering unchanged; omitting it preserves the undamped `delta=1.0` default |
 | compound prior (`prior_a * x + prior_b`, `mapper/prior/arithmetic/`) | **no graph variable** — the arithmetic is evaluated at instance-creation inside every factor that references it; only its component priors are variables | the relation is enforced *exactly* inside each tilted fit (no extra approximation — cf. §6); consequently the compound quantity has no message, no marginal, no evidence contribution of its own. (A `model.<property>` sugar for building these was deliberately reverted in `be6411755`.) |
 | `HierarchicalFactor` | one `Factor` per drawn variable (plus the distribution's parameter variables) | deliberate dimensionality choice |
+| — (no declarative expression) | a `Factor` with an exact projection (§3.2), such as those of `graphical/factors/` | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
 | — (no declarative expression) | `Factor(..., factor_out=v)` graph-level deterministic variables (§6.1) | **not reachable** from the declarative layer, by design as of the 2026-07 review (Phase 5, #1336): it trades the exact in-factor relation for a factorised q(v) with messages |
 
 Contract for contributors: a new statistical capability lands in the
 inner layer **together with** its row in this table — either a
 declarative expression, or an explicit "not exposed" entry with the
-reason. Capabilities that exist below but are silently absent above
-(the `PriorFactor` exact-hooks row) are the seam's known failure mode.
+reason. Capabilities that exist below but are silently absent above are
+the seam's known failure mode.
 
 ## 8. Reading
 
