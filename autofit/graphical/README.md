@@ -235,6 +235,20 @@ message of zero precision (`zeros_like`), and counts as a flat density of 1 in
   a variable whose messages are Normal. Exact for a `NormalMessage` cavity:
   the tilted distribution is a truncated normal, and its mean, variance and
   mass (`truncated_normal_moments`) give the projected message and `log Ẑₐ`.
+- `PoissonCountFactor(rate, counts, exposure)`: `k ~ Poisson(λ E)`. Exact for a
+  `GammaMessage` cavity `(α, β)`, whose posterior is `(α + Σk, β + ΣE)`, with
+
+      log Ẑₐ = Σ (k log E − log k!) + A(α + Σk, β + ΣE) − A(α, β),
+      A(α, β) = log Γ(α) − α log β
+
+- `BinomialFactor(probability, successes, trials)`: `k ~ Binomial(n, p)`, a
+  Bernoulli factor for `n = 1`. Exact for a `BetaMessage` cavity `(α, β)`,
+  whose posterior is `(α + Σk, β + Σ(n − k))`, with
+
+      log Ẑₐ = Σ log C(n, k) + log B(α + Σk, β + Σ(n − k)) − log B(α, β)
+
+  A `GammaMessage` or `BetaMessage` variable has no prior class in the
+  declarative layer, so both are for graphs built from `Factor`s.
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
