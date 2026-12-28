@@ -490,7 +490,8 @@ still the message it started with — the hierarchical-scatter case of
 §3.5 — so `run` names each such (factor, variable) pair in the same
 **STALE FACTORS** block. `ep_history.csv` carries the raw signal as a
 `reverted_variables` column, one semicolon-separated list of the
-variables each update did not move.
+variables each update did not move. Its `seconds` column is the time each
+update took, without the diagnostics and output.
 
 ### 3.5 Caveat — a hierarchical *scatter* cannot be projected by its mode
 
