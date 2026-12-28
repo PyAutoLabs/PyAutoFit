@@ -440,8 +440,9 @@ class AbstractFactor(AbstractNode, ABC):
         A string containing the name of this factor with the names and
         values of each associated variable in the mean field.
         """
+        mean_field = model_approx.mean_field
         string = "\n".join(
-            f"{variable} = {model_approx.mean_field[variable].mean}"
+            f"{variable} = {mean_field[variable].mean}"
             for variable in self.variables
         )
         return f"{self.name}\n\n{string}"

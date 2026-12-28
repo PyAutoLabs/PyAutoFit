@@ -101,8 +101,9 @@ class EPResult:
                 for factor in self.declarative_factor.model_factors
             }
         )
+        mean_field = self.updated_ep_mean_field.mean_field
         arguments = {
-            prior: prior.with_message(self.updated_ep_mean_field.mean_field[prior])
+            prior: prior.with_message(mean_field[prior])
             for prior in collection.priors
         }
 
