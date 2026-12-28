@@ -260,7 +260,10 @@ def test__read_preserved__unreadable_zip_counts_as_absent(tmp_path):
 @pytest.mark.parametrize("error", [NotImplementedError, RuntimeError])
 def test__read_preserved__damaged_zip_directory_counts_as_absent(tmp_path, error):
     """
-    One wrong byte of the zip's directory can name an unsupported compression method, or mark a member as encrypted.
+    A wrong byte can name an unsupported compression method, or mark a member as encrypted.
+
+    The byte is wrong in the zip's directory and in the member's own header: from Python 3.14
+    a compression method which differs between the two is a ``BadZipFile``.
     """
     paths = af.DirectoryPaths(name="read_preserved_damaged", path_prefix=str(tmp_path))
     cache_file = Path(paths.output_path) / "files" / "cache.bin"
@@ -271,10 +274,12 @@ def test__read_preserved__damaged_zip_directory_counts_as_absent(tmp_path, error
 
     data = bytearray(zip_path.read_bytes())
     entry = data.index(b"PK\x01\x02")
+    header = data.index(b"PK\x03\x04")
     if error is NotImplementedError:
-        data[entry + 10] = 99  # the compression method
+        data[entry + 10] = data[header + 8] = 99  # the compression method
     else:
         data[entry + 8] |= 1  # the flags: encrypted
+        data[header + 6] |= 1
     zip_path.write_bytes(bytes(data))
 
     with pytest.raises(error):
