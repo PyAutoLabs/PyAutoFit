@@ -14,13 +14,15 @@ import pytest
 
 import autofit as af
 from autonerves import conf
+from autofit.aggregator import Aggregator
 from autofit.non_linear.checkpoint import (
     quarantine_search_internal,
     resume_state_usable,
 )
 from autofit.non_linear.paths import abstract as paths_abstract
-from autofit.non_linear.paths.abstract import zip_is_complete
+from autofit.non_linear.paths.abstract import NOT_RECORDED, zip_is_complete
 from autofit.non_linear.timer import Timer
+from autofit.results.classify import classify
 from autofit.tools.util import zip_directory
 
 CONFIG_PATH = Path(__file__).parents[2] / "config"
@@ -111,6 +113,101 @@ def test__zip_directory__killed_mid_zip_leaves_the_previous_zip_whole(tmp_path):
 
 
 # --- restore / is_complete / open_result -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["directory_only", "method", "encrypted", "content", "empty_name", "undecodable_name"],
+)
+def test__damaged_member__is_an_unreadable_zip_for_every_reader(tmp_path, damage):
+    """
+    A few wrong bytes leave a zip which fails when it is opened or when a member is read: with a
+    ``NotImplementedError``, a ``RuntimeError``, a ``zlib.error`` or a ``ValueError`` instead of a ``BadZipFile``.
+    """
+    name = "files/model.json"
+    paths = af.DirectoryPaths(name="damaged_member", path_prefix=str(tmp_path))
+    zip_path = Path(paths._zip_path)
+    zip_path.parent.mkdir(parents=True)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr(name, '{"a": 1}' * 200)
+        f.writestr(".completed", "")
+
+    data = bytearray(zip_path.read_bytes())
+    entry = data.index(b"PK\x01\x02")
+    if damage == "directory_only":
+        data[entry + 10] = 99
+    elif damage == "method":
+        data[entry + 10] = data[8] = 99
+    elif damage == "encrypted":
+        data[entry + 8] |= 1
+        data[6] |= 1
+    elif damage == "empty_name":
+        start = entry + zipfile.sizeCentralDir
+        data[start : start + len(name)] = bytes(len(name))
+    elif damage == "undecodable_name":
+        data[entry + 9] |= 0x08
+        data[entry + zipfile.sizeCentralDir] = 0xFF
+    else:
+        start = zipfile.sizeFileHeader + len(name)
+        data[start : start + 6] = b"\xff" * 6
+    zip_path.write_bytes(bytes(data))
+
+    assert classify(paths.output_path, root=tmp_path).state == "corrupt_zip"
+    assert paths.recorded_analysis_tag_in_archive() is NOT_RECORDED
+    assert paths.open_result() is None
+
+    aggregator = Aggregator.from_directory(tmp_path)
+    assert [Path(path) for path, _ in aggregator.errors] == [zip_path]
+
+    paths.restore()
+    assert not zip_path.exists()
+    assert len(list(zip_path.parent.glob(f"{zip_path.name}.corrupt_*"))) == 1
+
+
+def test__restore__names_the_error_when_it_has_no_message(tmp_path, monkeypatch, caplog):
+    paths = _paths(tmp_path, "no_message", remove_files=True)
+    _completed_output(paths)
+    paths.zip_remove()
+
+    def truncated(self, path=None):
+        raise EOFError
+
+    monkeypatch.setattr(zipfile.ZipFile, "extractall", truncated)
+    with caplog.at_level("WARNING", logger=paths_abstract.__name__):
+        paths.restore()
+
+    assert "could not be read (EOFError: )" in caplog.text
+
+
+def test__restore__a_name_this_machine_cannot_write_is_not_a_damaged_zip(
+    tmp_path, monkeypatch
+):
+    paths = _paths(tmp_path, "encoding", remove_files=True)
+    _completed_output(paths)
+    paths.zip_remove()
+
+    def extractall(self, path=None):
+        "\xe9".encode("ascii")
+
+    monkeypatch.setattr(zipfile.ZipFile, "extractall", extractall)
+    with pytest.raises(UnicodeEncodeError):
+        paths.restore()
+
+    assert Path(paths._zip_path).exists()
+
+
+def test__preserve_in_zip__a_file_no_zip_can_hold_is_not_a_damaged_zip(tmp_path):
+    paths = _paths(tmp_path, "old_file", remove_files=False)
+    _completed_output(paths)
+    paths.zip_remove()
+
+    file_path = Path(paths._files_path) / "cache.json"
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text("{}")
+    os.utime(file_path, (0, 0))
+
+    with pytest.raises(ValueError, match="before 1980"):
+        paths.preserve_in_zip(file_path)
 
 
 def test__restore__corrupt_zip_is_quarantined_and_not_complete(tmp_path):

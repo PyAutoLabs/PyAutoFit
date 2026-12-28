@@ -6,6 +6,7 @@ which segfaulted >= 16-worker Nautilus fits on RAL (PyAutoArray#654).
 """
 import logging
 import pickle
+from queue import Queue
 
 import numpy as np
 import pytest
@@ -137,10 +138,14 @@ def test__sneaky_pool_prepares_the_fitness_before_starting_processes(monkeypatch
 
     class StubProcess:
         def __init__(self, *args, **kwargs):
-            pass
+            # The pool puts its stop command here when it is garbage collected.
+            self.job_queue = Queue()
 
         def start(self):
             events.append("start")
+
+        def join(self, timeout=None):
+            pass
 
     monkeypatch.setattr(sneaky_module, "SneakyProcess", StubProcess)
 

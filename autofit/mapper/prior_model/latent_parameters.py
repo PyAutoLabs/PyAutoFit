@@ -204,18 +204,23 @@ def _flat_fixed_values(owner) -> Dict[str, float]:
     parameter name, a fixed tuple ``centre=(0.0, 0.0)`` as ``centre_0``,
     ``centre_1``, so a conversion can take a constant such as a multipole's order.
     """
+    from autofit.mapper.prior.abstract import Prior
+
     values = {}
     for name, value in vars(owner).items():
         if name.startswith("_") or name in ("cls", "id"):
             continue
+        # ``float`` of a prior is its median, which is not a fixed value.
         if isinstance(value, tuple):
             for i, item in enumerate(value):
+                if isinstance(item, Prior):
+                    continue
                 try:
                     values[f"{name}_{i}"] = float(item)
                 except (TypeError, ValueError):
                     pass
             continue
-        if isinstance(value, bool):
+        if isinstance(value, (bool, Prior)):
             continue
         try:
             values[name] = float(value)

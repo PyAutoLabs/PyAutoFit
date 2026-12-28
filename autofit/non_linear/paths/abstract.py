@@ -4,7 +4,6 @@ import os
 import json
 import re
 import shutil
-import struct
 import zipfile
 import zlib
 from abc import ABC, abstractmethod
@@ -30,6 +29,7 @@ from autofit.non_linear.samples.summary import SamplesSummary
 
 from autofit.text import text_util
 from autofit.tools.util import (
+    DAMAGED_ZIP_ERRORS,
     open_,
     write_zip_member,
     zip_directory,
@@ -105,7 +105,7 @@ def zip_is_complete(zip_path) -> bool:
     try:
         with zipfile.ZipFile(zip_path, "r") as f:
             complete = ".completed" in f.namelist() and f.testzip() is None
-    except (zipfile.BadZipFile, OSError):
+    except (OSError, *DAMAGED_ZIP_ERRORS):
         complete = False
 
     _zip_complete_cache[zip_path] = (key, complete)
@@ -269,7 +269,7 @@ class AbstractPaths(ABC):
                     data = f.read(f"files/{ANALYSIS_TAG_FILE}.json")
                 except KeyError:
                     return NOT_RECORDED
-        except (zipfile.BadZipFile, OSError):
+        except (OSError, *DAMAGED_ZIP_ERRORS):
             return NOT_RECORDED
         return json.loads(data)["analysis_tag"]
 
@@ -629,6 +629,10 @@ class AbstractPaths(ABC):
         file_path = Path(file_path)
         arcname = file_path.relative_to(self.output_path).as_posix()
 
+        # Raises for a file that no zip can hold (its date is before 1980), which would
+        # be taken for a damaged zip below.
+        zipfile.ZipInfo.from_file(file_path, arcname)
+
         try:
             with zipfile.ZipFile(self._zip_path, "r") as f:
                 try:
@@ -640,14 +644,10 @@ class AbstractPaths(ABC):
                 # Never an append: a reader, a second writer or a crash would meet a zip
                 # without its directory, or one that lost its other members.
                 write_zip_member(self._zip_path, arcname, file_path=file_path)
-        except (
-            zipfile.BadZipFile,
-            zlib.error,
-            struct.error,
-            NotImplementedError,
-            RuntimeError,
-        ) as e:
-            logger.warning(f"Could not add {file_path} to {self._zip_path}: {e}")
+        except DAMAGED_ZIP_ERRORS as e:
+            logger.warning(
+                f"Could not add {file_path} to {self._zip_path}: {type(e).__name__}: {e}"
+            )
             return
 
         if self.remove_files:
@@ -698,7 +698,7 @@ class AbstractPaths(ABC):
           and the output path is keyed by this search's identifier. Readers that
           do not own the result use ``open_result``, which writes nothing.
 
-        A zip that cannot be read (``BadZipFile``, e.g. truncated by a crash
+        A zip that cannot be read (``DAMAGED_ZIP_ERRORS``, e.g. truncated by a crash
         before archives were written atomically) is renamed to
         ``<hash>.zip.corrupt_<utc>`` and logged, and the search continues as not
         complete, so one corrupt archive no longer fails every rerun.
@@ -713,7 +713,10 @@ class AbstractPaths(ABC):
         if not (output_path / ".completed").exists():
             try:
                 self._extract_zip(zip_path=zip_path, output_path=output_path)
-            except zipfile.BadZipFile as e:
+            except UnicodeEncodeError:
+                # This machine cannot write a member's name; the zip is not damaged.
+                raise
+            except DAMAGED_ZIP_ERRORS as e:
                 self._quarantine_zip(zip_path=zip_path, error=e)
                 return
             except FileNotFoundError:
@@ -792,8 +795,8 @@ class AbstractPaths(ABC):
             return
 
         logger.warning(
-            f"The result zip {zip_path} could not be read ({error}). It has been moved "
-            f"to {corrupt} and the search will run as not complete."
+            f"The result zip {zip_path} could not be read "
+            f"({type(error).__name__}: {error}). It has been moved to {corrupt} and the search will run as not complete."
         )
 
     def open_result(self):

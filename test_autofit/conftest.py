@@ -22,6 +22,15 @@ if sys.platform == "darwin":
 
 directory = Path(__file__).parent
 
+# Where ``call_in_fresh_interpreter`` starts its interpreters. The fork server is itself a freshly
+# started interpreter, which imports this module (and so ``autofit``) and ``dynesty`` once for all the
+# tests that use it, and does nothing else: it never starts JAX, whatever this pytest process has done.
+if "forkserver" in multiprocessing.get_all_start_methods():
+    FRESH_INTERPRETER = multiprocessing.get_context("forkserver")
+    FRESH_INTERPRETER.set_forkserver_preload(["test_autofit.conftest", "dynesty.dynesty"])
+else:
+    FRESH_INTERPRETER = multiprocessing.get_context("spawn")
+
 
 def _output_directory() -> Path:
     """
@@ -66,8 +75,12 @@ def one_detected_core(monkeypatch):
     monkeypatch.setattr(autonerves.environment, "detect_cores", lambda: 1)
 
 
-def _report_call(queue, function):
+def _report_call(queue, function, environment):
     import traceback
+
+    # The fork server keeps the environment it was started with.
+    os.environ.clear()
+    os.environ.update(environment)
 
     if hasattr(os, "setsid"):
         # Lead a process group of its own, so a hung child can be stopped together with any
@@ -106,18 +119,19 @@ def _stop(process):
 
 def call_in_fresh_interpreter(function, timeout=120):
     """
-    Return ``function()`` run in a freshly spawned interpreter, re-raising its failure here.
+    Return ``function()`` run in a fresh interpreter, re-raising its failure here.
 
     For tests whose subject must fork (the library's ``SneakyPool`` and ``Process`` job pool
     are fork-based by design), the fork has to happen somewhere JAX has not started: by the
     time such a test runs, this pytest process usually has JAX threads, and a forked child can
-    inherit a lock one of them holds and block forever (PyAutoLabs/PyAutoFit#1828). The spawned
-    child imports ``autofit`` without starting JAX, and uses the test config like
+    inherit a lock one of them holds and block forever (PyAutoLabs/PyAutoFit#1828). The
+    child has imported ``autofit`` without starting JAX, and uses the test config like
     ``set_config_path``. ``function`` must be module-level, and its return value picklable.
     """
-    context = multiprocessing.get_context("spawn")
-    queue = context.Queue()
-    process = context.Process(target=_report_call, args=(queue, function))
+    queue = FRESH_INTERPRETER.Queue()
+    process = FRESH_INTERPRETER.Process(
+        target=_report_call, args=(queue, function, dict(os.environ))
+    )
     process.start()
 
     deadline = time.monotonic() + timeout

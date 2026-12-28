@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import textwrap
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,12 @@ from autofit.export.site import slug
 from autofit.results import ResultsIndex
 from autofit.tools.util import write_zip_member
 
-from test_autofit.results.tree import write_folder, write_status, write_zip
+from test_autofit.results.tree import (
+    make_name_undecodable,
+    write_folder,
+    write_status,
+    write_zip,
+)
 
 ALLOWED = {"model.results", "samples_summary.json", "status.json", "index.html"}
 
@@ -705,3 +711,50 @@ def test_grid_search_builds_one_stage_page(results_root, tmp_path):
     stage_page = (dist / "objects" / "obj_g" / f"{slug(grid)}.html").read_text()
     for cell in cells:
         assert f"../../results/{_id_of(dist, cell)}/index.html" in stage_page
+
+
+def test_a_damaged_member_is_left_out_of_the_site(results_root, tmp_path, caplog):
+    """
+    An index made without ``verify`` holds a zip with a damaged member as completed, so the
+    site is the first to read it.
+    """
+    output_path = write_zip(results_root, prefix="obj_a", name="stage_1", seed=1)
+    zip_path = Path(f"{output_path}.zip")
+    write_zip_member(
+        zip_path,
+        "model.results",
+        data=b"result " * 300,
+        compress_type=zipfile.ZIP_DEFLATED,
+    )
+    with zipfile.ZipFile(zip_path) as f:
+        start = f.getinfo("model.results").header_offset
+    start += zipfile.sizeFileHeader + len("model.results")
+    data = bytearray(zip_path.read_bytes())
+    data[start : start + 6] = b"\xff" * 6
+    zip_path.write_bytes(bytes(data))
+
+    index_dir = tmp_path / "index"
+    ResultsIndex(results_root, index_dir=index_dir, verify=False).update()
+    dist = tmp_path / "site"
+    site(index_dir, dist, title="Damaged")
+
+    result = dist / "results" / _id_of(dist, output_path)
+    assert (result / "image" / "fit.png").read_bytes() == b"\x89PNG"
+    assert (result / "samples_summary.json").exists()
+    assert not (result / "model.results").exists()
+    assert "cannot read model.results" in caplog.text
+    assert "error: Error -3" in caplog.text
+
+
+def test_a_zip_damaged_after_it_was_indexed_does_not_stop_the_site(
+    results_root, tmp_path, caplog
+):
+    output_path = write_zip(results_root, prefix="obj_a", name="stage_1", seed=1)
+    index_dir = _index(results_root, tmp_path)
+    make_name_undecodable(f"{output_path}.zip")
+
+    dist = tmp_path / "site"
+    site(index_dir, dist, title="Damaged")
+
+    assert _id_of(dist, output_path)
+    assert "cannot list" in caplog.text and "UnicodeDecodeError" in caplog.text

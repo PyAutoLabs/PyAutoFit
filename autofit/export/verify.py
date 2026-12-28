@@ -17,12 +17,12 @@ import csv
 import fnmatch
 import json
 import zipfile
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Sequence
 
 from autofit.export.package import MANIFEST, PACKAGE_JSON, SUMS, csv_records, sha256
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
 
 @dataclass
@@ -123,7 +123,7 @@ def verify(dist, allow_empty: Sequence[str] = (".completed", "*/.completed")) ->
                         problems.append(f"{name}: {info.filename} is empty")
                     if info.filename.endswith(".csv"):
                         problems += _check_csv(archive, info, name, csv_rows, report)
-        except (zipfile.BadZipFile, OSError, zlib.error, EOFError, RuntimeError) as exception:
+        except (OSError, *DAMAGED_ZIP_ERRORS) as exception:
             problems.append(f"{name}: unreadable zip: {type(exception).__name__}: {exception}")
 
     for path in sorted(dist.glob("*.zip")):
