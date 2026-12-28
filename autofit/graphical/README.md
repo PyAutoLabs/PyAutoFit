@@ -299,9 +299,13 @@ which puts Nautilus on `fit_x1_cpu` with `vectorized=True` and no pool at all.
 **One compile per factor, not per sweep.** The JAX likelihood of an
 `AnalysisFactor` is compiled in the factor's first search and reused by its
 later ones (`autofit/non_linear/compile_cache.py`). The cavity distribution is
-not part of a log likelihood, so this holds for searches whose objective is
-one (the nested samplers). A log posterior has the cavity compiled into it, so
-MCMC searches and minimizers compile at every step, as do factors that are
+not part of a log likelihood. A log posterior (Emcee, Zeus) is made of the reused
+log likelihood and a small function of the priors, which is compiled at every
+step, in some 0.05 s; its values are equal to the last bit to those of one
+compiled function. The function of the latent variables is reused too, unless it
+reads the distribution of a prior. (EP takes no minimizers, as they give no
+widths.) Still compiled at every step are the loops
+that NUTS, SMC and NSS compile around the likelihood, and factors that are
 handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
 the factor's analysis, or the constants, classes or assertions of its model,
 have changed, and at every step if the analysis holds something whose state

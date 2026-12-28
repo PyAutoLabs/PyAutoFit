@@ -13,8 +13,16 @@ has baked in decides whether it can be reused:
 - An objective that returns the **log likelihood** (the nested samplers) maps a physical
   parameter vector to an instance and calls the analysis. It reads the id of each prior, for
   the order of the vector, and nothing else of it. It is reused.
-- An objective that returns the **log posterior** (MCMC, the minimizers) has the parameters
-  of the priors baked in as constants. It is never put in the cache.
+- An objective that returns the **log posterior** (MCMC) has the parameters of the priors
+  baked in as constants. It is made of the reused log likelihood and a small function with
+  the priors, which is compiled at every step (``Fitness._with_priors``). Its gradient,
+  which only the minimizers use, is never put in the cache: EP does not take them.
+- The function of the **latent variables** (``analysis.latent``) is given a model, and could
+  read the parameters of its priors. It is compiled with a model whose priors have none. If
+  that fails it is compiled at every step.
+
+A search that compiles its own loop around the likelihood (NUTS, SMC, NSS and
+``MultiStartGradient``) still compiles that loop at every step.
 
 A reused objective also has the constants, classes and assertions of the model, and the state
 of the analysis, baked in. They are fingerprinted (``fingerprint_of``) at every step and any
@@ -22,10 +30,12 @@ change compiles again, also of state that a class leaves out of its pickles. An 
 state that cannot be read (a lock, an object of a compiled extension) is compiled at every
 step. Two things are not seen: a changed module global and a changed class attribute.
 """
+import copy
 import hashlib
 import os
 import pickle
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from types import (
     BuiltinFunctionType,
@@ -41,9 +51,12 @@ import numpy as np
 #: Set to ``0`` to compile the likelihood again at every EP factor step.
 EP_COMPILE_CACHE_ENV = "PYAUTO_JAX_EP_COMPILE_CACHE"
 
-#: The most objectives one factor keeps. A search uses one or two kinds, and as many again
-#: if its analysis has a fallback.
-MAX_OBJECTIVES = 4
+#: The most objectives one factor keeps. A search uses one or two kinds, as many again if its
+#: analysis has a fallback, and the function of the latent variables.
+MAX_OBJECTIVES = 5
+
+#: The ``CompiledObjectives`` for the latent variables of the fit in progress.
+_latent_objectives = ContextVar("latent_objectives", default=None)
 
 
 class _Digest:
@@ -348,7 +361,7 @@ class _Entry:
 class CompiledObjectives:
     def __init__(self):
         """
-        The compiled log likelihood objectives of one EP factor.
+        The compiled log likelihood objectives and latent variables of one EP factor.
 
         It holds the latest objective of each ``key`` and at most ``MAX_OBJECTIVES`` of them.
         An objective closes over its analysis and a copy of the model, never over a
@@ -432,3 +445,96 @@ def compiled_objectives_for(factor) -> Optional[CompiledObjectives]:
         return None
 
     return factor.__dict__.setdefault("_compiled_objectives", CompiledObjectives())
+
+
+@contextmanager
+def reuse_for_latents(compiled_objectives: Optional[CompiledObjectives]):
+    """
+    ``compiled_latents`` keeps what it compiles in ``compiled_objectives`` in this context.
+    """
+    token = _latent_objectives.set(compiled_objectives)
+    try:
+        yield
+    finally:
+        _latent_objectives.reset(token)
+
+
+def _without_distributions(model):
+    """
+    A copy of ``model`` whose priors have an id but no distribution.
+    """
+    model = copy.deepcopy(model)
+    for prior in model.priors:
+        prior.message = None
+        # Not None: `Prior.has_constructor_message` is then False, as in every EP step
+        prior._constructor_message = _raw_object
+    return model
+
+
+def compiled_latents(
+    transform: Callable, variables: Callable, analysis, model, batch_mode: str
+) -> Callable:
+    """
+    The compiled function of the latent variables, from an earlier step of this EP factor if
+    nothing baked into it has changed (``reuse_for_latents``), else a new one.
+
+    Parameters
+    ----------
+    transform
+        Compiles a function of one vector of parameters.
+    variables
+        ``Latent.variables``.
+    analysis
+        The analysis whose latent variables these are.
+    model
+        The model of the samples.
+    batch_mode
+        How ``transform`` evaluates several samples.
+    """
+
+    def new():
+        def compute(parameters):
+            return variables(analysis, parameters, model=model)
+
+        return transform(compute)
+
+    compiled_objectives = _latent_objectives.get()
+    if compiled_objectives is None:
+        return new()
+
+    def build(trace):
+        bare_model = _without_distributions(model)
+
+        def compute(parameters):
+            with trace():
+                return variables(analysis, parameters, model=bare_model)
+
+        return transform(compute)
+
+    try:
+        reused = compiled_objectives.objective(
+            key=("latent variables", batch_mode, variables),
+            model=model,
+            analysis=analysis,
+            build=build,
+        )
+    except Exception:
+        # A model that has to have distributions to be copied
+        reused = None
+
+    if reused is None:
+        return new()
+
+    own = []
+
+    def compute_latents(parameters):
+        if not own:
+            try:
+                return reused(parameters)
+            except Exception:
+                # They may read the distribution of a prior. If the cause is another one,
+                # it is raised again by the function that is not reused.
+                own.append(new())
+        return own[0](parameters)
+
+    return compute_latents
