@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-from typing import Dict, Optional, TYPE_CHECKING
+import inspect
+import os
+import warnings
+from typing import Dict, Optional, Tuple, TYPE_CHECKING
 
-from autofit import exc
+from autofit import __file__ as af_file, exc
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.checkpoint import leaving_alone, resume_state_usable
@@ -59,6 +62,10 @@ class AbstractBFGS(NonLinearSearch):
 
     method = None
 
+    # The constructor's scipy options which ``method`` has no use for. They are not passed
+    # to scipy, which warns about each option it does not know.
+    _unused_options: Tuple[str, ...] = ()
+
     def __init__(
         self,
         name: Optional[str] = None,
@@ -94,7 +101,11 @@ class AbstractBFGS(NonLinearSearch):
         maxiter
             Maximum number of iterations.
         maxfun
-            Maximum number of function evaluations.
+            Maximum number of function evaluations (``LBFGS`` only).
+        ftol, maxcor, maxls
+            The tolerance on the change of the function, the number of corrections kept
+            and the maximum line search steps, for ``LBFGS`` only. A value given to
+            ``BFGS``, which has no such options, is ignored with a warning.
         clipper
             Enforcement of prior support (see :mod:`autofit.non_linear.clipper`).
             Unlike the multi-start gradient searches, which project the parameters
@@ -130,6 +141,8 @@ class AbstractBFGS(NonLinearSearch):
         self.maxfun = maxfun
         self.maxiter = maxiter
         self.maxls = maxls
+
+        self._warn_of_unused_options()
 
         self.logger.debug(f"Creating {self.method} Search")
 
@@ -204,9 +217,31 @@ class AbstractBFGS(NonLinearSearch):
         lower, upper = self.clipper.bounds_from_model(model)
         return optimize.Bounds(lower, upper)
 
+    def _warn_of_unused_options(self):
+        """
+        Warn of each option which was set to other than its default and has no effect,
+        because ``method`` does not have it.
+        """
+        parameters = inspect.signature(AbstractBFGS.__init__).parameters
+        names = [
+            name
+            for name in self._unused_options
+            if getattr(self, name) not in (None, parameters[name].default)
+        ]
+        if names:
+            warnings.warn(
+                f"af.{type(self).__name__} ignores {', '.join(names)}: "
+                f"scipy's {self.method} method has no such option.",
+                # The user's own line, not the wrappers of a search's constructor.
+                skip_file_prefixes=(os.path.dirname(af_file),),
+            )
+
     @property
     def options(self):
-        return {
+        """
+        The options passed to scipy, which are those that ``method`` has.
+        """
+        options = {
             "disp": self.disp,
             "eps": self.eps,
             "ftol": self.ftol,
@@ -216,6 +251,11 @@ class AbstractBFGS(NonLinearSearch):
             "maxfun": self.maxfun,
             "maxiter": self.maxiter,
             "maxls": self.maxls,
+        }
+        return {
+            name: value
+            for name, value in options.items()
+            if name not in self._unused_options
         }
 
     def fitness_overrides(self, analysis: Analysis) -> dict:
@@ -444,6 +484,8 @@ class BFGS(AbstractBFGS):
 
     method = "BFGS"
 
+    _unused_options = ("ftol", "iprint", "maxcor", "maxfun", "maxls")
+
 
 class LBFGS(AbstractBFGS):
     """
@@ -462,9 +504,4 @@ class LBFGS(AbstractBFGS):
     # output, so passing them buys nothing but a DeprecationWarning per
     # ``minimize`` call. The constructor still accepts both for API stability;
     # they simply never reach scipy for this method.
-    @property
-    def options(self):
-        options = dict(super().options)
-        del options["disp"]
-        del options["iprint"]
-        return options
+    _unused_options = ("disp", "iprint")

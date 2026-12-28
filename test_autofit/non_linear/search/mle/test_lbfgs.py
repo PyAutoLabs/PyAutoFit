@@ -1,3 +1,6 @@
+import warnings
+
+import numpy as np
 import pytest
 
 import autofit as af
@@ -5,21 +8,22 @@ import autofit as af
 pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
 
 def test__explicit_params():
-    search = af.LBFGS(
-        tol=0.2,
-        disp=True,
-        maxcor=11,
-        ftol=2.,
-        gtol=3.,
-        eps=4.,
-        maxfun=25000,
-        maxiter=26000,
-        iprint=-2,
-        maxls=21,
-        initializer=af.InitializerBall(lower_limit=0.2, upper_limit=0.8),
-        iterations_per_full_update=10,
-        number_of_cores=2,
-    )
+    with pytest.warns(UserWarning, match="af.LBFGS ignores disp, iprint"):
+        search = af.LBFGS(
+            tol=0.2,
+            disp=True,
+            maxcor=11,
+            ftol=2.,
+            gtol=3.,
+            eps=4.,
+            maxfun=25000,
+            maxiter=26000,
+            iprint=-2,
+            maxls=21,
+            initializer=af.InitializerBall(lower_limit=0.2, upper_limit=0.8),
+            iterations_per_full_update=10,
+            number_of_cores=2,
+        )
 
     assert search.tol == 0.2
     assert search.options["maxcor"] == 11
@@ -57,3 +61,33 @@ def test__explicit_params():
     assert "iprint" not in search.options
     assert "disp" not in search.options
     assert isinstance(search.initializer, af.InitializerBall)
+
+
+@pytest.mark.parametrize("cls", [af.BFGS, af.LBFGS])
+def test__scipy_knows_every_option_it_is_passed(cls):
+    from scipy import optimize
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        search = cls(disp=None)
+        result = optimize.minimize(
+            fun=lambda x: np.sum((x - 1.0) ** 2),
+            x0=np.zeros(2),
+            method=search.method,
+            options=search.options,
+        )
+
+    assert result.x == pytest.approx(np.ones(2), abs=1e-4)
+
+
+def test__bfgs_warns_of_an_explicit_option_it_does_not_have():
+    with pytest.warns(UserWarning, match="af.BFGS ignores ftol, maxfun: ") as record:
+        search = af.BFGS(ftol=1e-3, maxfun=100, gtol=1e-3)
+
+    assert record[0].filename == __file__
+    assert search.options == {
+        "disp": False,
+        "eps": 1e-08,
+        "gtol": 1e-3,
+        "maxiter": 15000,
+    }
