@@ -24,6 +24,58 @@ def is_nan(value):
     return is_nan_
 
 
+def truncated_normal_moments(
+    mean: Union[float, np.ndarray],
+    sigma: Union[float, np.ndarray],
+    lower_limit: Union[float, np.ndarray] = -math.inf,
+    upper_limit: Union[float, np.ndarray] = math.inf,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    The mean, the variance and the log mass of a Gaussian cut to an interval.
+
+    The closed forms, `mean + sigma (phi(a) - phi(b)) / Z` and its like for the
+    variance, lose every digit when the interval is far in a tail or much narrower than
+    `sigma`. The integrals are taken by Gauss-Legendre quadrature instead, in the
+    distance from the highest point of the density in the interval and over the part of
+    it where the density is above exp(-40) of its peak. That is accurate to about 1e-12
+    in every case.
+
+    Parameters
+    ----------
+    mean, sigma
+        Of the Gaussian before it is cut.
+    lower_limit, upper_limit
+        The limits of the interval, which may be infinite.
+
+    Returns
+    -------
+    The mean and variance within the interval, and the log of the probability that the
+    uncut Gaussian gives to it.
+    """
+    a, b = (lower_limit - mean) / sigma, (upper_limit - mean) / sigma
+    peak = np.clip(0.0, a, b)
+    # The root of `|peak| t + t^2 / 2 = 40`.
+    reach = 80.0 / (np.abs(peak) + np.sqrt(peak**2 + 80.0))
+    low, high = np.maximum(a - peak, -reach), np.minimum(b - peak, reach)
+
+    nodes, weights = np.polynomial.legendre.leggauss(100)
+    half_width = 0.5 * (high - low)
+    t = 0.5 * (high + low) + np.multiply.outer(nodes, half_width)
+    density = np.exp(-0.5 * t**2 - peak * t)
+    density = (density.T * weights).T
+
+    total = density.sum(0)
+    offset = (density * t).sum(0) / total
+    variance = (density * (t - offset) ** 2).sum(0) / total
+    log_mass = np.log(total * half_width) - 0.5 * peak**2 - 0.5 * np.log(2 * np.pi)
+
+    # Measured from the limit the peak is at, not from the mean, which may be far away.
+    origin = np.where(
+        a > 0, lower_limit, np.where(b < 0, upper_limit, mean)
+    )
+    return origin + sigma * offset, sigma**2 * variance, log_mass
+
+
 class TruncatedNormalMessage(AbstractMessage):
 
     def log_partition(self, xp=np) -> float:
@@ -378,6 +430,62 @@ class TruncatedNormalMessage(AbstractMessage):
             np.log(dist.sigma / self.sigma)
             + (log_Z_q - log_Z_p)
             + 0.5 * (e_zq2 - e_zp2)
+        )
+
+    @property
+    def _parent(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        The mean and standard deviation of the Gaussian before it is truncated.
+        """
+        # `TruncatedNaturalNormal` overrides `mean` and `sigma` with other quantities.
+        return TruncatedNormalMessage.invert_natural_parameters(
+            self.natural_parameters()
+        )
+
+    def truncated_moments(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        The mean and variance of the truncated distribution.
+
+        `mean` and `variance` are parameters: those of the Gaussian before it is
+        truncated.
+        """
+        mean, variance, _ = truncated_normal_moments(
+            *self._parent, self.lower_limit, self.upper_limit
+        )
+        return mean, variance
+
+    def exact_kl(self, dist: "TruncatedNormalMessage") -> np.ndarray:
+        """
+        KL(self || dist) between the truncated distributions, at any distance from the
+        limits.
+
+        `kl` is the same quantity from a difference of normal CDFs. With `mean` more than
+        about 8 `sigma` below the lower limit, or 37 above the upper one, it returns a
+        wrong value, which can be negative, and then NaN or infinity. `kl` decides when
+        an EP run stops and does not call this, as that would change when existing runs
+        stop.
+
+        It is infinite if `dist` does not cover the support of this message.
+        """
+        if (
+            self.lower_limit < dist.lower_limit or self.upper_limit > dist.upper_limit
+        ):
+            return np.full(self.shape, np.inf)[()]
+
+        mean_p, sigma_p = self._parent
+        mean_q, sigma_q = dist._parent
+        m, v, log_z_p = truncated_normal_moments(
+            mean_p, sigma_p, self.lower_limit, self.upper_limit
+        )
+        _, _, log_z_q = truncated_normal_moments(
+            mean_q, sigma_q, dist.lower_limit, dist.upper_limit
+        )
+        return (
+            np.log(sigma_q / sigma_p)
+            + log_z_q
+            - log_z_p
+            + 0.5 * (v + (m - mean_q) ** 2) / sigma_q**2
+            - 0.5 * (v + (m - mean_p) ** 2) / sigma_p**2
         )
 
     @classmethod

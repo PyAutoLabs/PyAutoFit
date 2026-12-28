@@ -15,7 +15,10 @@ from .expectation_propagation.optimiser import (
 from .expectation_propagation import StochasticEPOptimiser
 from .factor_graphs import FactorGraph
 from .factor_graphs.factor import Factor
-from .factors import LinearGaussianFactor
+from .factors import (
+    LinearGaussianFactor,
+    TruncatedNormalFactor,
+)
 from .laplace import LaplaceOptimiser, OptimisationState
 from .mean_field import FactorApproximation, MeanField
 from .utils import Status

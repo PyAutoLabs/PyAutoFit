@@ -231,6 +231,10 @@ message of zero precision (`zeros_like`), and counts as a flat density of 1 in
   constant `−Σ log(σ √2π)` unless `normalised=False`. `sigma` cannot be a
   variable: a scatter to be fitted is a `HierarchicalFactor`. With any other
   cavity the factor has an analytic gradient and is fitted numerically.
+- `TruncatedNormalFactor(x, mean, sigma, lower_limit, upper_limit)`: limits on
+  a variable whose messages are Normal. Exact for a `NormalMessage` cavity:
+  the tilted distribution is a truncated normal, and its mean, variance and
+  mass (`truncated_normal_moments`) give the projected message and `log Ẑₐ`.
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
@@ -277,7 +281,8 @@ has `log_norm` 0 and the projection carries `log_norm = log Ẑₐ`
 matched `(E, Var)` as its *parent* mean and variance
 (`invert_sufficient_statistics`), so its own truncated moments differ
 from the matched ones when the mass is near a limit; exact inversion of
-truncated moments is out of scope.
+truncated moments is out of scope. The moments of the truncated message
+itself are `TruncatedNormalMessage.truncated_moments()`.
 
 ### 3.4 Factor update with damping — `MeanField.update_factor_mean_field`
 
@@ -437,7 +442,12 @@ default `kl_tol = 1e-1`), or the log-evidence change drops below
 **KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`, for every
 message family. `TruncatedNormalMessage.kl` is the KL of the truncated
 densities, not of the Gaussians they are cut from. (Findings F2 and F6 of
-issue #1332, both fixed.)
+issue #1332, both fixed.) It subtracts normal CDFs, so with the message's
+`mean` more than about 8 `sigma` below the lower limit (or 37 above the upper
+one) it is wrong, and then NaN or infinite, with which Eq. (12) never stops a
+run.
+`TruncatedNormalMessage.exact_kl` is right at any distance; it is not the
+default metric, as that would change when existing runs stop.
 
 ## 5. Evidence — `EPMeanField.log_evidence`
 
@@ -527,7 +537,7 @@ re-verify (see the seam tests in
 | `optimise(..., updater=...)` | `EPOptimiser(updater=...)` | the supplied update policy survives lowering unchanged; omitting it preserves the undamped `delta=1.0` default |
 | compound prior (`prior_a * x + prior_b`, `mapper/prior/arithmetic/`) | **no graph variable** — the arithmetic is evaluated at instance-creation inside every factor that references it; only its component priors are variables | the relation is enforced *exactly* inside each tilted fit (no extra approximation — cf. §6); consequently the compound quantity has no message, no marginal, no evidence contribution of its own. (A `model.<property>` sugar for building these was deliberately reverted in `be6411755`.) |
 | `HierarchicalFactor` | one `Factor` per drawn variable (plus the distribution's parameter variables) | deliberate dimensionality choice |
-| — (no declarative expression) | a `Factor` with an exact projection (§3.2), such as a `LinearGaussianFactor` | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
+| — (no declarative expression) | a `Factor` with an exact projection (§3.2), such as those of `graphical/factors/` | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
 | — (no declarative expression) | `Factor(..., factor_out=v)` graph-level deterministic variables (§6.1) | **not reachable** from the declarative layer, by design as of the 2026-07 review (Phase 5, #1336): it trades the exact in-factor relation for a factorised q(v) with messages |
 
 Contract for contributors: a new statistical capability lands in the
