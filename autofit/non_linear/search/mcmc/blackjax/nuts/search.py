@@ -664,13 +664,19 @@ def _log_likelihood_only(fitness: Fitness):
     ``fitness.call`` but strips the prior contribution. Used post-sampling
     to populate the per-sample log_likelihood column independently of the
     log_prior column (which is computed by ``model.log_prior_list_from``).
+
+    Like ``fitness.call``, it does not check the model's assertions while it builds the
+    instance: they signal failure by raising, which is not possible on traced values. The
+    sampler has already rejected every point that violates one.
     """
     import jax
     import jax.numpy as jnp
 
     @jax.jit
     def log_l(params):
-        instance = fitness.model.instance_from_vector(vector=params, xp=jnp)
+        instance = fitness.model.instance_from_vector(
+            vector=params, ignore_assertions=True, xp=jnp
+        )
         return fitness.analysis.log_likelihood_function(instance=instance)
 
     return log_l

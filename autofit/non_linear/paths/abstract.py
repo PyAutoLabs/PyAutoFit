@@ -871,6 +871,20 @@ class AbstractPaths(ABC):
     def remove_search_internal(self):
         raise NotImplementedError
 
+    def load_search_internal_from(self, output_path: Path):
+        """
+        As ``load_search_internal``, from the output folder of an earlier fit of this
+        search. ``None`` for paths which keep no internal state in a folder.
+        """
+        return None
+
+    def load_samples_from(self, output_path: Path, model):
+        """
+        As ``samples``, from the output folder of an earlier fit of this search, whose
+        model was ``model``. ``None`` for paths which keep no samples in a folder.
+        """
+        return None
+
     @property
     @abstractmethod
     def is_complete(self) -> bool:

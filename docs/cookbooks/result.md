@@ -730,6 +730,8 @@ to inspect the results of all fits on the hard-disk.
 Our recommended workflow is to set up database analysis scripts using ~10 model-fits, and then scaling these up
 to large samples by writing directly to the database.
 
+A graph of analyses (a `FactorGraphModel`) can be written this way too: each of its factors is a child row of the fit.
+
 ```python
 session = af.db.open_database("database.sqlite")
 

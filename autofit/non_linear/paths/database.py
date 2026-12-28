@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import shutil
+from pathlib import Path
 from typing import Optional, Union, TYPE_CHECKING
 
 from autonerves.output import conditional_output, should_output
@@ -112,6 +114,20 @@ class DatabasePaths(AbstractPaths):
         child._identifier = identifier
         return child
 
+    def for_sub_analysis(self, analysis_name: str) -> "DatabasePaths":
+        """
+        Paths for an analysis which is a child of another analysis.
+
+        The analysis of one factor of a graph (``analyses/analysis_<i>``) is part of this
+        fit, not a search with a fit of its own, so it is given ``DatabaseAnalysisPaths``.
+        """
+        match = re.fullmatch(r"analyses/analysis_(\d+)", analysis_name)
+        if match is None:
+            return super().for_sub_analysis(analysis_name)
+        return DatabaseAnalysisPaths(
+            parent=self, analysis_name=analysis_name, index=int(match.group(1))
+        )
+
     def save_analysis_tag(self):
         """
         Record ``analysis_tag`` as the fit's ``analysis_tag`` json when it is set
@@ -149,9 +165,10 @@ class DatabasePaths(AbstractPaths):
     def holds_prior_fit_in_archive(self) -> bool:
         return False
 
-    def _existing_fit(self) -> Optional["Fit"]:
+    def _existing_fit(self, identifier: Optional[str] = None) -> Optional["Fit"]:
         """
-        The row stored under the current identifier, or ``None`` when there is none.
+        The row stored under ``identifier``, by default the current one, or ``None``
+        when there is none.
 
         A row added to the session but not yet flushed (``session.new``) is found
         first: the query below suppresses autoflush (checking must not write), so
@@ -159,7 +176,7 @@ class DatabasePaths(AbstractPaths):
         """
         from autofit.database.model import Fit
 
-        identifier = self.identifier
+        identifier = identifier or self.identifier
         if self._fit is not None and self._fit.id == identifier:
             return self._fit
         for pending in self.session.new:
@@ -216,7 +233,38 @@ class DatabasePaths(AbstractPaths):
 
     @property
     def samples(self):
-        return self.fit.samples
+        """
+        The samples of the fit, with the model being fitted as ``DirectoryPaths.samples``
+        has. The model stored with them is a copy whose priors have the identifiers of
+        the run that wrote it, so the samples of one analysis of a graph could not be
+        told apart by the priors of that analysis.
+
+        The row of another fit, which an untagged search used again keeps (see ``fit``),
+        is returned with the model it was sampled with.
+        """
+        fit = self.fit
+        samples = fit.samples
+        if (
+            samples is not None
+            and self.model is not None
+            and fit.id == self.identifier
+        ):
+            samples.model = self.model
+        return samples
+
+    def load_samples_of(self, identifier: str):
+        """
+        The samples of the fit stored under ``identifier``, an earlier fit of this search,
+        with the model stored with them. ``None`` when there are none.
+        """
+        if hasattr(self, "session"):
+            fit = self._existing_fit(identifier)
+        else:
+            # Pickled, so only the row it had is there.
+            fit = self._fit
+            if fit is not None and fit.id != identifier:
+                fit = None
+        return None if fit is None else fit.samples
 
     @conditional_output
     def save_array(self, name, array: np.ndarray):
@@ -429,3 +477,55 @@ class DatabasePaths(AbstractPaths):
 
         self.session.commit()
         Info(self.session).write()
+
+
+class DatabaseAnalysisPaths(DatabasePaths):
+    def __init__(self, parent: DatabasePaths, analysis_name: str, index: int):
+        """
+        What one analysis of a graph (``FactorGraphModel``) saves during a fit which is
+        written to a database.
+
+        It is kept in a row that is a child of the fit's, with no model or samples of its
+        own, as when the output folder of such a fit is added to a database (``Scraper``).
+        ``Aggregator.child_values`` reads it.
+
+        Parameters
+        ----------
+        parent
+            The paths of the fit.
+        analysis_name
+            The folder of the analysis in the fit's output, e.g. for its images.
+        index
+            The position of the analysis in the graph.
+        """
+        self.analysis_name = analysis_name
+        self.index = index
+        super().__init__(session=parent.session, parent=parent)
+        self.analysis_tag = parent.analysis_tag
+
+    @property
+    def identifier(self) -> str:
+        return f"{self.parent.identifier}_{self.index}"
+
+    @property
+    def output_path(self) -> Path:
+        return self.parent.output_path / self.analysis_name
+
+    @property
+    def is_complete(self) -> bool:
+        return self.parent.is_complete
+
+    @property
+    def fit(self) -> Fit:
+        from autofit.database.model import Fit
+
+        if self._fit is None or self._fit.id != self.identifier:
+            parent_fit = self.parent.fit
+            self._fit = (
+                self.session.query(Fit).filter(Fit.id == self.identifier).one_or_none()
+            )
+            if self._fit is None:
+                self._fit = Fit(id=self.identifier)
+                self.session.add(self._fit)
+            self._fit.parent = parent_fit
+        return self._fit

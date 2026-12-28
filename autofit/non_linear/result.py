@@ -3,7 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 import numpy as np
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Callable, Optional, Union
 import warnings
 
 if TYPE_CHECKING:
@@ -18,6 +18,7 @@ from autofit.non_linear.paths.cache_files import (
     FolderCacheFiles,
     cache_files_from,
 )
+from autofit.non_linear.paths.database import DatabasePaths
 from autofit.non_linear.samples import Samples
 from autofit.non_linear.samples.summary import SamplesSummary
 from autofit.text import text_util
@@ -93,6 +94,78 @@ class AbstractResult(ABC):
     def paths(self, paths: Optional[AbstractPaths]):
         self.__dict__["paths"] = paths
         self.__dict__["_cache_files"] = cache_files_from(paths)
+        self.__dict__["_paths_model"] = getattr(paths, "model", None)
+        self.__dict__["_paths_identifier"] = (
+            paths.identifier if isinstance(paths, DatabasePaths) else None
+        )
+
+    def _load_from_output(
+        self, from_paths: Callable, from_folder: Callable, from_row: Callable
+    ):
+        """
+        Load something from the output of the fit this result is of, or ``None`` when it
+        is not there.
+
+        ``paths`` moves to another folder when its search fits another model. It is read
+        while it is still the paths of this fit. After that the folder recorded when the
+        result was made is read, so what another fit wrote is never returned.
+
+        A fit written to a database is in the row of its identifier, wherever the output
+        folder is, so for one the identifier is what is recorded and compared.
+
+        Parameters
+        ----------
+        from_paths
+            Loads it from ``paths``, called without arguments.
+        from_folder
+            Loads it from the output folder and the model of the fit.
+        from_row
+            Loads it from the database, called with the identifier of the fit.
+        """
+        if self.paths is None:
+            return None
+
+        try:
+            if self.__dict__.get("_paths_model", self.paths) is None:
+                # Made before the paths were given the model of any fit, so there is no
+                # place of its own to go back to.
+                return from_paths()
+
+            if isinstance(self.paths, DatabasePaths):
+                # Without an identifier it was pickled before this was recorded.
+                identifier = self.__dict__.get("_paths_identifier")
+                if identifier is None or identifier == self.paths.identifier:
+                    return from_paths()
+                return from_row(identifier)
+
+            cache_files = self._recorded_cache_files
+
+            if (
+                not isinstance(cache_files, CacheFiles)
+                or Path(self.paths.output_path) == cache_files.output_path
+            ):
+                return from_paths()
+
+            output_path = cache_files.current_output_path
+            if output_path is None:
+                return None
+
+            return from_folder(
+                output_path, self.__dict__.get("_paths_model", self.paths.model)
+            )
+        except FileNotFoundError:
+            return None
+
+    @property
+    def _recorded_cache_files(self) -> Optional[Union[CacheFiles, FolderCacheFiles]]:
+        """
+        The cache files of the whole fit, as recorded when ``paths`` was set.
+        """
+        if "_cache_files" not in self.__dict__:
+            # Pickled before the place was recorded.
+            self.__dict__["_cache_files"] = cache_files_from(self.paths)
+
+        return self.__dict__["_cache_files"]
 
     @property
     def cache_files(self) -> Optional[Union[CacheFiles, FolderCacheFiles]]:
@@ -107,11 +180,7 @@ class AbstractResult(ABC):
         own ``cache_files``: never keep something computed from a result under
         ``paths._files_path``.
         """
-        if "_cache_files" not in self.__dict__:
-            # Pickled before the place was recorded.
-            self.__dict__["_cache_files"] = cache_files_from(self.paths)
-
-        cache_files = self.__dict__["_cache_files"]
+        cache_files = self._recorded_cache_files
 
         if self.sub_analysis_name is None:
             return cache_files
@@ -473,6 +542,9 @@ class Result(AbstractResult):
         via the `samples.csv` file output on the hard-disk. This property handles the loading of the samples from
         the `samples.csv` file if they are not available in memory.
 
+        They are always those of this result's own fit, or `None`, also when the search has since been used for
+        another fit.
+
         Returns
         -------
         The samples of the non-linear search.
@@ -481,10 +553,13 @@ class Result(AbstractResult):
         if self._samples is not None:
             return self._samples
 
-        try:
-            return self.paths.samples
-        except FileNotFoundError:
-            return None
+        return self._load_from_output(
+            from_paths=lambda: self.paths.samples,
+            from_folder=lambda folder, model: self.paths.load_samples_from(
+                folder, model=model
+            ),
+            from_row=lambda identifier: self.paths.load_samples_of(identifier),
+        )
 
     @property
     def search_internal(self):
@@ -498,6 +573,9 @@ class Result(AbstractResult):
         it is via the `search_internal.dill` file output on the hard-disk. This property handles the loading of
         the search internal from the `search_internal.dill` file if it is not available in memory.
 
+        It is always that of this result's own fit, or `None`, also when the search has since been used for
+        another fit.
+
         Returns
         -------
         The non-linear search used to perform the model fit in its internal sampler format.
@@ -505,10 +583,12 @@ class Result(AbstractResult):
         if self._search_internal is not None:
             return self._search_internal
 
-        try:
-            return self.paths.load_search_internal()
-        except FileNotFoundError:
-            pass
+        return self._load_from_output(
+            from_paths=lambda: self.paths.load_search_internal(),
+            from_folder=lambda folder, _: self.paths.load_search_internal_from(folder),
+            # A database does not store it.
+            from_row=lambda identifier: None,
+        )
 
     def release_search_internal(self):
         """
