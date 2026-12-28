@@ -146,3 +146,20 @@ def test_stochastic_survives_a_factor_that_raises():
     assert optimiser.n_calls > 1
     assert failed[0].flag is graph.utils.StatusFlag.EXCEPTION
     assert "failed on purpose" in failed[0].messages[0]
+
+
+def test_stochastic_run_without_paths():
+    model_approx = make_model_approx()
+    ep_opt = graph.StochasticEPOptimiser(
+        model_approx.factor_graph,
+        default_optimiser=graph.LaplaceOptimiser(),
+        paths=False,
+    )
+    subsets = graph.utils.gen_subsets(
+        25, n_obs, n_iters=2, rng=np.random.default_rng(1)
+    )
+    batches = graph.utils.gen_dict({obs: subsets})
+
+    result = ep_opt.run(model_approx, batches, visualise_interval=1)
+
+    assert result.mean_field.is_valid

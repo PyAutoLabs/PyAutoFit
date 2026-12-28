@@ -1,5 +1,6 @@
 import logging
 from collections import ChainMap
+from copy import deepcopy
 from numbers import Real
 from typing import Dict, Tuple, Optional, Union, Iterable
 from operator import attrgetter
@@ -520,6 +521,12 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         state = super().__getstate__()
         state.pop("_hash", None)
         return state
+
+    def __deepcopy__(self, memo):
+        # A factor copies its attributes, which do not include the messages.
+        result = super().__deepcopy__(memo)
+        dict.update(result, deepcopy(dict(self), memo))
+        return result
 
     @classmethod
     def from_dist(

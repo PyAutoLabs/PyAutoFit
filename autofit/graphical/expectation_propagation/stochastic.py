@@ -127,14 +127,15 @@ class StochasticEPOptimiser(EPOptimiser):
                     logger.info("Terminating optimisation")
                     break  # callback controls convergence
 
-                if should_visualise():
+                if should_visualise() and self.visualiser:
                     self.visualiser()
                 if should_output():
                     self._output_results(model_approx)
                 continue
             break  # stop iterations
 
-        self.visualiser()
+        if self.visualiser:
+            self.visualiser()
         self._output_results(model_approx)
 
         return model_approx
