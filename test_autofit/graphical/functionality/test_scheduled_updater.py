@@ -222,3 +222,15 @@ def test_identity():
     assert identity([0.2, 1.0]) == identity(lambda sweep: 1.0 if sweep else 0.2)
     assert identity(lambda sweep: [0.2, 0.5][sweep])[1:] == ["0.2", "0.5"]
     assert identity([1.0]) != ep_identity_from([], {}, af.SimplerUpdater(1.0))
+
+
+def test_invalid_projection():
+    default = af.ScheduledUpdater([0.5, 1.0])
+    flat = af.ScheduledUpdater([0.5, 1.0], invalid_projection="flat")
+
+    assert default.invalid_projection == "revert"
+    assert flat.invalid_projection == "flat"
+    assert default.identity_from([]) != flat.identity_from([])
+
+    with pytest.raises(ValueError, match="invalid_projection"):
+        af.ScheduledUpdater([1.0], invalid_projection="zero")
