@@ -200,6 +200,7 @@ class GridSearch:
         # sharing a folder with a grid of another tag is refused untouched.
         self.paths.analysis_tag = identifier_tag_of(analysis)
         self.paths.check_name()
+        self._check_cell_names(model=model, grid_priors=grid_priors)
         self.paths.check_analysis_tag()
 
         self.logger.info("Running grid search...")
@@ -331,6 +332,51 @@ class GridSearch:
             ):
                 self.paths.save_identifier()
 
+    def _cell_model_and_name(self, model, grid_priors, values):
+        """
+        The model of the cell of the grid at ``values``, its name in the output of the
+        grid search, and the priors which replace the grid priors.
+        """
+        arguments = self.make_arguments(values=values, grid_priors=grid_priors)
+        model = model.mapper_from_partial_prior_arguments(arguments=arguments)
+
+        labels = []
+        for prior in sorted(arguments.values(), key=lambda pr: pr.id):
+            labels.append(
+                "{}_{:.2f}_{:.2f}".format(
+                    model.name_for_prior(prior), prior.lower_limit, prior.upper_limit
+                )
+            )
+
+        name_path = str(Path(self.paths.name) / self.paths.identifier / "_".join(labels))
+        return model, name_path, arguments
+
+    def _check_cell_names(self, model, grid_priors):
+        """
+        Raise ``FitNameMismatch`` if the database row of any cell was made by a fit with
+        another name (``DatabasePaths.check_name``). Every cell checks this when it is
+        fitted, but by then the cells before it have been fitted and written.
+        """
+        session = getattr(self.paths, "session", None)
+        if session is None:
+            return
+
+        grid_priors = model.sort_priors_alphabetically(set(grid_priors))
+
+        for values in self.make_lists(grid_priors):
+            cell_model, name_path, _ = self._cell_model_and_name(
+                model=model, grid_priors=grid_priors, values=values
+            )
+            # Not ``create_child``, which writes the row of the grid search.
+            paths = DatabasePaths(
+                session=session, name=name_path, path_prefix=self.paths.path_prefix
+            )
+            paths.model = cell_model
+            paths.search = self.search
+            paths.unique_tag = self.search.unique_tag
+            paths.analysis_tag = self.paths.analysis_tag
+            paths.check_name(is_cell=True)
+
     def make_jobs(self, model, analysis, grid_priors, info: Optional[Dict] = None):
         grid_priors = model.sort_priors_alphabetically(set(grid_priors))
         lists = self.make_lists(grid_priors)
@@ -353,18 +399,9 @@ class GridSearch:
     def job_for_analysis_grid_priors_and_values(
         self, model, analysis, grid_priors, values, index, info: Optional[Dict] = None
     ):
-        arguments = self.make_arguments(values=values, grid_priors=grid_priors)
-        model = model.mapper_from_partial_prior_arguments(arguments=arguments)
-
-        labels = []
-        for prior in sorted(arguments.values(), key=lambda pr: pr.id):
-            labels.append(
-                "{}_{:.2f}_{:.2f}".format(
-                    model.name_for_prior(prior), prior.lower_limit, prior.upper_limit
-                )
-            )
-
-        name_path = str(Path(self.paths.name) / self.paths.identifier / "_".join(labels))
+        model, name_path, arguments = self._cell_model_and_name(
+            model=model, grid_priors=grid_priors, values=values
+        )
 
         search_instance = self.search_instance(name_path=name_path)
         search_instance.paths.model = model

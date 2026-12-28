@@ -138,6 +138,58 @@ def test__grid_searches(session, output_directory, number_of_steps):
     assert _rows(session) == before
 
 
+@pytest.mark.parametrize("unique_tag", [None, "tag"])
+def test__cell_with_the_model_of_another_fit(session, output_directory, unique_tag):
+    """The second cell is the ordinary fit. This is found before the first is fitted."""
+    model = _model()
+    model.centre = af.UniformPrior(lower_limit=5.0, upper_limit=10.0)
+    _search(session, name="a").fit(model=model, analysis=Analysis(10.0))
+    before = _rows(session)
+
+    search = _search(session, name="a", unique_tag=unique_tag)
+
+    if unique_tag is not None:
+        assert len(_grid_fit(search).samples) == 2
+        return
+
+    with pytest.raises(exc.FitNameMismatch, match="cell of this grid search") as error:
+        _grid_fit(search)
+
+    assert "of the row" not in str(error.value)
+    assert _rows(session) == before
+    assert not session.new and not session.dirty
+
+
+@pytest.mark.parametrize("path_prefix", ["lens", ""])
+def test__row_with_the_unique_tag_in_its_path_prefix(
+    session, output_directory, path_prefix
+):
+    """Releases until 2024 stored it like this."""
+    kwargs = dict(path_prefix=path_prefix, unique_tag="tag")
+    _fit(_search(session, **kwargs))
+
+    (row,) = session.query(af.db.Fit).all()
+    row.path_prefix = str(Path(path_prefix) / "tag")
+    session.commit()
+
+    again = _fit(_search(session, **kwargs), offset=110.0)
+    assert again == pytest.approx(10.0, abs=26.0)
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (dict(name="a/"), dict(name="a")),
+        (dict(name="f/a"), dict(name="a", path_prefix="f")),
+    ],
+)
+def test__the_same_folder_is_the_same_fit(session, output_directory, first, second):
+    _fit(_search(session, **first))
+
+    again = _fit(_search(session, **second), offset=110.0)
+    assert again == pytest.approx(10.0, abs=26.0)
+
+
 def test__names_do_not_matter_without_a_session(output_directory):
     assert _fit(_search(None, name="a"), offset=10.0) == pytest.approx(10.0, abs=26.0)
     assert _fit(_search(None, name="b"), offset=110.0) == pytest.approx(110.0, abs=26.0)

@@ -152,7 +152,7 @@ class DatabasePaths(AbstractPaths):
         except KeyError:
             return NOT_RECORDED
 
-    def check_name(self):
+    def check_name(self, is_cell: bool = False):
         """
         Raise ``FitNameMismatch`` if the row of the current identifier was made by a fit
         with another name or path prefix.
@@ -163,33 +163,49 @@ class DatabasePaths(AbstractPaths):
 
         ``None`` is not recorded: the scraper of an output folder does not write the path
         prefix, nor the name of a grid search.
+
+        Parameters
+        ----------
+        is_cell
+            Whether this is a cell of a grid search, whose name the user cannot choose.
         """
         fit = self._existing_fit()
-        if fit is None:
+        if fit is None or fit.name is None:
             return
 
-        for description, recorded, current in (
-            ("name", fit.name, self.name),
-            (
-                "path_prefix",
-                None if fit.path_prefix is None else Path(fit.path_prefix).as_posix(),
-                Path(self.path_prefix).as_posix(),
-            ),
-        ):
-            if recorded is None or recorded == current:
-                continue
+        name = Path(self.name)
 
-            from autofit import exc
+        if fit.path_prefix is None:
+            description = "name"
+            recorded = Path(fit.name)
+            current = name
+            accepted = (current,)
+        else:
+            description = "path_prefix and name"
+            recorded = Path(fit.path_prefix) / fit.name
+            current = Path(self.path_prefix) / name
+            # Until 2024 the unique tag was added to the path prefix.
+            accepted = (current, Path(self.path_prefix) / (self.unique_tag or "") / name)
 
-            raise exc.FitNameMismatch(
-                f"The database already has a fit with the settings, model and unique_tag "
-                f"of this search, but its {description} is {recorded!r} and that of this "
-                f"search is {current!r}. The database does not tell fits apart by their "
-                f"{description}, so this search would load the result of the other fit. "
-                f"Nothing was written. If it is another fit (e.g. of other data), give "
-                f"it a different unique_tag. If it is the same fit, use the {description} "
-                f"{recorded!r}."
+        if recorded in accepted:
+            return
+
+        from autofit import exc
+
+        advice = "Give this search a different unique_tag"
+        if not is_cell:
+            advice += (
+                f" if it is another fit (e.g. of other data). If it is the same fit, use "
+                f"the {description} of the row"
             )
+
+        raise exc.FitNameMismatch(
+            f"The database already has a fit with the settings, model and unique_tag of "
+            f"{'a cell of this grid search' if is_cell else 'this search'}, made with the "
+            f"{description} '{recorded.as_posix()}' instead of '{current.as_posix()}'. "
+            f"The database does not tell fits apart by these, so the result of the other "
+            f"fit would be loaded. Nothing was written. {advice}."
+        )
 
     def holds_prior_fit(self) -> bool:
         """
