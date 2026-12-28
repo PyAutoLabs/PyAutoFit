@@ -51,6 +51,13 @@ def _fit(offset=10.0, upper_limit=10.0, session=None, **kwargs):
     return max(result.samples.log_likelihood_list)
 
 
+def _forget_search(folder):
+    """Make the output in the folder one whose name and path prefix are not known."""
+    (search_json,) = folder.rglob("search.json")
+    search_json.unlink()
+    (search_json.parent.parent / "metadata").write_text("name=a")
+
+
 def _add(session, folder):
     af.Aggregator(session).add_directory(str(folder))
 
@@ -111,10 +118,14 @@ def test__another_name_is_refused(session, output_directory, first, second, toge
     assert len(before) == (0 if together else 2)
 
 
-def test__path_prefix_which_is_the_unique_tag(session, output_directory):
-    """It is only the old form of a path prefix (below) in a row of the database."""
-    _fit(10.0, unique_tag="t")
-    _fit(110.0, unique_tag="t", path_prefix="t")
+@pytest.mark.parametrize("name", ["a", "z"])
+def test__path_prefix_which_is_the_unique_tag(session, output_directory, name):
+    """
+    It is only the old form of a path prefix (below) in a row of the database. The name
+    changes which of the two folders is read first.
+    """
+    _fit(10.0, name=name, unique_tag="t")
+    _fit(110.0, name=name, unique_tag="t", path_prefix="t")
 
     with pytest.raises(exc.AggregatorException):
         _add(session, output_directory)
@@ -198,6 +209,17 @@ def test__row_with_the_unique_tag_in_its_path_prefix(
     _add(session, output_directory)
 
 
+def test__output_with_the_unique_tag_in_its_path_prefix(session, output_directory):
+    """The output of an old release, of a fit which was made again with a session."""
+    _fit(path_prefix="lens/tag", unique_tag="tag")
+    _add(session, output_directory)
+    (row,) = session.query(af.db.Fit).all()
+    row.path_prefix = "lens"
+    session.commit()
+
+    _add(session, output_directory)
+
+
 def test__grid_search(session, output_directory):
     model = _model()
     af.SearchGridSearch(
@@ -266,12 +288,23 @@ def test__output_whose_search_cannot_be_loaded(session, output_directory, path_p
     row.path_prefix = path_prefix
     session.commit()
 
-    (search_json,) = output_directory.rglob("search.json")
-    search_json.unlink()
-    (search_json.parent.parent / "metadata").write_text("name=a")
+    _forget_search(output_directory)
 
     _add(session, output_directory)
     assert row.path_prefix == path_prefix
+
+
+@pytest.mark.parametrize("unknown", range(3))
+def test__output_whose_search_cannot_be_loaded_does_not_hide_others(
+    session, output_directory, unknown
+):
+    for i in range(3):
+        _fit(10.0 + 100.0 * i, path_prefix=f"lens_{i}")
+    _forget_search(output_directory / f"lens_{unknown}")
+
+    with pytest.raises(exc.AggregatorException):
+        _add(session, output_directory)
+    assert session.query(af.db.Fit).count() == 0
 
 
 @pytest.mark.parametrize("folders", [("a", "b"), ("b", "a")])

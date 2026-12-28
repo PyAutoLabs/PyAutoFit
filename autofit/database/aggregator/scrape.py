@@ -87,14 +87,15 @@ class Scraper:
                 else:
                     _check_name(row, item)
 
-            if row is None or (row.path_prefix is None and row.name is not None):
+            # What is known is kept if the search of an output cannot be loaded.
+            if item.name is not None and (row is None or row.path_prefix is None):
                 row = _Row(
                     name=item.name,
                     unique_tag=item.unique_tag,
                     path_prefix=_path_prefix_of(item),
                     directory=item.directory,
                 )
-            rows[item.id] = row
+            rows[item.id] = row or _Row(directory=item.directory)
 
     def _row_of(self, item: SearchOutput) -> Optional["_Row"]:
         """
@@ -259,8 +260,11 @@ def _check_name(row: _Row, item: SearchOutput):
         recorded, current = Path(row.path_prefix) / row.name, prefix / item.name
         accepted = (current,)
         if row.directory is None:
-            # Until 2024 the unique tag was added to the path prefix of a row.
-            accepted += (prefix / (item.unique_tag or "") / item.name,)
+            # Until 2024 the unique tag was added to the path prefix, so either can have it.
+            tag = item.unique_tag or ""
+            if current == Path(row.path_prefix) / tag / row.name:
+                return
+            accepted += (prefix / tag / item.name,)
 
     if recorded in accepted:
         return
