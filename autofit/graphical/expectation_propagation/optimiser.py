@@ -705,10 +705,12 @@ class EPOptimiser:
                 f"converged."
             )
 
+        factors_by_name: Dict[str, Set[Factor]] = {}
+        for factor in self.factor_optimisers:
+            factors_by_name.setdefault(factor.name, set()).add(factor)
+
         for group in sorted(self._variables_seen):
-            members = {
-                factor for factor in self.factor_optimisers if factor.name == group
-            }
+            members = factors_by_name.get(group)
             if members and members <= stale:
                 # Every factor in the group is already reported at factor
                 # level; naming each of its variables again only repeats it.
@@ -753,7 +755,8 @@ class EPOptimiser:
         max_steps
             The maximum number of steps prior to termination. Termination may also
             occur when difference in log evidence or KL Divergence drop below a given
-            threshold for two consecutive optimisations of a given factor.
+            threshold for two consecutive optimisations of a given factor, or, if the
+            history has a `residual_tol`, when a whole sweep is converged.
         log_interval
             How steps should we wait before logging information?
         visualise_interval
@@ -789,6 +792,7 @@ class EPOptimiser:
 
         for sweep in range(max_steps):
             self.updater.start_sweep(sweep)
+            self.ep_history.start_sweep(sweep)
             _should_log = should_log()
             _should_visualise = should_visualise()
             _should_output = should_output()
@@ -801,6 +805,7 @@ class EPOptimiser:
                 model_approx, status = self.updater.update_model_approx(
                     new_model_dist, factor_approx, model_approx, status
                 )
+                self.ep_history.add_residual(new_model_dist, factor_approx, status)
                 self.diagnostics.snapshot(factor, model_approx, status)
                 if self._check_consecutive_failures(
                     factor, status, max_consecutive_failures, raised=raised
@@ -819,6 +824,9 @@ class EPOptimiser:
                 if self.output_path and _should_output:
                     self._output_results(model_approx)
                     self._output_diagnostics()
+                if self.ep_history.is_sweep_converged():
+                    logger.info("Terminating optimisation: the sweep is converged")
+                    break
                 continue
             break  # stop iterations
 

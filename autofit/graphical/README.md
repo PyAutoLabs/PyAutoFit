@@ -85,7 +85,8 @@ Everything except factor `a`:
 
 The code multiplies, for each variable of `a`, the messages of the other
 factors that have one on it, in factor order, so it costs the degree of
-those variables and not the size of the graph. It packages `(factor, cavity_dist, factor_dist, model_dist)` into a
+those variables and not the size of the graph. It packages
+`(factor, cavity_dist, factor_dist, model_dist)` into a
 `FactorApproximation` (`mean_field.py`), where
 `model_dist = factor_dist × cavity_dist` is the current full
 approximation restricted to factor `a`'s variables.
@@ -534,6 +535,22 @@ Termination when either:
 (`FactorHistory.kl_divergence`, summed per-variable via `MeanField.kl`;
 default `kl_tol = 1e-1`), or the log-evidence change drops below
 `evidence_tol`, or a user callback fires.
+
+Eq. (12) is a sum over the graph, is read off the update of one factor, and
+shrinks with the damping: with a small `δ` it is met far from the fixed point.
+`EPHistory(kl_tol=None, residual_tol=1e-4)` instead ends a run after a whole
+sweep whose largest *undamped* residual,
+
+    max_{a,i} KL( q*ₐ(xᵢ) ‖ q(xᵢ) ) ,                                (12a)
+
+is below `residual_tol`, where `q*ₐ` is the fit of factor `a`'s tilted
+distribution and `q` the global mean field it was fitted against; the two are
+equal at a fixed point of EP. It never ends a run in the first sweep, nor
+after a sweep in which an update failed or was rejected.
+`EPHistory.sweep_residuals` lists the residual of each sweep, which factor and
+variable it is from, and the updates that were not made. A stochastic factor
+search has a residual of the order of its noise, which the tolerance has to
+allow for.
 
 **KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`, for every
 message family. `TruncatedNormalMessage.kl` is the KL of the truncated

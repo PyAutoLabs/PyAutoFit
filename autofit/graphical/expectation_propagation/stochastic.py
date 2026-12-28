@@ -90,6 +90,12 @@ class StochasticEPOptimiser(EPOptimiser):
         -------
         An updated approximation of the model
         """
+        if self.ep_history.residual_tol is not None:
+            raise ValueError(
+                "StochasticEPOptimiser does not support residual_tol: each batch has "
+                "a different fixed point"
+            )
+
         should_log = IntervalCounter(log_interval)
         should_visualise = IntervalCounter(visualise_interval)
         should_output = IntervalCounter(output_interval)
