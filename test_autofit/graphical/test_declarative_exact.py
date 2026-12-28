@@ -2,8 +2,12 @@
 Seam tests for the factors with a closed form update (`LinearGaussianFactor` and the
 like) in a `FactorGraphModel` (`autofit/graphical/README.md` §7).
 """
+import functools
 import logging
+import os
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -266,6 +270,22 @@ class HoldsAMessage(Shifted):
     message = property(lambda self: self.held)
 
 
+class Linked(Shifted):
+    """Its settings are functions and a reference to itself."""
+
+    def __init__(self, link):
+        self.link = link
+        self.family = NormalMessage
+        self.owner = self
+        self.bands = {"g", "r", "i", "z"}
+
+    message = property(lambda self: self.family(self.link(3.0), 1.0))
+
+
+def times(factor):
+    return lambda x: factor * x
+
+
 class Vector(Shifted):
     def __call__(self, x):
         return np.full(3, -0.5 * x ** 2)
@@ -291,6 +311,9 @@ def test__output_folder_depends_on_the_class_and_every_setting():
         lambda: Mirrored(3.0),
         lambda: HoldsAMessage(NormalMessage(0.0, 1.0)),
         lambda: HoldsAMessage(NormalMessage(5.0, 0.1)),
+        lambda: Linked(times(1.0)),
+        lambda: Linked(times(-1.0)),
+        lambda: Linked(functools.partial(np.multiply, 2.0)),
     ]
     assert [identity(f()) for f in functions] == [identity(f()) for f in functions]
     assert len({identity(f()) for f in functions}) == len(functions)
@@ -321,7 +344,7 @@ def test__derivatives_of_the_factor_are_kept(vjp):
 def test__uniform_prior_and_hierarchical_factor():
     """
     A factor whose prior has no closed form is fitted by the optimiser of the graph, next to
-    factors of every other kind, and one with its own optimiser is given no warning.
+    one that has, an `AnalysisFactor` and a `HierarchicalFactor`.
     """
     u = af.UniformPrior(lower_limit=-10.0, upper_limit=10.0)
     theta = af.GaussianPrior(mean=0.0, sigma=2.0)
@@ -332,18 +355,80 @@ def test__uniform_prior_and_hierarchical_factor():
     graph = g.FactorGraphModel(
         g.AnalysisFactor(af.Collection(theta=theta), analysis=Measurement(1.0)),
         g.LinearGaussianFactor(u, y=theta, sigma=SCATTER),
+        g.LinearGaussianFactor(theta, y=2.0, sigma=SCATTER),
         hierarchical,
     )
     mean_field = fit(graph).updated_ep_mean_field.mean_field
 
-    # theta: the prior, the measurement and the population, whose mean has a width of 1
-    precision = 1 / 4 + 1 / NOISE ** 2 + 1 / 2
-    mean = 1 / NOISE ** 2 / precision
+    # theta: the prior, the measurement, the closed form factor, and the population, whose
+    # mean has a width of 1
+    precision = 1 / 4 + 1 / NOISE ** 2 + 1 / SCATTER ** 2 + 1 / 2
+    mean = (1 / NOISE ** 2 + 2 / SCATTER ** 2) / precision
     assert mean_field[theta].mean == pytest.approx(mean, rel=1e-2)
     assert mean_field[u].mean == pytest.approx(mean, rel=1e-2)
     assert mean_field[u].variance == pytest.approx(
         SCATTER ** 2 + 1 / precision, rel=2e-2
     )
+
+
+def test__output_folder_is_the_same_in_the_next_run():
+    script = (
+        "import autofit as af; from autofit import graphical as g\n"
+        "from test_autofit.graphical.test_declarative_exact import Linked, times\n"
+        "x = af.GaussianPrior(mean=0.0, sigma=1.0)\n"
+        "factor = g.Factor(Linked(times(2.0)), x, name='f', arg_names=['x'])\n"
+        "print('identity', g.FactorGraphModel(factor).model_factors[0].identity)"
+    )
+    runs = [
+        subprocess.run(
+            [sys.executable, "-c", script],
+            env={
+                **os.environ,
+                "PYTHONHASHSEED": seed,
+                "PYTHONPATH": os.pathsep.join(map(os.path.abspath, filter(None, sys.path))),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.partition("identity")[2]
+        for seed in ("1", "2")
+    ]
+    assert runs[0] and runs[0] == runs[1]
+
+
+def test__density_that_is_not_defined_everywhere():
+    """
+    The closed form does not evaluate the density.
+    """
+
+    class LogDensity(Shifted):
+        def __call__(self, x):
+            if x <= 0.0:
+                raise ValueError("math domain error")
+            return super().__call__(x)
+
+    class NoDensity(Shifted):
+        def __call__(self, x):
+            raise NotImplementedError
+
+    for function in (LogDensity(2.0), NoDensity(2.0)):
+        x = af.GaussianPrior(mean=0.0, sigma=1.0)
+        graph = g.FactorGraphModel(g.Factor(function, x, name="f", arg_names=["x"]))
+        assert fit(graph).updated_ep_mean_field.mean_field[x].mean == pytest.approx(1.0)
+        assert graph.model_factors[0].identity
+
+
+def test__search_on_a_factor_without_a_closed_form(tmp_path):
+    x = af.UniformPrior(lower_limit=-10.0, upper_limit=10.0)
+    graph = g.FactorGraphModel(g.LinearGaussianFactor(x, y=1.0, sigma=0.5))
+    result = graph.optimise(
+        af.DynestyStatic(nlive=50, number_of_cores=1, seed=1),
+        paths=af.DirectoryPaths(name="exact_search", path_prefix=str(tmp_path)),
+        max_steps=1,
+    )
+    message = result.updated_ep_mean_field.mean_field[x]
+    assert message.mean == pytest.approx(1.0, abs=0.15)
+    assert message.variance ** 0.5 == pytest.approx(0.5, rel=0.25)
 
 
 def test__no_warning_with_an_optimiser_of_its_own(caplog):
@@ -390,8 +475,12 @@ def test__refused():
         g.FactorGraphModel(g.Factor(lambda a: -(a ** 2), x))
     with pytest.raises(TypeError, match="must be a prior"):
         g.FactorGraphModel(g.LinearGaussianFactor(x, y=y, sigma=1.0))
-    with pytest.raises(TypeError, match="priors, which are scalars"):
+    with pytest.raises(TypeError, match="which are scalars|returns arrays"):
         g.FactorGraphModel(NormalMessage(np.zeros(3), np.ones(3)).as_factor(x))
+    with pytest.raises(TypeError, match="closed form update"):
+        g.FactorGraphModel(
+            g.LinearGaussianFactor(x, y=np.zeros(3), sigma=1.0, A=np.ones((3, 2)))
+        )
     with pytest.raises(TypeError, match="one number"):
         g.FactorGraphModel(g.Factor(Vector(1.0), x, name="f", arg_names=["x"]))
     with pytest.raises(TypeError, match="give others with arg_names"):

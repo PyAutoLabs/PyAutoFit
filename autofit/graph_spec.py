@@ -1747,7 +1747,8 @@ class _Extractor:
 
         ``hyper_parameters`` + ``shared_across_datasets`` +
         ``per_dataset`` x ``datasets`` reconciles to
-        ``unique_sampled_scalars``: the point of the split is that a
+        ``unique_sampled_scalars``, unless a prior is only in factors with a closed form
+        EP update, which are no datasets: the point of the split is that a
         hyper-parameter is *not* one of the per-dataset parameters, and the
         footer must say so (review: "include the two free hyperparameters in
         the accounting, separately from the three parameters per dataset").

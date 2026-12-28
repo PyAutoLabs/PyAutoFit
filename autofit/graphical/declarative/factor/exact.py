@@ -15,8 +15,13 @@ from .abstract import AbstractModelFactor
 
 def _identity_of(value) -> List[str]:
     """
-    A setting of a factor as strings to hash: an array by its shape and bytes, as a matrix
-    can be large.
+    A setting of a factor as strings to hash: a number, a text, a message or an array, or a
+    list of them. An array has its shape and bytes, as a matrix can be large.
+
+    Raises
+    ------
+    TypeError
+        If it is anything else, which need not look the same in the next run of a script.
     """
     from hashlib import md5
 
@@ -38,35 +43,17 @@ def _identity_of(value) -> List[str]:
         array = np.asarray(value)
         if array.dtype.kind in "biuf":
             array = array.astype(float)
-        elif array.dtype.kind != "c":
+            return [str(array.shape), md5(array.tobytes()).hexdigest()]
+        if array.dtype.kind in "US":
             return [str(array.shape), str(array.tolist())]
-        return [str(array.shape), md5(array.tobytes()).hexdigest()]
-    if callable(value):
-        return _identity_of_callable(value)
-    return Identifier(value).hash_list
+    raise TypeError(type(value).__name__)
 
 
-def _identity_of_callable(function) -> List[str]:
+def _rounded(values) -> List[str]:
     """
-    A function by its name and defaults, or an object that can be called by its class and
-    attributes.
+    Numbers as strings to hash, without the last digits, which differ between machines.
     """
-    named = function if hasattr(function, "__qualname__") else type(function)
-    attributes = {
-        name: value
-        for name, value in getattr(function, "__dict__", {}).items()
-        if not (name.startswith("__") and name.endswith("__"))
-    }
-    if getattr(function, "__defaults__", None):
-        attributes["defaults"] = function.__defaults__
-    return [
-        f"{named.__module__}.{named.__qualname__}",
-        *(
-            part
-            for name in sorted(attributes)
-            for part in (name, *_identity_of(attributes[name]))
-        ),
-    ]
+    return [f"{float(value):.10g}" for value in np.ravel(values)]
 
 
 class ExactModelFactor(AbstractModelFactor):
@@ -120,14 +107,12 @@ class ExactModelFactor(AbstractModelFactor):
                 f"({', '.join(reserved)}): give others with arg_names"
             )
 
-        medians = [prior.value_for(0.5) for prior in factor.args]
+        # A density that cannot be evaluated here may be right elsewhere, or not needed
+        # for the closed form.
         try:
-            shape = np.shape(factor._factor(*medians))
-        except Exception as e:
-            raise TypeError(
-                f"the log density of {name} cannot be evaluated at the medians of its "
-                f"priors, which are scalars: {type(e).__name__}: {e}"
-            ) from e
+            shape = np.shape(factor._factor(*(p.value_for(0.5) for p in factor.args)))
+        except Exception:
+            shape = ()
         if shape not in ((), (1,)):
             raise TypeError(
                 f"the log density of {name} has the shape {shape}, but it has to be one "
@@ -159,6 +144,29 @@ class ExactModelFactor(AbstractModelFactor):
             **derivatives,
         )
 
+        try:
+            messages = self._update_at_priors()
+        except Exception as e:
+            raise TypeError(
+                f"the closed form update of {name} fails for the messages of its priors, "
+                f"which are scalars: {type(e).__name__}: {e}"
+            ) from e
+        if any(np.size(message.mean) != 1 for message in messages):
+            raise TypeError(
+                f"the closed form update of {name} returns arrays: priors are scalars, so "
+                f"a vector is a list of priors"
+            )
+
+    def _update_at_priors(self) -> tuple:
+        """
+        What the closed form returns for the messages of the priors, or nothing if it has
+        none for them.
+        """
+        messages = [prior.message for prior in self.args]
+        if self._has_exact_projection and not self._has_exact_projection(*messages):
+            return ()
+        return tuple((self._calc_exact_projection or self._calc_exact_update)(*messages))
+
     # The wrapped function takes its arguments by position.
     _factor_args = Factor._factor_args
 
@@ -188,10 +196,40 @@ class ExactModelFactor(AbstractModelFactor):
     @property
     def identity(self) -> List[str]:
         """
-        The class of the factor and its settings, such as the matrix and the data of a
-        `LinearGaussianFactor`, as strings to hash into the identifier of an EP run.
+        What identifies the factor, as strings to hash into the identifier of an EP run.
+
+        That is its class, its settings which are numbers, arrays, texts or messages, and
+        what it does: its log density at a few quantiles of its priors, and its closed form
+        update for their messages. The last two depend on settings of any kind, such as a
+        function.
         """
-        return _identity_of(self._factor)
+        cls = type(self._factor)
+        identity = [f"{cls.__module__}.{cls.__qualname__}"]
+        if isinstance(self._factor, MessageInterface):
+            identity.extend(_identity_of(self._factor))
+        else:
+            for name, value in sorted(getattr(self._factor, "__dict__", {}).items()):
+                try:
+                    identity.extend([name, *_identity_of(value)])
+                except TypeError:
+                    identity.append(type(value).__name__)
+
+        n = len(self.args)
+        quantiles = np.concatenate(
+            [
+                np.full((3, n), [[0.2], [0.5], [0.8]]),
+                np.random.default_rng(0).uniform(0.1, 0.9, size=(5, n)),
+            ]
+        )
+        for units in quantiles:
+            values = [prior.value_for(unit) for prior, unit in zip(self.args, units)]
+            try:
+                identity.extend(_rounded(self._factor(*values)))
+            except Exception as e:
+                identity.append(type(e).__name__)
+        for message in self._update_at_priors():
+            identity.extend(_rounded([*message.parameters, message.log_norm]))
+        return identity
 
     def visualize(
         self, paths: AbstractPaths, instance: ModelInstance, during_analysis: bool
