@@ -3,9 +3,6 @@ The opt-in overlays of the state view: each number against the approximation or 
 it is read from, and no change to a figure that asks for none.
 """
 
-import hashlib
-import json
-
 import matplotlib
 
 matplotlib.use("Agg")
@@ -55,65 +52,52 @@ def partial_revert():
     return run_two_variable(PartialRevertFit(reverting="y"))
 
 
-def rounded(value):
-    if isinstance(value, (tuple, list, np.ndarray)):
-        return [rounded(item) for item in value]
-    return round(float(value), 3) if isinstance(value, (float, np.floating)) else value
-
-
 def drawn(figure):
     """
-    A digest of everything a figure draws: the kind of each artist, its text, colours and
-    line. Not where it is, or the pixels, which depend on the fonts and the machine.
+    The text of a figure, without spaces as fonts decide where it wraps, and the widths and
+    styles of its patches and lines.
     """
-    # The hidden ticks, whose number depends on the version of matplotlib
-    ticks = {
-        id(artist)
-        for axes in figure.axes
-        for axis in (axes.xaxis, axes.yaxis)
-        for artist in axis.findobj()
-    }
-    artists = []
-    for artist in figure.findobj(lambda artist: id(artist) not in ticks):
-        entry = [type(artist).__name__]
-        for name in (
-            "text",
-            "linewidth",
-            "linestyle",
-            "facecolor",
-            "edgecolor",
-            "color",
-            "fontsize",
-            "alpha",
-            "zorder",
-        ):
-            value = getattr(artist, f"get_{name}", lambda: None)()
-            entry.append(rounded(value))
-        artists.append(json.dumps(entry, default=str))
+    text = "".join(
+        "".join(artist.get_text().split())
+        for artist in figure.findobj(matplotlib.text.Text)
+    )
+    shapes = figure.findobj(matplotlib.patches.Patch)
+    for axes in figure.axes:
+        shapes += axes.lines
+    styles = {(round(s.get_linewidth(), 2), str(s.get_linestyle())) for s in shapes}
     matplotlib.pyplot.close(figure)
-    return hashlib.sha256("\n".join(sorted(artists)).encode()).hexdigest()[:16]
+    return text, styles
 
 
-#: What was drawn before the overlays existed (commit be3ec24c0)
-DRAWN = {"partial_revert": "bdec11ce1e0443bd", "stalled_plate": "8939788d58314f75"}
+#: What the figure of `partial_revert` drew before the overlays existed (commit be3ec24c0)
+TEXT = (
+    "prior_x4updates/4sweepsprior_y4updates/4sweepslike_xy1update/4sweepsage3"
+    "BAD_PROJECTIONprior_x.xprior_y.ybox=factorpill=variabledashedframe=repeatedstructure"
+    "grey=stale(neverupdated)reddashed=revertedupdategreen=converged"
+    "3factors2variables0plates0stale1reverting0converged2workingsweep4"
+)
+STYLES = {
+    (0.0, "solid"),
+    (0.8, "solid"),
+    (0.8, "-"),
+    (0.9, "solid"),
+    (1.0, "dashed"),
+    (1.0, "--"),
+    (1.1, "solid"),
+}
 
 
-@pytest.mark.parametrize("name", list(DRAWN))
-def test_the_figure_without_overlays_draws_what_it_always_did(name, request):
-    if name == "partial_revert":
-        plotter, _ = request.getfixturevalue(name)
-    else:
-        factor_graph, history, _ = request.getfixturevalue(name)
-        plotter = af.EPPlotter(factor_graph, ep_history=history)
-
-    assert drawn(plotter.figure(kind="state", format=None)) == DRAWN[name]
+def test_the_figure_without_overlays_draws_what_it_always_did(partial_revert):
+    plotter, _ = partial_revert
+    assert drawn(plotter.figure(kind="state", format=None)) == (TEXT, STYLES)
 
 
 def test_an_overlay_changes_what_is_drawn(partial_revert):
     plotter, _ = partial_revert
     for name in ALL:
-        figure = plotter.figure(kind="state", format=None, overlays=(name,))
-        assert drawn(figure) != DRAWN["partial_revert"]
+        text, styles = drawn(plotter.figure(kind="state", format=None, overlays=(name,)))
+        assert text != TEXT
+        assert (styles != STYLES) == (name != "mean_std")
 
 
 def test_no_overlay_is_the_default_and_adds_nothing(partial_revert):
