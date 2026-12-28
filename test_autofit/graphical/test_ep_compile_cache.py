@@ -5,6 +5,7 @@ likelihood never carries over anything of an earlier step (``autofit.non_linear.
 Under ``jax.jit`` the Python body of a likelihood runs only while it is traced, so counting
 its calls counts the traces. The JAX trace preflight and the search share one trace.
 """
+import dataclasses
 import functools
 import gc
 import io
@@ -331,6 +332,29 @@ class TreeLatent(PriorLatent):
         return (parameters[0] - doubled.priors_ordered_by_id[0].mean,)
 
 
+@dataclasses.dataclass(frozen=True)
+class TimesMean:
+    prior: af.GaussianPrior
+
+    def __call__(self, value):
+        return np.asarray(value * self.prior.mean)
+
+
+class CallbackLatent(PriorLatent):
+    """The callback equals that of the step before, as priors are compared by their id."""
+
+    @staticmethod
+    def variables(analysis, parameters, model):
+        import jax
+
+        callback = TimesMean(model.priors_ordered_by_id[0])
+        return (
+            jax.pure_callback(
+                callback, parameters[0], parameters[0], vmap_method="sequential"
+            ),
+        )
+
+
 def scaled_by(state):
     def variables(analysis, parameters, model):
         return (parameters[0] * state["scale"],)
@@ -350,7 +374,13 @@ class ClosureLatent(PriorLatent):
 @pytest.mark.parametrize("batch_mode", ["vmap", "jit"])
 @pytest.mark.parametrize(
     "latent, n_compiled",
-    [(WidthLatent, 1), (PriorLatent, 3), (TreeLatent, 3), (ClosureLatent, 3)],
+    [
+        (WidthLatent, 1),
+        (PriorLatent, 3),
+        (TreeLatent, 3),
+        (CallbackLatent, 3),
+        (ClosureLatent, 3),
+    ],
 )
 def test__latent_variables_are_compiled_once(latent, n_compiled, batch_mode):
     class LatentAnalysis(CountingAnalysis):

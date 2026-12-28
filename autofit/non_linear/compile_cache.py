@@ -38,6 +38,7 @@ import os
 import pickle
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import Enum
 from functools import lru_cache
 from types import (
     BuiltinFunctionType,
@@ -491,7 +492,13 @@ def _is_same(a, b) -> bool:
             return a is b
     if isinstance(a, float):
         return a.hex() == b.hex()
-    return a is b or bool(a == b)
+    if a is b:
+        return True
+    # The object of a callback can equal one that holds the priors of another step, as
+    # priors are compared by id.
+    is_plain = isinstance(a, (str, bytes, int, complex, Enum, np.dtype))
+    is_of_jax = type(a).__module__.split(".")[0] in ("jax", "jaxlib")
+    return (is_plain or (is_of_jax and not callable(a))) and bool(a == b)
 
 
 def _is_same_jaxpr(a, b) -> bool:
@@ -573,8 +580,8 @@ def reuses_log_posterior() -> bool:
 
     In one compiled function the compiler can combine the last operations of the log
     likelihood with the priors and round once, or work out an ``(x - mean) ** 2`` of both
-    once. In two it cannot, so a log posterior can differ by a few 1e-16 of its value from
-    that without reuse.
+    once. In two it cannot, so a log posterior can differ from that without reuse, by a few
+    1e-16 of the log likelihood.
     """
     return os.environ.get(EP_REUSE_LOG_POSTERIOR_ENV, "0") == "1"
 
