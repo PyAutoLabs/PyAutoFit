@@ -205,13 +205,20 @@ class Point:
 class RadiusAnalysis(af.Analysis):
     """The likelihood of a radius around a point on both axes."""
 
-    def __init__(self, origin):
+    def __init__(self, origin, how="as it is"):
         super().__init__(use_jax=True)
         self.origin = origin
+        self.how = how
 
     def log_likelihood_function(self, instance):
         traces.append(instance)
-        x, y = instance.x - self.origin, instance.y - self.origin
+        origin = {
+            "worked out": lambda: self._xp.asarray(self.origin * 2) / 2,
+            "from an array": lambda: self._xp.asarray(np.full(200, self.origin))[3],
+        }.get(self.how, lambda: self.origin)()
+        x, y = instance.x - origin, instance.y - origin
+        if self.how == "in one array":
+            x, y = self._xp.array([instance.x, instance.y]) - np.full(2, self.origin)
         radius = self._xp.sqrt(x**2 + y**2)
         return -0.5 * ((radius - 0.4) / 0.05) ** 2 - 0.5 * (instance.scale - 1.0) ** 2
 
@@ -220,8 +227,17 @@ class RadiusAnalysis(af.Analysis):
 @pytest.mark.parametrize(
     "prior_cls", [af.GaussianPrior, af.TruncatedGaussianPrior, af.LogGaussianPrior]
 )
-@pytest.mark.parametrize("origin", [0.0, 1.3])
-def test__a_square_shared_by_a_prior_and_the_likelihood(origin, prior_cls, kind):
+@pytest.mark.parametrize(
+    "origin, how",
+    [
+        (0.0, "as it is"),
+        (1.3, "as it is"),
+        (1.3, "worked out"),
+        (1.3, "from an array"),
+        (1.3, "in one array"),
+    ],
+)
+def test__a_square_shared_by_a_prior_and_the_likelihood(origin, how, prior_cls, kind):
     """
     XLA works out `(x - origin) ** 2` once if it is in one function twice, which changes the
     last bit of some log posteriors: 27 of 500 here. Such a step has one function.
@@ -229,7 +245,7 @@ def test__a_square_shared_by_a_prior_and_the_likelihood(origin, prior_cls, kind)
     limits = {}
     if prior_cls is af.TruncatedGaussianPrior:
         limits = dict(lower_limit=-9.0, upper_limit=9.0)
-    analysis, cache = RadiusAnalysis(origin), CompiledObjectives()
+    analysis, cache = RadiusAnalysis(origin, how), CompiledObjectives()
     vectors = np.exp(0.7 * np.random.default_rng(5).normal(size=(500, 3)))
 
     def evaluate(model, **kwargs):
@@ -334,15 +350,18 @@ class PriorLatent(af.Latent):
 
 
 class TolerantLatent(PriorLatent):
-    """Goes on without the mean if the prior has none."""
+    """Hides any error, and keeps the model, which is as usable as any other."""
+
+    kept = []
 
     @staticmethod
     def variables(analysis, parameters, model):
         latent_traces.append(model)
         prior = model.priors_ordered_by_id[0]
+        TolerantLatent.kept.append(model)
         try:
             spread = prior.message.sigma
-        except Exception:
+        except:  # noqa: E722
             spread = 0.0
         return (parameters[0] - getattr(prior, "mean", 0.0) + spread,)
 
@@ -401,6 +420,19 @@ def test__latent_variables_are_compiled_once(latent, n_traces, batch_mode):
             s.kwargs for s in expected.sample_list
         ]
         latent_traces[:] = latent_traces[: n_traces or 0]
+
+        for kept in TolerantLatent.kept:
+            kept = pickle.loads(pickle.dumps(kept))
+            assert {type(prior) for prior in kept.priors} == {af.GaussianPrior}
+            assert {prior.mean for prior in kept.priors} == {mean}
+        TolerantLatent.kept.clear()
+
+
+def test__a_list_of_parameters():
+    model, analysis = make_model(), make_analysis()
+    kwargs = dict(fom_is_log_likelihood=False)
+    objective = fitness_from(model, analysis, CompiledObjectives(), **kwargs).objective
+    assert float(objective("scalar")(list(VECTOR))) == float(objective("scalar")(VECTOR))
 
 
 def test__log_likelihood_and_chi_squared_are_kept_apart():

@@ -19,8 +19,7 @@ has baked in decides whether it can be reused:
   would share an expression (``shares_a_square``). Its gradient, which only the minimizers
   use, is never put in the cache: EP does not take them.
 - The function of the **latent variables** (``analysis.latent``) is given a model, and could
-  read the parameters of its priors. It is compiled with a model whose priors have none. If
-  it asks for one it is compiled at every step.
+  read the parameters of its priors. It is reused until it does (``_record_reads``).
 
 A search that compiles its own loop around the likelihood (NUTS, SMC, NSS and
 ``MultiStartGradient``) still compiles that loop at every step.
@@ -45,7 +44,7 @@ from types import (
     MethodType,
     ModuleType,
 )
-from typing import Callable, Hashable, Optional
+from typing import Callable, Hashable, Optional, Tuple
 
 import numpy as np
 
@@ -340,6 +339,9 @@ class _Entry:
             and analysis_fingerprint in self.analysis_fingerprints
         )
 
+    def do_not_reuse(self):
+        self.reusable = False
+
     @contextmanager
     def trace(self):
         """
@@ -464,7 +466,7 @@ def reuse_for_latents(compiled_objectives: Optional[CompiledObjectives]):
         _latent_objectives.reset(token)
 
 
-#: Arrays of constants with more elements are data, which XLA does not take apart.
+#: Constant arrays up to this size are worked out, to find the numbers taken from them.
 _MAX_CONSTANTS = 100
 
 #: Operations whose constants are not subtracted from anything.
@@ -473,33 +475,92 @@ _NOT_AN_OFFSET = frozenset(
 )
 
 
-def _constants_in(jaxpr, constants=()) -> set:
+def _constants_in(jaxpr, constants, arguments, size) -> Tuple[set, list]:
     """
-    The magnitudes of the numbers written in a traced function, in any function it calls and
-    in its small arrays, other than those of `_NOT_AN_OFFSET`.
-    """
-    values = [constant for constant in constants if np.size(constant) <= _MAX_CONSTANTS]
-    found = set()
-    for equation in jaxpr.eqns:
-        if equation.primitive.name not in _NOT_AN_OFFSET:
-            # A literal is the only variable with a value
-            values.extend(v.val for v in equation.invars if hasattr(v, "val"))
-        parameters = list(equation.params.values())
-        while parameters:
-            parameter = parameters.pop()
-            if isinstance(parameter, (tuple, list)):
-                parameters.extend(parameter)
-            elif hasattr(getattr(parameter, "jaxpr", parameter), "eqns"):
-                found |= _constants_in(
-                    getattr(parameter, "jaxpr", parameter),
-                    getattr(parameter, "consts", ()),
-                )
+    The magnitudes of the numbers in a traced function which may be subtracted from
+    something, and the outputs of the function which are known.
 
-    for value in values:
-        value = np.asarray(value)
-        if value.dtype.kind in "iuf" and value.size <= _MAX_CONSTANTS:
-            found.update(np.abs(value.astype(np.float32)).ravel().tolist())
-    return found
+    They are the numbers written in it, other than those of `_NOT_AN_OFFSET`, and those it
+    works out from constants alone, which XLA does when it compiles. The elements of an array
+    are among them if it has at most ``size``, as it may be subtracted from an array of
+    parameters. A longer one, such as a grid of pixels, is subtracted in a loop, which shares
+    nothing with a prior.
+
+    Parameters
+    ----------
+    jaxpr
+        The traced function.
+    constants
+        The values of its constants.
+    arguments
+        The values of its arguments, with `None` for one that is not known.
+    size
+        The number of parameters.
+    """
+    known = dict(zip(jaxpr.constvars, constants))
+    known.update(
+        (v, value) for v, value in zip(jaxpr.invars, arguments) if value is not None
+    )
+    found, numbers = set(), list(known.values())
+
+    def value_of(variable):
+        # A literal is the only variable with a value, and cannot be hashed
+        return variable.val if hasattr(variable, "val") else known.get(variable)
+
+    for equation in jaxpr.eqns:
+        inputs = [value_of(v) for v in equation.invars]
+        if equation.primitive.name not in _NOT_AN_OFFSET:
+            numbers.extend(v.val for v in equation.invars if hasattr(v, "val"))
+
+        outputs = [None] * len(equation.outvars)
+        inner = list(_jaxprs_in(equation.params.values()))
+        for jaxpr_, constants_ in inner:
+            # A function that is called has the inputs of the equation as its arguments
+            called = len(inner) == 1 and len(jaxpr_.invars) == len(inputs)
+            called = called and equation.primitive.name not in ("scan", "while", "cond")
+            found_, outputs_ = _constants_in(
+                jaxpr_, constants_, inputs if called else (), size
+            )
+            found |= found_
+            if called and len(outputs_) == len(outputs):
+                outputs = outputs_
+
+        if (
+            not inner
+            and all(value is not None for value in inputs)
+            and sum(np.prod(v.aval.shape) for v in equation.outvars) <= _MAX_CONSTANTS
+        ):
+            try:
+                result = equation.primitive.bind(*inputs, **equation.params)
+            except Exception:
+                # An operation that is not worked out one at a time, such as a callback
+                continue
+            outputs = result if equation.primitive.multiple_results else [result]
+
+        for variable, output in zip(equation.outvars, outputs):
+            if output is not None:
+                known[variable] = output
+                numbers.append(output)
+
+    for number in numbers:
+        if np.size(number) <= size:
+            number = np.asarray(number)
+            if number.dtype.kind in "iuf":
+                found.update(np.abs(number.astype(np.float32)).ravel().tolist())
+    return found, [value_of(v) for v in jaxpr.outvars]
+
+
+def _jaxprs_in(parameters):
+    """
+    The functions in the parameters of an equation, each with its constants.
+    """
+    for parameter in parameters:
+        if isinstance(parameter, (tuple, list)):
+            yield from _jaxprs_in(parameter)
+        else:
+            jaxpr = getattr(parameter, "jaxpr", parameter)
+            if hasattr(jaxpr, "eqns"):
+                yield jaxpr, getattr(parameter, "consts", ())
 
 
 def _squared_means(model) -> set:
@@ -535,8 +596,8 @@ def shares_a_square(model, log_likelihood: Callable, parameters) -> bool:
     model
         The model of this step, with its priors.
     log_likelihood
-        The jitted log likelihood. It is traced if it has not been for such ``parameters``,
-        and that trace serves the next call too.
+        The jitted log likelihood, as `jax_objective` returns it. It is traced if it has not
+        been for such ``parameters``, and that trace serves the next call too.
     parameters
         What it is called with.
     """
@@ -546,39 +607,65 @@ def shares_a_square(model, log_likelihood: Callable, parameters) -> bool:
     if 0.0 in means:
         return True
 
-    traced = log_likelihood.trace(parameters).jaxpr
-    return not means.isdisjoint(_constants_in(traced.jaxpr, traced.consts))
+    import jax
+
+    # Kept with the likelihood, for the later steps
+    constants = log_likelihood.__dict__.setdefault("constants", {})
+    key = parameters.shape, parameters.dtype
+    if key not in constants:
+        traced = log_likelihood.__wrapped__.trace(parameters).jaxpr
+        # The preflight asks within a trace of its own
+        with jax.ensure_compile_time_eval():
+            constants[key], _ = _constants_in(
+                traced.jaxpr, traced.consts, (), size=parameters.shape[-1]
+            )
+    return not means.isdisjoint(constants[key])
 
 
-class _DistributionRead(BaseException):
+def _plain_prior(cls, attributes: dict):
     """
-    A function that may be reused asked for the distribution of a prior.
+    A prior of the class ``cls`` with these ``attributes``.
     """
+    prior = object.__new__(cls)
+    prior.__dict__.update(attributes)
+    return prior
 
 
-class _NoDistribution:
+def _record_reads(model, on_read: Callable):
     """
-    Stands for the distribution of a prior in a function that is reused.
-
-    What it raises is not an ``AttributeError`` or any other ``Exception``, so that neither
-    ``getattr(prior, "mean", 0.0)`` nor an ``except Exception`` goes on without the value.
-    """
-
-    def __getattr__(self, name):
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        raise _DistributionRead(name)
-
-
-def _without_distributions(model):
-    """
-    A copy of ``model`` whose priors have an id but no distribution.
+    A copy of ``model`` whose priors call ``on_read`` whenever their distribution is read, by
+    a trace or later by a callback, or when they are copied, as a copy does not.
     """
     model = copy.deepcopy(model)
+
+    def recording(cls):
+        def get(prior):
+            on_read()
+            return prior.__dict__["message"]
+
+        def set_(prior, message):
+            prior.__dict__["message"] = message
+
+        def reduce(prior, protocol):
+            on_read()
+            return _plain_prior, (cls, prior.__dict__)
+
+        return type(
+            cls.__name__,
+            (cls,),
+            {
+                "__module__": cls.__module__,
+                "__qualname__": cls.__qualname__,
+                "__doc__": cls.__doc__,
+                "__reduce_ex__": reduce,
+                "message": property(get, set_),
+            },
+        )
+
+    classes = {cls: recording(cls) for cls in {type(prior) for prior in model.priors}}
     for prior in model.priors:
-        prior.message = _NoDistribution()
-        # Not None: `Prior.has_constructor_message` is then False, as in every EP step
-        prior._constructor_message = _raw_object
+        if type(prior) in classes:
+            prior.__class__ = classes[type(prior)]
     return model
 
 
@@ -614,11 +701,12 @@ def compiled_latents(
         return new()
 
     def build(trace):
-        bare_model = _without_distributions(model)
+        entry = trace.__self__
+        recorded = _record_reads(model, on_read=entry.do_not_reuse)
 
         def compute(parameters):
             with trace():
-                return variables(analysis, parameters, model=bare_model)
+                return variables(analysis, parameters, model=recorded)
 
         return transform(compute)
 
@@ -631,22 +719,7 @@ def compiled_latents(
             also=variables,
         )
     except Exception:
-        # A model that has to have distributions to be copied
+        # A model that cannot be copied
         reused = None
 
-    if reused is None:
-        return new()
-
-    own = []
-
-    def compute_latents(parameters):
-        if not own:
-            try:
-                return reused(parameters)
-            except (_DistributionRead, Exception):
-                # If it is not that they read the distribution of a prior, the cause is
-                # raised again by the function that is not reused.
-                own.append(new())
-        return own[0](parameters)
-
-    return compute_latents
+    return new() if reused is None else reused

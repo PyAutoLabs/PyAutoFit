@@ -1618,11 +1618,14 @@ class Fitness:
 
         def in_one_function(parameters):
             if not shares:
+                if not hasattr(parameters, "dtype"):
+                    parameters = np.asarray(parameters)
+                dtype = jax.dtypes.canonicalize_dtype(parameters.dtype)
                 shares.append(
                     shares_a_square(
                         self.model,
-                        log_likelihood.__wrapped__,
-                        jax.ShapeDtypeStruct(parameters.shape, parameters.dtype),
+                        log_likelihood,
+                        jax.ShapeDtypeStruct(parameters.shape, dtype),
                     )
                 )
             return shares[0]
