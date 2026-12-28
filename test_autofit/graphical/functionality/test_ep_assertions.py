@@ -9,6 +9,9 @@ from autofit import exc
 from autofit import graphical as graph
 from autofit.graphical.expectation_propagation.identity import ep_identity_from
 from autofit.graphical.expectation_propagation.optimiser import factor_step
+from autofit.graphical.expectation_propagation.search_factor_optimiser import (
+    check_assertions_can_be_met,
+)
 from autofit.graphical.utils import StatusFlag
 from autofit.messages.normal import NormalMessage
 
@@ -106,3 +109,11 @@ def test_assertions_change_the_output_folder():
     without = af.Model(af.ex.Gaussian)
     assert "assertions_enforced" in identity(make_component())
     assert "assertions_enforced" not in identity(without)
+
+
+def test_assertions_that_few_points_meet_are_not_refused():
+    # Seven ordered parameters: one point in 5040
+    model = af.Collection([af.UniformPrior(0.0, 10.0) for _ in range(7)])
+    for i in range(6):
+        model.add_assertion(model[i] < model[i + 1])
+    check_assertions_can_be_met(model)

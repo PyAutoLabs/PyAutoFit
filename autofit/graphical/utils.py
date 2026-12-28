@@ -292,6 +292,7 @@ class Status:
     flag: StatusFlag = StatusFlag.SUCCESS
     result: Optional[Result] = None
     changed: Optional[VariableData] = None
+    held: bool = False
 
     def __init__(
             self,
@@ -301,6 +302,7 @@ class Status:
             flag: StatusFlag = StatusFlag.SUCCESS,
             result: Optional[Result] = None,
             changed: Optional[VariableData] = None,
+            held: bool = False,
     ):
         """
         Parameters
@@ -321,6 +323,9 @@ class Status:
             projection is named even when its factor's other variables
             update. ``None`` when the update never reached the mean-field
             projection.
+        held
+            Whether the updater kept a message as it was with a delta of 0. That the
+            message did not move is then no sign of convergence.
         """
         self.success = success
         self.messages = messages
@@ -328,9 +333,10 @@ class Status:
         self.flag = flag
         self.result = result
         self.changed = changed
+        self.held = held
 
     def __iter__(self):
-        # `changed` is deliberately absent: the 4-tuple unpack in
+        # `changed` and `held` are deliberately absent: the 4-tuple unpack in
         # `MeanField.update_factor_mean_field` depends on this arity.
         return iter((self.success, self.messages, self.updated, self.flag))
 
@@ -352,6 +358,7 @@ class Status:
             updated=self.updated,
             flag=self.flag,
             changed=self.changed,
+            held=self.held,
         )
 
 

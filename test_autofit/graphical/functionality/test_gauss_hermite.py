@@ -357,3 +357,32 @@ def test__second_mode_inside_the_cavity_is_not_missed():
 
     _, status = _project(function, {x: NormalMessage(0.3, 1.0)})
     assert not _is_refined(status)
+
+
+@pytest.mark.parametrize("sigma", [3.0, 1e3, 1e7])
+def test__wide_cavity_is_refined(sigma):
+    x = graph.Variable("x")
+    dist, status = _project(
+        lambda x: -0.5 * ((x - 1.0) / 0.5) ** 2, {x: NormalMessage(1.0, sigma)}
+    )
+    assert _is_refined(status)
+    if sigma > 10:
+        assert dist[x].mean == pytest.approx(1.0, abs=1e-3)
+        assert dist[x].sigma == pytest.approx(0.5, abs=1e-3)
+
+
+def test__variable_without_a_cavity_message_is_refined():
+    x, y = graph.variables("x, y")
+
+    def function(x, y):
+        return 3.0 * (x + y) - np.exp(x + y)
+
+    start = {x: NormalMessage(0.0, 0.3), y: NormalMessage(0.0, 1.0)}
+    factor = graph.Factor(function, x, y)
+    cavity = graph.MeanField({x: start[x]})
+    _, status = af.LaplaceOptimiser(n_gauss_hermite=11).optimise(
+        graph.FactorApproximation(
+            factor, cavity, graph.MeanField(start), graph.MeanField(start)
+        )
+    )
+    assert _is_refined(status)

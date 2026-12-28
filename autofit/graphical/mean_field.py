@@ -585,9 +585,9 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             The factor's previous message distribution ``q_a_old`` (required
             when ``delta < 1`` and as the fallback for invalid projections).
         delta
-            Damping coefficient in [0, 1]; scalar or per-variable MeanField. With a
-            scalar 0 the message stays as it is and the status is not a success, so
-            that a run does not take it for convergence.
+            Damping coefficient in [0, 1]; scalar or per-variable MeanField. With 0
+            the message stays as it is and the status is ``held``, so that a run does
+            not take it for convergence.
         status
             Status carried through from the factor optimisation.
         invalid_projection
@@ -636,20 +636,13 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                     changed=status.changed,
                 ),
             )
-        if not isinstance(delta, MeanField) and np.all(delta == 0):
-            # Held on purpose, which is neither a rejection nor a sign of convergence:
-            # without `success` the run does not stop on it.
-            return (
-                last_dist,
-                Status(
-                    success=False,
-                    messages=messages + ("factor message held: delta is 0",),
-                    updated=False,
-                    flag=StatusFlag.NO_CHANGE,
-                    result=status.result,
-                    changed=VariableData({v: True for v in self}),
-                ),
-            )
+        # Kept as it is on purpose, which is no sign of convergence
+        held = any(
+            np.all(d == 0)
+            for d in (delta.values() if isinstance(delta, MeanField) else (delta,))
+        )
+        if held:
+            messages += ("a factor message is held: its delta is 0",)
         try:
             with LogWarnings(
                 logger=_log_projection_warnings, action="always"
@@ -743,6 +736,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                 flag=flag,
                 result=status.result,
                 changed=changed,
+                held=held,
             ),
         )
 
@@ -754,7 +748,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         """
         if not isinstance(delta, MeanField):
             delta = dict.fromkeys(self.keys(), delta)
-        dists = {}
+        last_dist, dists = {} if last_dist is None else last_dist, {}
         for v, message in self.items():
             last, cavity = last_dist.get(v, 1.0), cavity_dist.get(v, 1.0)
             # A message to the power zero has no finite mean, so a delta of exactly one

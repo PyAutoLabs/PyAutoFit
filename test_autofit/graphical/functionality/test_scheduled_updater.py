@@ -310,3 +310,38 @@ def test_a_delta_for_each_element():
     precision = delta * (1 - 0.25) + (1 - delta) / 9
     assert status.success
     assert new[x].sigma == pytest.approx(precision**-0.5)
+
+
+def test_a_held_factor_keeps_its_result_and_the_evidence_is_right():
+    approx = make_star(6)
+    held = approx.factor_graph.factors[0]
+
+    def run(updater, start):
+        optimiser = graph.EPOptimiser(
+            approx.factor_graph,
+            default_optimiser=LinkOptimiser(),
+            updater=updater,
+            ep_history=EPHistory(kl_tol=1e-8),
+            paths=False,
+        )
+        return optimiser, optimiser.run(start, max_steps=60)
+
+    _, converged = run(None, approx)
+    optimiser, result = run(af.FactorUpdater({held: 0.0}), converged)
+    assert result.log_evidence == pytest.approx(converged.log_evidence, abs=1e-6)
+    history = optimiser.ep_history[held]
+    assert len(history.successes) == len(history.history)
+    assert history.updates == []
+
+
+def test_a_variable_with_a_delta_of_zero_is_not_convergence():
+    x, y = graph.variables("x, y")
+    messages = {x: NormalMessage(0.0, 1.0), y: NormalMessage(0.0, 1.0)}
+    cavity = graph.MeanField({v: NormalMessage(0.0, 2.0) for v in messages})
+    delta = graph.MeanField({x: 0.0, y: 1.0})
+    last = graph.MeanField({v: NormalMessage(1.0, 3.0) for v in messages})
+    new, status = graph.MeanField(messages).update_factor_mean_field(
+        cavity, last, delta=delta
+    )
+    assert status.success and status.held
+    assert new[x] == last[x]

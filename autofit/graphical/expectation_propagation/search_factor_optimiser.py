@@ -23,41 +23,45 @@ from autofit.graphical.expectation_propagation.factor_optimiser import (
 logger = logging.getLogger(__name__)
 
 
-#: A search is started only if at least this many of this many draws from the cavity
-#: meet the assertions of the model.
-MIN_ASSERTION_DRAWS = 5
-N_ASSERTION_DRAWS = 20000
+#: A search is refused if none of this many draws from the cavity meets the assertions of
+#: the model. Eight parameters in a given order are met by one in 40,000.
+N_ASSERTION_DRAWS = 1_000_000
+ASSERTION_BATCH = 20_000
 
 
 def check_assertions_can_be_met(model):
     """
-    Raise an ``InitializerException`` if next to no point drawn from the priors of
-    ``model`` meets its assertions.
+    Raise an ``InitializerException`` if no point drawn from the priors of ``model``
+    meets its assertions.
 
     The priors are the cavity, which the other factors can move to where the assertions
     do not hold. A search would then draw its first points for ever.
     """
-    if (
-        not model._assertions
-        or conf.instance["general"]["test"]["exception_override"]
-    ):
+    assertions = model._assertions
+    if not assertions or conf.instance["general"]["test"]["exception_override"]:
         return
 
     rng = np.random.default_rng(0)
     priors = model.priors_ordered_by_id
-    n_met = 0
-    for _ in range(N_ASSERTION_DRAWS):
-        vector = model.vector_from_unit_vector(rng.uniform(size=len(priors)))
+    for _ in range(N_ASSERTION_DRAWS // ASSERTION_BATCH):
         try:
-            model.check_assertions(dict(zip(priors, vector)))
-        except exc.FitException:
-            continue
-        n_met += 1
-        if n_met == MIN_ASSERTION_DRAWS:
+            # `Prior.value_for` takes only a scalar for some priors
+            arguments = {
+                prior: np.asarray(prior.message.value_for(rng.uniform(size=ASSERTION_BATCH)))
+                for prior in priors
+            }
+            is_met = np.any(
+                model.assertions_satisfied_for_arguments(arguments, assertions=assertions)
+            )
+        except Exception as e:
+            # An assertion that only takes scalars is left to the search
+            logger.debug("the assertions were not checked: %s", e)
+            return
+        if is_met:
             return
     raise exc.InitializerException(
-        f"Only {n_met} of {N_ASSERTION_DRAWS} points drawn from the cavity meet the "
-        f"assertions of the model: the other factors contradict them"
+        f"None of {N_ASSERTION_DRAWS} points drawn from the cavity meets the assertions "
+        f"of the model: the other factors contradict them"
     )
 
 

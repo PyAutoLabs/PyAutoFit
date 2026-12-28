@@ -38,6 +38,7 @@ class StochasticEPOptimiser(EPOptimiser):
                 flag=status.flag,
                 result=status.result,
                 changed=status.changed,
+                held=status.held,
             )
         except (
             ValueError,
@@ -110,6 +111,7 @@ class StochasticEPOptimiser(EPOptimiser):
         for sweep, batch in enumerate(batches):
             self.updater.start_sweep(sweep)
             subset_approx = model_approx[batch]
+            all_held = True
 
             for factor, optimiser in self.factor_optimisers.items():
                 subset_approx, status = self.factor_step(
@@ -122,6 +124,8 @@ class StochasticEPOptimiser(EPOptimiser):
                     raised=status.flag is StatusFlag.EXCEPTION,
                 ):
                     break
+
+                all_held = all_held and status.held
 
                 if status and should_log():
                     self._log_factor(factor)
@@ -137,7 +141,9 @@ class StochasticEPOptimiser(EPOptimiser):
                 else:
                     model_approx = model_approx.merge(batch, subset_approx)
 
-                if self.ep_history(model_approx.factor_graph, model_approx):
+                if self.ep_history(
+                    model_approx.factor_graph, model_approx, Status(held=all_held)
+                ):
                     logger.info("Terminating optimisation")
                     break  # callback controls convergence
 

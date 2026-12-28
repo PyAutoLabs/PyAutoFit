@@ -42,7 +42,7 @@ from autofit.graphical.laplace.moments import (
     _logsumexp,
     _mass_beyond_limits,
 )
-from autofit.graphical.mean_field import MeanField
+from autofit.graphical.mean_field import MeanField, is_message
 from autofit.graphical.utils import Status
 from autofit.messages.composed_transform import TransformedMessage
 
@@ -67,6 +67,8 @@ CHECK_SCALE = 1.4
 #: The line check covers this many std each side, with this many steps per node.
 LINE_RANGE = 6.0
 LINE_STEPS = 5
+# How fast its steps grow outside that range
+LINE_GROWTH = 1.15
 
 
 class _Unreliable(Exception):
@@ -115,6 +117,31 @@ def fallback_reason(factor_approx, mean_field, max_size: int) -> Optional[str]:
     return None
 
 
+def _line_grid(step: float, centre: float, width: float) -> np.ndarray:
+    """
+    A grid with this ``step`` within ``LINE_RANGE`` of 0. Its steps then grow until it
+    covers the cavity, which has this ``centre`` and ``width``, up to the same share of
+    ``width``.
+    """
+    n = round(LINE_RANGE / step)
+    inner = step * np.arange(-n, n + 1)
+    if not (np.isfinite(centre) and np.isfinite(width)):
+        return inner
+
+    def outer(end):
+        x, h, points = inner[-1], step, []
+        while x < end:
+            h = max(step, min(h * LINE_GROWTH, step * width))
+            x += h
+            points.append(x)
+        return np.array(points)
+
+    reach = LINE_RANGE * width
+    return np.concatenate(
+        [-outer(reach - centre)[::-1], inner, outer(reach + centre)]
+    )
+
+
 class GaussHermiteProjection(MomentProjection):
     """
     One refinement of the Laplace projection of ``factor_approx``, whose mode is
@@ -159,9 +186,14 @@ class GaussHermiteProjection(MomentProjection):
         """The flat mean and std of the cavity in base coordinates."""
         means, stds = [], []
         for v in self.inner:
-            message = self.factor_approx.cavity_dist[v]
-            message = getattr(message, "base_message", message)
             shape = self.shapes[v]
+            message = self.factor_approx.cavity_dist.get(v)
+            if not is_message(message):
+                # A flat cavity, which gives the grid nothing to cover
+                means.append(np.zeros(shape).ravel())
+                stds.append(np.full(shape, math.inf).ravel())
+                continue
+            message = getattr(message, "base_message", message)
             means.append(np.broadcast_to(message.mean, shape).ravel())
             stds.append(np.broadcast_to(np.sqrt(message.variance), shape).ravel())
         return np.concatenate(means), np.concatenate(stds)
@@ -180,15 +212,7 @@ class GaussHermiteProjection(MomentProjection):
             u = axis / cavity_std
             width = 1 / np.linalg.norm(u)
             centre = width**2 * (u @ ((cavity_mean - mean) / cavity_std))
-            grid = np.unique(
-                np.concatenate(
-                    [
-                        c + s * LINE_RANGE * np.linspace(-1, 1, 2 * LINE_STEPS * n + 1)
-                        for c, s in ((0.0, 1.0), (centre, width))
-                        if np.isfinite(c) and np.isfinite(s)
-                    ]
-                )
-            )
+            grid = _line_grid(LINE_RANGE / (LINE_STEPS * n), centre, width)
             log_step = np.log(np.gradient(grid))
             rule = _Moments(z[:, None], log_w + self._log_tilted(mean + z[:, None] * axis))
             fine = _Moments(

@@ -123,9 +123,14 @@ class FactorHistory:
     @property
     def updates(self) -> List[EPMeanField]:
         """
-        A list of mean fields produced by successful optimisations
+        A list of mean fields produced by successful optimisations, without those
+        of updates that were held with a delta of 0
         """
-        return [approx for approx, status in self.history if status.updated]
+        return [
+            approx
+            for approx, status in self.history
+            if status.updated and not status.held
+        ]
 
     @property
     @history_exception
@@ -166,9 +171,13 @@ class FactorHistory:
         ``EPMeanField.log_evidence``), so an evidence-based stopping rule can
         never claim convergence on a NaN (PyAutoFit#1713).
         """
-        divergence = _log_evidence(self.latest_successful) - _log_evidence(
-            self.previous_successful
-        )
+        successes = [
+            approx for approx, status in self.history if status and not status.held
+        ]
+        if len(successes) < 2:
+            return float("inf")
+        previous, latest = successes[-2:]
+        divergence = _log_evidence(latest) - _log_evidence(previous)
         if np.any(np.isnan(divergence)):
             return float("inf")
         return divergence
@@ -420,7 +429,7 @@ class EPHistory:
             if any([callback(factor, approx, status) for callback in self._callbacks]):
                 return True
 
-            return self.is_converged(factor)
+            return not status.held and self.is_converged(factor)
 
         return False
 
