@@ -299,25 +299,24 @@ which puts Nautilus on `fit_x1_cpu` with `vectorized=True` and no pool at all.
 **One compile per factor, not per sweep.** The JAX likelihood of an
 `AnalysisFactor` is compiled in the factor's first search and reused by its
 later ones (`autofit/non_linear/compile_cache.py`). The cavity distribution is
-not part of a log likelihood. A log posterior (Emcee, Zeus) is made of the
-reused log likelihood and a small function of the priors, which is compiled at
-every step, in some 0.05 s; its values are equal to the last bit to those of one
-compiled function. That would not be so if a Gaussian prior and the likelihood
-both held the same `(x − mean)²`, which one function works out once. So a step
-is compiled as one function if such a prior has a mean of 0, or a mean that the
-likelihood subtracts too. A parameter that is only in one factor, with a prior
-centred on 0, has that at every step, so its factor gains nothing with Emcee or
-Zeus. The function of the latent variables is reused too, unless it reads the
-distribution of a prior; it is compiled once for each number of samples in a
-batch. (EP takes no minimizers, as they give no widths.) Still compiled at every
-step are the loops that NUTS, SMC and NSS compile around the likelihood, and
-factors that are handed the EP state (`EPAnalysisFactor`). The likelihood is
-compiled again when the factor's analysis, or the constants, classes or
-assertions of its model, have changed, and at every step if the analysis holds
-something whose state cannot be read (a lock, an object of a compiled
-extension). A changed module global or class attribute is not seen: set
-`PYAUTO_JAX_EP_COMPILE_CACHE=0` to compile at every step. The compiled code of
-every factor stays in memory with the factor.
+not part of a log likelihood, so this holds for searches whose objective is one
+(the nested samplers). A log posterior (Emcee, Zeus) has the cavity compiled
+into it and is compiled at every step. With
+`PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=1` it is made of the reused log likelihood
+and a small function of the priors, and only that is compiled at every step, in
+some 0.05 s. This is off by default, since the last digit of some log posteriors
+then differs: the compiler can round the end of the likelihood and the priors
+together only if both are in one function. The function of the latent variables
+is traced at every step, and compiled only if its trace has changed, for
+instance as it reads the distribution of a prior. (EP takes no minimizers, as
+they give no widths.) Still compiled at every step are the loops that NUTS, SMC
+and NSS compile around the likelihood, and factors that are handed the EP state
+(`EPAnalysisFactor`). The likelihood is compiled again when the factor's
+analysis, or the constants, classes or assertions of its model, have changed,
+and at every step if the analysis holds something whose state cannot be read (a
+lock, an object of a compiled extension). A changed module global or class
+attribute is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to compile at every
+step. The compiled code of every factor stays in memory with the factor.
 
 ### 3.3 Projection (moment matching) — `AbstractMessage.project`
 

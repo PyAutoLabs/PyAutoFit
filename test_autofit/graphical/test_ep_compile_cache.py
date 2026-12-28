@@ -21,8 +21,10 @@ import autofit.graphical as g
 from autofit.graphical.expectation_propagation.identity import ep_identity_from
 from autofit.graphical.expectation_propagation.optimiser import SimplerUpdater
 from autofit.mapper.identifier import Identifier
+from autofit.jax.pytrees import enable_pytrees
 from autofit.non_linear.compile_cache import (
     EP_COMPILE_CACHE_ENV,
+    EP_REUSE_LOG_POSTERIOR_ENV,
     MAX_OBJECTIVES,
     CompiledObjectives,
     compiled_objectives_for,
@@ -123,8 +125,15 @@ def ep_run(search, n_factors=2, max_steps=3, factor_cls=g.AnalysisFactor):
     )
 
 
+@pytest.fixture
+def reuse_log_posterior(monkeypatch):
+    monkeypatch.setenv(EP_REUSE_LOG_POSTERIOR_ENV, "1")
+
+
 @pytest.mark.parametrize("make_search", searches())
-def test__one_compile_per_factor_and_the_same_result(make_search, monkeypatch):
+def test__one_compile_per_factor_and_the_same_result(
+    make_search, monkeypatch, reuse_log_posterior
+):
     reused, factors, result = ep_run(make_search())
     n_reused = len(traces)
 
@@ -159,7 +168,7 @@ def test__log_likelihood_does_not_depend_on_the_cavity():
 @pytest.mark.parametrize("kind", ["scalar", "batched"])
 @pytest.mark.parametrize("convert_to_chi_squared", [False, True])
 def test__log_posterior_uses_the_cavity_of_its_own_step(
-    convert_to_chi_squared, kind
+    convert_to_chi_squared, kind, reuse_log_posterior
 ):
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
     model.add_assertion(model.centre > model.sigma)
@@ -203,53 +212,33 @@ class Point:
 
 
 class RadiusAnalysis(af.Analysis):
-    """The likelihood of a radius around a point on both axes."""
+    """The likelihood of a radius around the origin."""
 
-    def __init__(self, origin, how="as it is"):
+    def __init__(self):
         super().__init__(use_jax=True)
-        self.origin = origin
-        self.how = how
 
     def log_likelihood_function(self, instance):
         traces.append(instance)
-        origin = {
-            "worked out": lambda: self._xp.asarray(self.origin * 2) / 2,
-            "from an array": lambda: self._xp.asarray(np.full(200, self.origin))[3],
-        }.get(self.how, lambda: self.origin)()
-        x, y = instance.x - origin, instance.y - origin
-        if self.how == "in one array":
-            x, y = self._xp.array([instance.x, instance.y]) - np.full(2, self.origin)
-        radius = self._xp.sqrt(x**2 + y**2)
+        radius = self._xp.sqrt(instance.x**2 + instance.y**2)
         return -0.5 * ((radius - 0.4) / 0.05) ** 2 - 0.5 * (instance.scale - 1.0) ** 2
 
 
 @pytest.mark.parametrize("kind", ["scalar", "batched"])
-@pytest.mark.parametrize(
-    "prior_cls", [af.GaussianPrior, af.TruncatedGaussianPrior, af.LogGaussianPrior]
-)
-@pytest.mark.parametrize(
-    "origin, how",
-    [
-        (0.0, "as it is"),
-        (1.3, "as it is"),
-        (1.3, "worked out"),
-        (1.3, "from an array"),
-        (1.3, "in one array"),
-    ],
-)
-def test__a_square_shared_by_a_prior_and_the_likelihood(origin, how, prior_cls, kind):
+def test__a_log_posterior_is_not_reused_by_default(kind, monkeypatch):
     """
-    XLA works out `(x - origin) ** 2` once if it is in one function twice, which changes the
-    last bit of some log posteriors: 27 of 500 here. Such a step has one function.
+    XLA works out the square of `x` once for a prior centred on 0 and this likelihood, if they
+    are in one function. The last digit of some log posteriors is another one in two.
     """
-    limits = {}
-    if prior_cls is af.TruncatedGaussianPrior:
-        limits = dict(lower_limit=-9.0, upper_limit=9.0)
-    analysis, cache = RadiusAnalysis(origin, how), CompiledObjectives()
+    model = af.Model(
+        Point,
+        x=af.GaussianPrior(mean=0.0, sigma=1.0),
+        y=af.GaussianPrior(mean=0.0, sigma=0.5),
+        scale=af.GaussianPrior(mean=1.1, sigma=0.5),
+    )
+    analysis, cache = RadiusAnalysis(), CompiledObjectives()
     vectors = np.exp(0.7 * np.random.default_rng(5).normal(size=(500, 3)))
 
-    def evaluate(model, **kwargs):
-        traces.clear()
+    def evaluate(**kwargs):
         fitness = Fitness(
             model=model, analysis=analysis, fom_is_log_likelihood=False, **kwargs
         )
@@ -257,32 +246,18 @@ def test__a_square_shared_by_a_prior_and_the_likelihood(origin, how, prior_cls, 
         values = objective(vectors) if kind == "batched" else map(objective, vectors)
         return np.array([float(value) for value in values])
 
-    model = af.Model(
-        Point,
-        x=prior_cls(mean=origin, sigma=1.0, **limits),
-        y=prior_cls(mean=origin, sigma=0.5, **limits),
-        scale=prior_cls(mean=1.1, sigma=0.5, **limits),
-    )
-    np.testing.assert_array_equal(
-        evaluate(model, compiled_objectives=cache), evaluate(model)
-    )
+    expected = evaluate()
+    np.testing.assert_array_equal(evaluate(compiled_objectives=cache), expected)
+    assert len(cache) == 0
 
-    # Any other mean, as that of a message in EP
-    for n_traces, mean in enumerate((0.7123, 0.8431)):
-        step = af.Model(Point, **{
-            name: prior.with_message(
-                prior_cls(mean=mean, sigma=0.5, **limits).message
-            )
-            for name, prior in model.prior_tuples
-        })
-        reused = evaluate(step, compiled_objectives=cache)
-        if n_traces:
-            assert len(traces) == 0
-        np.testing.assert_array_equal(reused, evaluate(step))
+    monkeypatch.setenv(EP_REUSE_LOG_POSTERIOR_ENV, "1")
+    reused = evaluate(compiled_objectives=cache)
+    assert len(cache) > 0
+    np.testing.assert_allclose(reused, expected, rtol=1e-14)
 
 
 @pytest.mark.parametrize("kind", ["value_and_grad", "batched_value_and_grad"])
-def test__the_gradient_of_a_log_posterior_is_never_reused(kind):
+def test__the_gradient_of_a_log_posterior_is_never_reused(kind, reuse_log_posterior):
     # Its last bit could differ from that of one compiled function
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
 
@@ -292,7 +267,7 @@ def test__the_gradient_of_a_log_posterior_is_never_reused(kind):
     assert len(cache) == 1
 
 
-def test__a_log_posterior_inside_another_trace_is_that_of_one_function():
+def test__a_log_posterior_inside_another_trace_is_that_of_one_function(reuse_log_posterior):
     # NUTS differentiates it in a loop of its own
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
     kwargs = dict(fom_is_log_likelihood=False)
@@ -308,7 +283,7 @@ def test__a_log_posterior_inside_another_trace_is_that_of_one_function():
     np.testing.assert_array_equal(*gradients)
 
 
-def test__log_posterior_and_log_likelihood_share_a_compilation():
+def test__log_posterior_and_log_likelihood_share_a_compilation(reuse_log_posterior):
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
 
     log_likelihood = fitness_from(model, analysis, cache)(VECTOR)
@@ -322,9 +297,6 @@ def test__log_posterior_and_log_likelihood_share_a_compilation():
     )
 
 
-latent_traces = []
-
-
 class WidthLatent(af.Latent):
     @staticmethod
     def keys(analysis):
@@ -332,7 +304,6 @@ class WidthLatent(af.Latent):
 
     @staticmethod
     def variables(analysis, parameters, model):
-        latent_traces.append(model)
         return (2.0 * model.instance_from_vector(parameters, xp=analysis._xp).sigma,)
 
 
@@ -345,30 +316,23 @@ class PriorLatent(af.Latent):
 
     @staticmethod
     def variables(analysis, parameters, model):
-        latent_traces.append(model)
         return (parameters[0] - model.priors_ordered_by_id[0].message.mean,)
 
 
-class TolerantLatent(PriorLatent):
-    """Hides any error, and keeps the model, which is as usable as any other."""
-
-    kept = []
+class TreeLatent(PriorLatent):
+    """Reads the distribution as JAX does, after `Fitness` has registered the classes."""
 
     @staticmethod
     def variables(analysis, parameters, model):
-        latent_traces.append(model)
-        prior = model.priors_ordered_by_id[0]
-        TolerantLatent.kept.append(model)
-        try:
-            spread = prior.message.sigma
-        except:  # noqa: E722
-            spread = 0.0
-        return (parameters[0] - getattr(prior, "mean", 0.0) + spread,)
+        import jax
+
+        enable_pytrees()
+        doubled = jax.tree_util.tree_map(lambda value: 2.0 * value, model)
+        return (parameters[0] - doubled.priors_ordered_by_id[0].mean,)
 
 
 def scaled_by(state):
     def variables(analysis, parameters, model):
-        latent_traces.append(model)
         return (parameters[0] * state["scale"],)
 
     return variables
@@ -385,16 +349,15 @@ class ClosureLatent(PriorLatent):
 
 @pytest.mark.parametrize("batch_mode", ["vmap", "jit"])
 @pytest.mark.parametrize(
-    "latent, n_traces",
-    [(WidthLatent, 1), (PriorLatent, None), (TolerantLatent, None), (ClosureLatent, None)],
+    "latent, n_compiled",
+    [(WidthLatent, 1), (PriorLatent, 3), (TreeLatent, 3), (ClosureLatent, 3)],
 )
-def test__latent_variables_are_compiled_once(latent, n_traces, batch_mode):
+def test__latent_variables_are_compiled_once(latent, n_compiled, batch_mode):
     class LatentAnalysis(CountingAnalysis):
         Latent = latent
         LATENT_BATCH_MODE = batch_mode
 
-    latent_traces.clear()
-    model, cache = make_model(), CompiledObjectives()
+    model, cache, compiled = make_model(), CompiledObjectives(), []
     analysis = make_analysis(cls=LatentAnalysis)
 
     for mean, sigma in ((10.0, 3.0), (2.0, 0.1), (5.0, 1.0)):
@@ -412,23 +375,18 @@ def test__latent_variables_are_compiled_once(latent, n_traces, batch_mode):
         )
         with reuse_for_latents(cache):
             result = analysis.compute_latent_samples(samples, batch_size=2)
-        if n_traces is not None:
-            assert len(latent_traces) == n_traces
+        ((_, function),) = cache._traced.values()
+        if function not in compiled:
+            compiled.append(function)
 
         expected = analysis.compute_latent_samples(samples, batch_size=2)
         assert [s.kwargs for s in result.sample_list] == [
             s.kwargs for s in expected.sample_list
         ]
-        latent_traces[:] = latent_traces[: n_traces or 0]
-
-        for kept in TolerantLatent.kept:
-            kept = pickle.loads(pickle.dumps(kept))
-            assert {type(prior) for prior in kept.priors} == {af.GaussianPrior}
-            assert {prior.mean for prior in kept.priors} == {mean}
-        TolerantLatent.kept.clear()
+    assert len(compiled) == n_compiled
 
 
-def test__a_list_of_parameters():
+def test__a_list_of_parameters(reuse_log_posterior):
     model, analysis = make_model(), make_analysis()
     kwargs = dict(fom_is_log_likelihood=False)
     objective = fitness_from(model, analysis, CompiledObjectives(), **kwargs).objective
@@ -905,7 +863,9 @@ def test__numpy_and_hierarchical_factors_have_no_cache():
 
 
 @pytest.mark.parametrize("make_search", searches()[1:])
-def test__no_fitness_or_sampler_is_kept(make_search, monkeypatch):
+def test__no_fitness_or_sampler_is_kept(
+    make_search, monkeypatch, reuse_log_posterior
+):
     references = []
     original_init = Fitness.__init__
 

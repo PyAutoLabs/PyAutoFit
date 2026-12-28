@@ -13,13 +13,16 @@ has baked in decides whether it can be reused:
 - An objective that returns the **log likelihood** (the nested samplers) maps a physical
   parameter vector to an instance and calls the analysis. It reads the id of each prior, for
   the order of the vector, and nothing else of it. It is reused.
-- An objective that returns the **log posterior** (MCMC) has the parameters of the priors
-  baked in as constants. It is made of the reused log likelihood and a small function with
-  the priors, which is compiled at every step (``Fitness._with_priors``), unless the two
-  would share an expression (``shares_a_square``). Its gradient, which only the minimizers
-  use, is never put in the cache: EP does not take them.
+- An objective that returns the **log posterior** (Emcee, Zeus) has the parameters of the
+  priors baked in as constants, so it is compiled at every step. With
+  ``PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=1`` it is made of the reused log likelihood and a small
+  function with the priors, and only that is compiled at every step
+  (``Fitness._with_priors``). This is off by default since the last digit of some log
+  posteriors then differs. Gradients, which only the minimizers use, are not in the cache:
+  EP does not take them.
 - The function of the **latent variables** (``analysis.latent``) is given a model, and could
-  read the parameters of its priors. It is reused until it does (``_record_reads``).
+  read the parameters of its priors. It is traced at every step, and compiled only if its
+  trace is not the same as before (``CompiledObjectives.of_same_trace``).
 
 A search that compiles its own loop around the likelihood (NUTS, SMC, NSS and
 ``MultiStartGradient``) still compiles that loop at every step.
@@ -30,7 +33,6 @@ change compiles again, also of state that a class leaves out of its pickles. An 
 state that cannot be read (a lock, an object of a compiled extension) is compiled at every
 step. Two things are not seen: a changed module global and a changed class attribute.
 """
-import copy
 import hashlib
 import os
 import pickle
@@ -44,15 +46,18 @@ from types import (
     MethodType,
     ModuleType,
 )
-from typing import Callable, Hashable, Optional, Tuple
+from typing import Callable, Hashable, Optional
 
 import numpy as np
 
 #: Set to ``0`` to compile the likelihood again at every EP factor step.
 EP_COMPILE_CACHE_ENV = "PYAUTO_JAX_EP_COMPILE_CACHE"
 
-#: The most objectives one factor keeps. A search uses one or two kinds, as many again if its
-#: analysis has a fallback, and the function of the latent variables.
+#: Set to ``1`` to reuse the compiled likelihood for a log posterior too.
+EP_REUSE_LOG_POSTERIOR_ENV = "PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR"
+
+#: The most objectives one factor keeps, and the most functions of latent variables. A search
+#: uses one or two kinds, and as many again if its analysis has a fallback.
 MAX_OBJECTIVES = 5
 
 #: The ``CompiledObjectives`` for the latent variables of the fit in progress.
@@ -339,9 +344,6 @@ class _Entry:
             and analysis_fingerprint in self.analysis_fingerprints
         )
 
-    def do_not_reuse(self):
-        self.reusable = False
-
     @contextmanager
     def trace(self):
         """
@@ -372,12 +374,13 @@ class CompiledObjectives:
         (PyAutoFit#1631). Pickling or copying a cache gives an empty one.
         """
         self._entries = {}
+        self._traced = {}
 
     def __reduce__(self):
         return CompiledObjectives, ()
 
     def __len__(self):
-        return len(self._entries)
+        return len(self._entries) + len(self._traced)
 
     def objective(
         self,
@@ -386,7 +389,6 @@ class CompiledObjectives:
         analysis,
         build: Callable,
         same_analysis: bool = True,
-        also: Optional[Callable] = None,
     ) -> Optional[Callable]:
         """
         The compiled objective of ``key`` for this ``model`` and ``analysis``: the one kept
@@ -405,16 +407,16 @@ class CompiledObjectives:
         same_analysis
             Whether the analysis also has to be the same object. ``False`` for a fallback
             analysis, which may be made anew at every step.
-        also
-            A function baked into the objective besides the analysis, compared in full.
 
         Returns
         -------
-        ``None`` if the model, the analysis or ``also`` cannot be fingerprinted.
+        ``None`` if the model or the analysis cannot be fingerprinted.
         """
-        baked_in = fingerprint_of(model, priors_by_id=True), fingerprint_of(also)
-        fingerprints = baked_in, fingerprint_of(analysis)
-        if None in (*baked_in, fingerprints[1]):
+        fingerprints = (
+            fingerprint_of(model, priors_by_id=True),
+            fingerprint_of(analysis),
+        )
+        if None in fingerprints:
             self._entries.pop(key, None)
             return None
 
@@ -429,6 +431,105 @@ class CompiledObjectives:
             del self._entries[next(iter(self._entries))]
 
         return entry.objective
+
+    def of_same_trace(self, key: Hashable, function: Callable, parameters) -> Callable:
+        """
+        The function kept from an earlier step if ``function`` does the same operations with
+        the same constants, else ``function``, which is then kept.
+
+        Parameters
+        ----------
+        key
+            What kind of function it is. One is kept for each ``key`` and shape.
+        function
+            A jitted function, as ``log_on_first_compile`` returns it.
+        parameters
+            What it is to be called with.
+        """
+        jaxpr = function.__wrapped__.trace(parameters).jaxpr
+        key = key, parameters.shape
+        kept = self._traced.pop(key, None)
+        if kept is None or not _is_same(kept[0], jaxpr):
+            kept = jaxpr, function
+
+        self._traced[key] = kept
+        while len(self._traced) > MAX_OBJECTIVES:
+            del self._traced[next(iter(self._traced))]
+
+        return kept[1]
+
+
+#: Parameters of an operation which only matter for its derivative, and are new in every trace.
+_DERIVATIVES = frozenset(
+    ("jvp_jaxpr_fun", "jvp_jaxpr_thunk", "fwd_jaxpr_thunk", "fwd", "bwd", "out_trees")
+)
+
+
+def _is_same(a, b) -> bool:
+    """
+    Whether two traces, or parts of them, are the same: the same operations in the same order
+    on the same variables, with equal constants. ``False`` if that cannot be told.
+    """
+    if type(a) is not type(b):
+        return False
+    if hasattr(a, "eqns"):
+        constants = (list(getattr(jaxpr, "consts", ())) for jaxpr in (a, b))
+        return _is_same(*constants) and _is_same_jaxpr(
+            getattr(a, "jaxpr", a), getattr(b, "jaxpr", b)
+        )
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_is_same, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_is_same(a[key], b[key]) for key in a)
+    if hasattr(a, "dtype") and hasattr(a, "shape"):
+        if a.dtype != b.dtype or a.shape != b.shape:
+            return False
+        try:
+            return np.asarray(a).tobytes() == np.asarray(b).tobytes()
+        except TypeError:
+            # The key of a random number generator
+            return a is b
+    if isinstance(a, float):
+        return a.hex() == b.hex()
+    return a is b or bool(a == b)
+
+
+def _is_same_jaxpr(a, b) -> bool:
+    if len(a.eqns) != len(b.eqns):
+        return False
+    same_as = {}
+
+    def is_same_input(v, w):
+        if hasattr(v, "val") or hasattr(w, "val"):
+            return (
+                hasattr(v, "val")
+                and hasattr(w, "val")
+                and v.aval == w.aval
+                and _is_same(v.val, w.val)
+            )
+        return same_as.get(v) is w
+
+    def are_same_outputs(vs, ws):
+        same_as.update(zip(vs, ws))
+        return len(vs) == len(ws) and all(v.aval == w.aval for v, w in zip(vs, ws))
+
+    def are_same_inputs(vs, ws):
+        return len(vs) == len(ws) and all(map(is_same_input, vs, ws))
+
+    def parameters(equation):
+        return {k: v for k, v in equation.params.items() if k not in _DERIVATIVES}
+
+    return (
+        are_same_outputs([*a.constvars, *a.invars], [*b.constvars, *b.invars])
+        and all(
+            v.primitive is w.primitive
+            and are_same_inputs(v.invars, w.invars)
+            and _is_same(parameters(v), parameters(w))
+            and are_same_outputs(v.outvars, w.outvars)
+            for v, w in zip(a.eqns, b.eqns)
+        )
+        and are_same_inputs(a.outvars, b.outvars)
+    )
 
 
 def compiled_objectives_for(factor) -> Optional[CompiledObjectives]:
@@ -466,207 +567,16 @@ def reuse_for_latents(compiled_objectives: Optional[CompiledObjectives]):
         _latent_objectives.reset(token)
 
 
-#: Constant arrays up to this size are worked out, to find the numbers taken from them.
-_MAX_CONSTANTS = 100
-
-#: Operations whose constants are not subtracted from anything.
-_NOT_AN_OFFSET = frozenset(
-    ("pow", "integer_pow", "mul", "div", "max", "min", "gt", "ge", "lt", "le", "eq", "ne")
-)
-
-
-def _constants_in(jaxpr, constants, arguments, size) -> Tuple[set, list]:
+def reuses_log_posterior() -> bool:
     """
-    The magnitudes of the numbers in a traced function which may be subtracted from
-    something, and the outputs of the function which are known.
+    Whether a log posterior is to be made of the reused log likelihood and a second function.
 
-    They are the numbers written in it, other than those of `_NOT_AN_OFFSET`, and those it
-    works out from constants alone, which XLA does when it compiles. The elements of an array
-    are among them if it has at most ``size``, as it may be subtracted from an array of
-    parameters. A longer one, such as a grid of pixels, is subtracted in a loop, which shares
-    nothing with a prior.
-
-    Parameters
-    ----------
-    jaxpr
-        The traced function.
-    constants
-        The values of its constants.
-    arguments
-        The values of its arguments, with `None` for one that is not known.
-    size
-        The number of parameters.
+    In one compiled function the compiler can combine the last operations of the log
+    likelihood with the priors and round once, or work out an ``(x - mean) ** 2`` of both
+    once. In two it cannot, so a log posterior can differ by a few 1e-16 of its value from
+    that without reuse.
     """
-    known = dict(zip(jaxpr.constvars, constants))
-    known.update(
-        (v, value) for v, value in zip(jaxpr.invars, arguments) if value is not None
-    )
-    found, numbers = set(), list(known.values())
-
-    def value_of(variable):
-        # A literal is the only variable with a value, and cannot be hashed
-        return variable.val if hasattr(variable, "val") else known.get(variable)
-
-    for equation in jaxpr.eqns:
-        inputs = [value_of(v) for v in equation.invars]
-        if equation.primitive.name not in _NOT_AN_OFFSET:
-            numbers.extend(v.val for v in equation.invars if hasattr(v, "val"))
-
-        outputs = [None] * len(equation.outvars)
-        inner = list(_jaxprs_in(equation.params.values()))
-        for jaxpr_, constants_ in inner:
-            # A function that is called has the inputs of the equation as its arguments
-            called = len(inner) == 1 and len(jaxpr_.invars) == len(inputs)
-            called = called and equation.primitive.name not in ("scan", "while", "cond")
-            found_, outputs_ = _constants_in(
-                jaxpr_, constants_, inputs if called else (), size
-            )
-            found |= found_
-            if called and len(outputs_) == len(outputs):
-                outputs = outputs_
-
-        if (
-            not inner
-            and all(value is not None for value in inputs)
-            and sum(np.prod(v.aval.shape) for v in equation.outvars) <= _MAX_CONSTANTS
-        ):
-            try:
-                result = equation.primitive.bind(*inputs, **equation.params)
-            except Exception:
-                # An operation that is not worked out one at a time, such as a callback
-                continue
-            outputs = result if equation.primitive.multiple_results else [result]
-
-        for variable, output in zip(equation.outvars, outputs):
-            if output is not None:
-                known[variable] = output
-                numbers.append(output)
-
-    for number in numbers:
-        if np.size(number) <= size:
-            number = np.asarray(number)
-            if number.dtype.kind in "iuf":
-                found.update(np.abs(number.astype(np.float32)).ravel().tolist())
-    return found, [value_of(v) for v in jaxpr.outvars]
-
-
-def _jaxprs_in(parameters):
-    """
-    The functions in the parameters of an equation, each with its constants.
-    """
-    for parameter in parameters:
-        if isinstance(parameter, (tuple, list)):
-            yield from _jaxprs_in(parameter)
-        else:
-            jaxpr = getattr(parameter, "jaxpr", parameter)
-            if hasattr(jaxpr, "eqns"):
-                yield jaxpr, getattr(parameter, "consts", ())
-
-
-def _squared_means(model) -> set:
-    """
-    The magnitude of every ``mean`` in a log prior ``-(x - mean) ** 2 / (2 * sigma ** 2)`` of
-    the ``model``, where ``x`` may also be the logarithm of the parameter.
-    """
-    from autofit.mapper.prior.log_gaussian import LogGaussianPrior
-    from autofit.messages.normal import NormalMessage
-    from autofit.messages.truncated_normal import TruncatedNormalMessage
-
-    means = set()
-    for prior in model.priors:
-        message = prior.message
-        if isinstance(prior, LogGaussianPrior):
-            message = getattr(message, "base_message", message)
-        if isinstance(message, (NormalMessage, TruncatedNormalMessage)):
-            means.add(abs(float(np.float32(message.mean))))
-    return means
-
-
-def shares_a_square(model, log_likelihood: Callable, parameters) -> bool:
-    """
-    Whether the log likelihood may hold the same ``(x - mean) ** 2`` as a log prior of ``model``.
-
-    In one compiled function XLA works out such a square once and combines it with the
-    operations around it. In two functions it cannot, and the last bit of the log posterior
-    can differ. It takes a mean of zero, as any likelihood may square a parameter, or a mean
-    that is written in the likelihood. Neither is likely for the mean of an EP message.
-
-    Parameters
-    ----------
-    model
-        The model of this step, with its priors.
-    log_likelihood
-        The jitted log likelihood, as `jax_objective` returns it. It is traced if it has not
-        been for such ``parameters``, and that trace serves the next call too.
-    parameters
-        What it is called with.
-    """
-    means = _squared_means(model)
-    if not means:
-        return False
-    if 0.0 in means:
-        return True
-
-    import jax
-
-    # Kept with the likelihood, for the later steps
-    constants = log_likelihood.__dict__.setdefault("constants", {})
-    key = parameters.shape, parameters.dtype
-    if key not in constants:
-        traced = log_likelihood.__wrapped__.trace(parameters).jaxpr
-        # The preflight asks within a trace of its own
-        with jax.ensure_compile_time_eval():
-            constants[key], _ = _constants_in(
-                traced.jaxpr, traced.consts, (), size=parameters.shape[-1]
-            )
-    return not means.isdisjoint(constants[key])
-
-
-def _plain_prior(cls, attributes: dict):
-    """
-    A prior of the class ``cls`` with these ``attributes``.
-    """
-    prior = object.__new__(cls)
-    prior.__dict__.update(attributes)
-    return prior
-
-
-def _record_reads(model, on_read: Callable):
-    """
-    A copy of ``model`` whose priors call ``on_read`` whenever their distribution is read, by
-    a trace or later by a callback, or when they are copied, as a copy does not.
-    """
-    model = copy.deepcopy(model)
-
-    def recording(cls):
-        def get(prior):
-            on_read()
-            return prior.__dict__["message"]
-
-        def set_(prior, message):
-            prior.__dict__["message"] = message
-
-        def reduce(prior, protocol):
-            on_read()
-            return _plain_prior, (cls, prior.__dict__)
-
-        return type(
-            cls.__name__,
-            (cls,),
-            {
-                "__module__": cls.__module__,
-                "__qualname__": cls.__qualname__,
-                "__doc__": cls.__doc__,
-                "__reduce_ex__": reduce,
-                "message": property(get, set_),
-            },
-        )
-
-    classes = {cls: recording(cls) for cls in {type(prior) for prior in model.priors}}
-    for prior in model.priors:
-        if type(prior) in classes:
-            prior.__class__ = classes[type(prior)]
-    return model
+    return os.environ.get(EP_REUSE_LOG_POSTERIOR_ENV, "0") == "1"
 
 
 def compiled_latents(
@@ -674,7 +584,7 @@ def compiled_latents(
 ) -> Callable:
     """
     The compiled function of the latent variables, from an earlier step of this EP factor if
-    nothing baked into it has changed (``reuse_for_latents``), else a new one.
+    it is the same function (``reuse_for_latents``), else a new one.
 
     Parameters
     ----------
@@ -690,36 +600,21 @@ def compiled_latents(
         How ``transform`` evaluates several samples.
     """
 
-    def new():
-        def compute(parameters):
-            return variables(analysis, parameters, model=model)
+    def compute(parameters):
+        return variables(analysis, parameters, model=model)
 
-        return transform(compute)
-
+    function = transform(compute)
     compiled_objectives = _latent_objectives.get()
     if compiled_objectives is None:
-        return new()
+        return function
 
-    def build(trace):
-        entry = trace.__self__
-        recorded = _record_reads(model, on_read=entry.do_not_reuse)
+    kept = {}
 
-        def compute(parameters):
-            with trace():
-                return variables(analysis, parameters, model=recorded)
+    def reused(parameters):
+        if parameters.shape not in kept:
+            kept[parameters.shape] = compiled_objectives.of_same_trace(
+                ("latent variables", batch_mode), function, parameters
+            )
+        return kept[parameters.shape](parameters)
 
-        return transform(compute)
-
-    try:
-        reused = compiled_objectives.objective(
-            key=("latent variables", batch_mode),
-            model=model,
-            analysis=analysis,
-            build=build,
-            also=variables,
-        )
-    except Exception:
-        # A model that cannot be copied
-        reused = None
-
-    return new() if reused is None else reused
+    return reused

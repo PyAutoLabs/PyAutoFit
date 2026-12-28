@@ -19,7 +19,7 @@ from autofit.text import text_util
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.jax.gradient import validate_gradient_mode
-from autofit.non_linear.compile_cache import CompiledObjectives, shares_a_square
+from autofit.non_linear.compile_cache import CompiledObjectives, reuses_log_posterior
 from autofit.non_linear.jax_compile import log_on_first_compile
 from autofit.non_linear.objective import (
     BATCHED,
@@ -1531,6 +1531,9 @@ class Fitness:
         if compiled_objectives is None or type(self) is not Fitness:
             return None
 
+        if not (self.fom_is_log_likelihood or reuses_log_posterior()):
+            return None
+
         if kind in GRAD_KINDS and not self.fom_is_log_likelihood:
             # With the priors in a second function the last bit of the gradient can differ.
             # EP takes no search that uses these kinds for a log posterior: they are
@@ -1588,12 +1591,8 @@ class Fitness:
         for the log likelihood.
 
         The priors, the factor of -2 and the assertions of this step are compiled into a
-        second function, by the same operations as in `call`. The figure of merit is then
-        equal to the last bit to that of one compiled function, unless a prior and the
-        likelihood square the same expression (`compile_cache.shares_a_square`): then the
-        objective is that one function. Nor would it be if the parameters of the priors were
-        arguments: XLA rounds an expression of constants, such as `2 * sigma**2`, in another
-        way.
+        second function, by the same operations as in `call`
+        (`compile_cache.reuses_log_posterior`).
 
         Parameters
         ----------
@@ -1614,32 +1613,15 @@ class Fitness:
 
         finish = jax.jit(jax.vmap(finish) if kind == BATCHED else finish)
         one_function = jax_objective(self.call, kind)
-        shares = []
-
-        def in_one_function(parameters):
-            if not shares:
-                if not hasattr(parameters, "dtype"):
-                    parameters = np.asarray(parameters)
-                dtype = jax.dtypes.canonicalize_dtype(parameters.dtype)
-                shares.append(
-                    shares_a_square(
-                        self.model,
-                        log_likelihood,
-                        jax.ShapeDtypeStruct(parameters.shape, dtype),
-                    )
-                )
-            return shares[0]
 
         def objective(parameters):
             # A search that compiles its own loop (NUTS) gains nothing from the reused
             # likelihood, and may differentiate the objective.
-            if isinstance(parameters, jax.core.Tracer) or in_one_function(parameters):
+            if isinstance(parameters, jax.core.Tracer):
                 return one_function(parameters)
             return finish(log_likelihood(parameters), parameters)
 
         def unlogged(parameters):
-            if in_one_function(parameters):
-                return one_function.__wrapped__(parameters)
             return finish(log_likelihood.__wrapped__(parameters), parameters)
 
         # What `log_on_first_compile` offers: the objective without the compile log. The
