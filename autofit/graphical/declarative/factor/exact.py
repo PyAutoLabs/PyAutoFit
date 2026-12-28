@@ -35,9 +35,38 @@ def _identity_of(value) -> List[str]:
     if value is None or isinstance(value, (str, bool)):
         return [str(value)]
     if isinstance(value, (int, float, np.ndarray, np.generic)):
-        array = np.asarray(value, dtype=float)
+        array = np.asarray(value)
+        if array.dtype.kind in "biuf":
+            array = array.astype(float)
+        elif array.dtype.kind != "c":
+            return [str(array.shape), str(array.tolist())]
         return [str(array.shape), md5(array.tobytes()).hexdigest()]
+    if callable(value):
+        return _identity_of_callable(value)
     return Identifier(value).hash_list
+
+
+def _identity_of_callable(function) -> List[str]:
+    """
+    A function by its name and defaults, or an object that can be called by its class and
+    attributes.
+    """
+    named = function if hasattr(function, "__qualname__") else type(function)
+    attributes = {
+        name: value
+        for name, value in getattr(function, "__dict__", {}).items()
+        if not (name.startswith("__") and name.endswith("__"))
+    }
+    if getattr(function, "__defaults__", None):
+        attributes["defaults"] = function.__defaults__
+    return [
+        f"{named.__module__}.{named.__qualname__}",
+        *(
+            part
+            for name in sorted(attributes)
+            for part in (name, *_identity_of(attributes[name]))
+        ),
+    ]
 
 
 class ExactModelFactor(AbstractModelFactor):
@@ -80,6 +109,31 @@ class ExactModelFactor(AbstractModelFactor):
                 f"FactorGraphModel does not support"
             )
 
+        reserved = [
+            argument
+            for argument in factor.arg_names
+            if argument.startswith("_") or hasattr(Collection(), argument)
+        ]
+        if reserved:
+            raise TypeError(
+                f"{name} has arguments with names that a model uses itself "
+                f"({', '.join(reserved)}): give others with arg_names"
+            )
+
+        medians = [prior.value_for(0.5) for prior in factor.args]
+        try:
+            shape = np.shape(factor._factor(*medians))
+        except Exception as e:
+            raise TypeError(
+                f"the log density of {name} cannot be evaluated at the medians of its "
+                f"priors, which are scalars: {type(e).__name__}: {e}"
+            ) from e
+        if shape not in ((), (1,)):
+            raise TypeError(
+                f"the log density of {name} has the shape {shape}, but it has to be one "
+                f"number: priors are scalars, so a vector is a list of priors"
+            )
+
         self.exact_factor = factor
         self._prior_model = Collection(dict(zip(factor.arg_names, factor.args)))
         self.optimiser = None
@@ -88,9 +142,10 @@ class ExactModelFactor(AbstractModelFactor):
         self.label = name
 
         derivatives = {}
-        if factor._vjp:
+        factor_vjp = factor.__dict__.get("_factor_vjp")
+        if factor._vjp or factor_vjp is not None:
             derivatives["vjp"] = True
-            derivatives["factor_vjp"] = factor.__dict__.get("_factor_vjp")
+            derivatives["factor_vjp"] = factor_vjp
         elif factor._factor_jacobian != factor._numerical_factor_jacobian:
             derivatives["factor_jacobian"] = factor._factor_jacobian
 
@@ -133,18 +188,10 @@ class ExactModelFactor(AbstractModelFactor):
     @property
     def identity(self) -> List[str]:
         """
-        The settings of the factor, such as the matrix and the data of a
+        The class of the factor and its settings, such as the matrix and the data of a
         `LinearGaussianFactor`, as strings to hash into the identifier of an EP run.
         """
-        settings = self._factor
-        if not isinstance(settings, MessageInterface):
-            settings = [
-                item
-                for name, value in sorted(getattr(settings, "__dict__", {}).items())
-                if not callable(value)
-                for item in (name, value)
-            ]
-        return _identity_of(settings)
+        return _identity_of(self._factor)
 
     def visualize(
         self, paths: AbstractPaths, instance: ModelInstance, during_analysis: bool

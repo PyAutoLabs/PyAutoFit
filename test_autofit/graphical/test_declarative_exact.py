@@ -233,6 +233,138 @@ def test__output_folder_depends_on_the_settings():
     assert len(set(map(tuple, identities))) == len(identities)
 
 
+class Shifted:
+    """`x ~ N(value, 1)`, with the closed form of a user's own factor."""
+
+    sign = 1.0
+
+    def __init__(self, value):
+        self.value = value
+
+    @property
+    def message(self):
+        return NormalMessage(self.sign * self.value, 1.0)
+
+    def __call__(self, x):
+        return self.message(x)
+
+    def has_exact_projection(self, cavity):
+        return isinstance(cavity, NormalMessage)
+
+    def calc_exact_update(self, cavity):
+        return (self.message,)
+
+
+class Mirrored(Shifted):
+    sign = -1.0
+
+
+class HoldsAMessage(Shifted):
+    def __init__(self, message):
+        self.held = message
+
+    message = property(lambda self: self.held)
+
+
+class Vector(Shifted):
+    def __call__(self, x):
+        return np.full(3, -0.5 * x ** 2)
+
+
+def test__output_folder_depends_on_the_class_and_every_setting():
+    x = af.GaussianPrior(mean=0.0, sigma=1.0)
+
+    def identity(function):
+        factor = g.Factor(function, x, name="f", arg_names=["x"])
+        optimiser = g.FactorGraphModel(factor)._make_ep_optimiser(
+            g.LaplaceOptimiser(), paths=False
+        )
+        return tuple(
+            ep_identity_from(
+                optimiser.factors, optimiser.factor_optimisers, optimiser.updater
+            )
+        )
+
+    functions = [
+        lambda: Shifted(3.0),
+        lambda: Shifted(4.0),
+        lambda: Mirrored(3.0),
+        lambda: HoldsAMessage(NormalMessage(0.0, 1.0)),
+        lambda: HoldsAMessage(NormalMessage(5.0, 0.1)),
+    ]
+    assert [identity(f()) for f in functions] == [identity(f()) for f in functions]
+    assert len({identity(f()) for f in functions}) == len(functions)
+
+
+@pytest.mark.parametrize("vjp", [True, False])
+def test__derivatives_of_the_factor_are_kept(vjp):
+    x = af.UniformPrior(lower_limit=0.0, upper_limit=4.0)
+    calls = []
+
+    def factor_vjp(value):
+        calls.append(value)
+        return -0.5 * value ** 2, lambda cotangent: (-value * cotangent,)
+
+    function = Shifted(0.0)
+    factor = g.Factor(
+        function, x, name="f", arg_names=["x"], vjp=vjp, factor_vjp=factor_vjp
+    )
+    (wrapped,) = g.FactorGraphModel(factor).model_factors
+    _, jacobian = wrapped.func_jacobian({x: np.array(2.0)})
+    assert calls and jacobian.grad()[x] == pytest.approx(-2.0)
+
+    linear = g.LinearGaussianFactor(x, y=1.0, sigma=0.5)
+    (wrapped,) = g.FactorGraphModel(linear).model_factors
+    assert wrapped._factor_jacobian == linear._factor_jacobian
+
+
+def test__uniform_prior_and_hierarchical_factor():
+    """
+    A factor whose prior has no closed form is fitted by the optimiser of the graph, next to
+    factors of every other kind, and one with its own optimiser is given no warning.
+    """
+    u = af.UniformPrior(lower_limit=-10.0, upper_limit=10.0)
+    theta = af.GaussianPrior(mean=0.0, sigma=2.0)
+    hierarchical = g.HierarchicalFactor(
+        af.GaussianPrior, mean=af.GaussianPrior(mean=0.0, sigma=1.0), sigma=1.0
+    )
+    hierarchical.add_drawn_variable(theta)
+    graph = g.FactorGraphModel(
+        g.AnalysisFactor(af.Collection(theta=theta), analysis=Measurement(1.0)),
+        g.LinearGaussianFactor(u, y=theta, sigma=SCATTER),
+        hierarchical,
+    )
+    mean_field = fit(graph).updated_ep_mean_field.mean_field
+
+    # theta: the prior, the measurement and the population, whose mean has a width of 1
+    precision = 1 / 4 + 1 / NOISE ** 2 + 1 / 2
+    mean = 1 / NOISE ** 2 / precision
+    assert mean_field[theta].mean == pytest.approx(mean, rel=1e-2)
+    assert mean_field[u].mean == pytest.approx(mean, rel=1e-2)
+    assert mean_field[u].variance == pytest.approx(
+        SCATTER ** 2 + 1 / precision, rel=2e-2
+    )
+
+
+def test__no_warning_with_an_optimiser_of_its_own(caplog):
+    u = af.UniformPrior(lower_limit=-10.0, upper_limit=10.0)
+    graph = g.FactorGraphModel(g.LinearGaussianFactor(u, y=1.0, sigma=0.5))
+    (factor,) = graph.model_factors
+    factor.optimiser = laplace = g.LaplaceOptimiser()
+    with caplog.at_level(logging.WARNING):
+        optimiser = graph._make_ep_optimiser(g.LaplaceOptimiser(), paths=False)
+    assert optimiser.factor_optimisers[factor] is laplace
+    assert "no closed form update" not in caplog.text
+
+
+def test__figure_counts_datasets_only():
+    from autofit.graph_spec import graph_spec_from
+
+    _, _, factors = regression(joint=True)
+    graph = g.FactorGraphModel(*factors)
+    assert graph_spec_from(graph.global_prior_model).counts["datasets"] == 4
+
+
 def test__message_as_a_factor():
     x = af.GaussianPrior(mean=0.0, sigma=1.0)
     graph = g.FactorGraphModel(NormalMessage(2.0, 1.0).as_factor(x, name="message"))
@@ -258,3 +390,9 @@ def test__refused():
         g.FactorGraphModel(g.Factor(lambda a: -(a ** 2), x))
     with pytest.raises(TypeError, match="must be a prior"):
         g.FactorGraphModel(g.LinearGaussianFactor(x, y=y, sigma=1.0))
+    with pytest.raises(TypeError, match="priors, which are scalars"):
+        g.FactorGraphModel(NormalMessage(np.zeros(3), np.ones(3)).as_factor(x))
+    with pytest.raises(TypeError, match="one number"):
+        g.FactorGraphModel(g.Factor(Vector(1.0), x, name="f", arg_names=["x"]))
+    with pytest.raises(TypeError, match="give others with arg_names"):
+        g.FactorGraphModel(g.Factor(Shifted(1.0), x, name="f", arg_names=["info"]))

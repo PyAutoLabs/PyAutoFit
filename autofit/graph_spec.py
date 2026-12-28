@@ -546,7 +546,8 @@ class FactorInfo:
 
     ``kind`` is ``analysis`` for an ``AnalysisFactor``'s dataset model and
     ``hierarchical`` for the hyper-parameter node a ``HierarchicalFactor``'s
-    distribution model becomes.  ``name`` is the factor's own name
+    distribution model becomes. It is ``factor`` for a factor with a closed form EP
+    update, such as a ``LinearGaussianFactor``, which is no dataset.  ``name`` is the factor's own name
     (``AnalysisFactor0``, ``HierarchicalFactor0``), which is stable and unique
     for an ``AnalysisFactor``.
     """
@@ -1215,7 +1216,8 @@ class _Extractor:
             rows=tuple(rows),
             factor=FactorInfo(
                 name=str(getattr(model_factor, "name", "") or child.name),
-                kind="analysis",
+                # A factor with a closed form update is its own analysis, and no dataset
+                kind="analysis" if analysis is not model_factor else "factor",
             ),
         )
 

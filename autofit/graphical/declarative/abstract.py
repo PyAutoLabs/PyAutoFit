@@ -162,7 +162,8 @@ class AbstractDeclarativeFactor(Analysis, ABC):
     ) -> Dict["ExactModelFactor", ExactFactorFit]:
         """
         The closed form update for each factor given to the graph that has one for the
-        messages of its priors, as `EPOptimiser.from_meanfield` selects it.
+        messages of its priors, as `EPOptimiser.from_meanfield` selects it, unless it was
+        given an optimiser of its own.
 
         The others are left to the default optimiser, which is an approximation where the
         user may expect none, so they are named in a warning.
@@ -170,7 +171,9 @@ class AbstractDeclarativeFactor(Analysis, ABC):
         from autofit.graphical.declarative.factor.exact import ExactModelFactor
 
         exact_factors = [
-            factor for factor in self.model_factors if isinstance(factor, ExactModelFactor)
+            factor
+            for factor in self.model_factors
+            if isinstance(factor, ExactModelFactor) and factor.optimiser is None
         ]
         if not exact_factors:
             return {}
