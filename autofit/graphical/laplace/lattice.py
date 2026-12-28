@@ -368,6 +368,8 @@ class ScaleLattice(Lattice):
         self._peaks: Dict[float, np.ndarray] = {}
         # and the points it started from, as those next to it have peaks there
         self._starts: Dict[float, List[np.ndarray]] = {}
+        # The searches from one outer value to the next that found nothing
+        self._searched = set()
         self._n_inner = 0
         super().__init__(
             self._log_marginal,
@@ -473,6 +475,15 @@ class ScaleLattice(Lattice):
         """
         The peaks at the outer value ``beside`` that the lattice at ``outer`` has not found.
         """
+        search = (
+            outer,
+            beside,
+            self._peaks[outer].tobytes(),
+            self._peaks[beside].tobytes(),
+            len(self._starts[outer]),
+        )
+        if search in self._searched:
+            return []
         _, _, chol = min(self._modes, key=lambda m: abs(m[0] - outer))
         log_density = self._inner_density(outer)
         known, missed = [*self._peaks[outer], *self._starts[outer]], []
@@ -494,6 +505,8 @@ class ScaleLattice(Lattice):
             if value > max(others) - INNER_DROP:
                 known.append(peak)
                 missed.append(peak)
+        if not missed:
+            self._searched.add(search)
         return missed
 
     def _grow(self, starts):

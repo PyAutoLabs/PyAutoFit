@@ -319,6 +319,38 @@ def test__scale_of_a_variable_with_peaks_of_different_widths(
     assert projection[y].variance == pytest.approx(square - mean_m**2, rel=2e-3)
 
 
+def test__scale_of_a_variable_with_peaks_that_move():
+    """
+    Looking for the peaks must leave enough of the budget for the sum itself.
+    """
+
+    def log_density(s, m):
+        width = 0.1 * s + 1e-3
+        return np.logaddexp(
+            stats.norm.logpdf(m, np.sin(3 * s) + 0.1, width),
+            stats.norm.logpdf(m, -1.0 - s, width),
+        )
+
+    projection, status = project(
+        log_density, {x: GammaMessage(1.0, 1.0), y: NormalMessage(0.0, 1.0)}
+    )
+    u, m = np.linspace(-9.0, 3.5, 2001)[:, None], np.linspace(-9.0, 5.0, 8001)
+    s = np.exp(u)
+    weights = np.exp(log_density(s, m) + stats.norm.logpdf(m) - s + u)
+    weights /= weights.sum()
+    mean_s, mean_m = (weights * s).sum(), (weights * m).sum()
+
+    assert "kept" not in status.messages[-1]
+    assert projection[x].mean == pytest.approx(mean_s, rel=5e-3)
+    assert projection[x].variance == pytest.approx(
+        (weights * (s - mean_s) ** 2).sum(), rel=1e-2
+    )
+    assert projection[y].mean == pytest.approx(mean_m, abs=5e-3)
+    assert projection[y].variance == pytest.approx(
+        (weights * (m - mean_m) ** 2).sum(), rel=1e-2
+    )
+
+
 @pytest.mark.parametrize("n", [40, 65])
 @pytest.mark.parametrize(
     "function",
