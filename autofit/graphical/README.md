@@ -169,7 +169,12 @@ tilted distribution is then *fitted* by the factor's optimiser:
   itself a message of the same family as the cavity
   (`Factor.has_exact_projection`), the tilted distribution is conjugate
   and the update is the closed-form natural-parameter sum — no sampler.
-  `EPOptimiser.from_meanfield` auto-selects this path.
+  A factor of any other form can supply its own closed form, see *The
+  contract of an exact factor* below. `EPOptimiser.from_meanfield`
+  auto-selects this path for every factor that claims it;
+  `EPOptimiser(...)`, and so `FactorGraphModel.optimise`, selects it only
+  for a `PriorFactor` and takes `factor_optimisers={factor: ExactFactorFit()}`
+  for any other.
   A `PriorFactor` takes this path under every `EPOptimiser` unless an
   optimiser is given for it explicitly: its site message is the prior's own,
   and its `Ẑₐ` is the integral of prior times cavity. A numerical fit is not
@@ -177,6 +182,33 @@ tilted distribution is then *fitted* by the factor's optimiser:
   physical space the prior's density multiplies a cavity density that already
   carries the transform's Jacobian, and the prior's message is lost
   (PyAutoFit#1861).
+
+**The contract of an exact factor.** `Factor(f, *variables)` reads three
+optional methods from the callable `f` (`AbstractFactor._set_factor`). Each is
+given one message per argument of `f`, in order, then one per deterministic
+variable (`factor_out`):
+
+- `has_exact_projection(*messages) -> bool`: whether the closed form holds for
+  messages of these families. `EPOptimiser.from_meanfield` asks it once, with
+  the factor's starting messages.
+- `calc_exact_projection(*cavity) -> tuple`: the **model** distribution, one
+  message per argument: the tilted distribution of Eq. (6) projected by its
+  moments, Eq. (8). The factor sets the evidence: the sum of `log_norm` over
+  the returned messages (and over the elements of each) must be `log Ẑₐ`, so a
+  joint factor of several variables puts it on one of them.
+  `AbstractFactor.calc_exact_projection` moves the sum onto
+  `MeanField.log_norm`, where §5 reads it. A factor that leaves every
+  `log_norm` at 0 is fitted correctly but the evidence of the graph lacks its
+  term.
+- `calc_exact_update(*cavity) -> tuple`: the **factor's own** normalised
+  messages, which `ExactFactorFit` multiplies into the cavity. It needs no
+  `log_norm`: the evidence is the integral of the messages times the cavity. It
+  is for a factor that is a message; it is preferred when both are defined.
+
+A variable that no other factor constrains reaches both `calc_` methods as a
+message of zero precision (`zeros_like`), and counts as a flat density of 1 in
+`Ẑₐ`. `PriorFactor` and `ProbitModel`
+(`test_autofit/graphical/regression/test_exact.py`) are examples.
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
@@ -380,11 +412,10 @@ Termination when either:
 default `kl_tol = 1e-1`), or the log-evidence change drops below
 `evidence_tol`, or a user callback fires.
 
-**KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`. (As of
-the 2026-07 audit, `NormalMessage` and `TruncatedNormalMessage` satisfy
-this; `GammaMessage` and `BetaMessage` compute the reverse direction,
-and `TruncatedNormalMessage` uses the untruncated formula — tracked in
-issue #1332, findings F2/F6.)
+**KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`, for every
+message family. `TruncatedNormalMessage.kl` is the KL of the truncated
+densities, not of the Gaussians they are cut from. (Findings F2 and F6 of
+issue #1332, both fixed.)
 
 ## 5. Evidence — `EPMeanField.log_evidence`
 
@@ -469,18 +500,19 @@ re-verify (see the seam tests in
 |---|---|---|
 | `FactorGraphModel(*factors)` | `FactorGraph` = the product Eq. (1) | one graph; `mean_field_approximation()` builds the `EPMeanField` |
 | `AnalysisFactor(prior_model, analysis, optimiser)` | one `Factor` whose value is `analysis.log_likelihood_function` on the instance built from its variables | carries its own tilted-fit optimiser (§3.2) |
-| each free `Prior` | one graph `Variable` **and** one `PriorFactor` | priors are ordinary factors (§1); `PriorFactor` currently wraps the message's bound `factor` method, which strips the exact-update hooks — the conjugate update of §3.2 is *not* auto-selected declaratively (tracked: #1337 / plan #1338 WP1) |
+| each free `Prior` | one graph `Variable` **and** one `PriorFactor` | priors are ordinary factors (§1); a `PriorFactor` is updated in closed form (§3.2) unless `factor_optimisers` names an optimiser for it |
 | the *same prior object* assigned to several models | one shared `Variable` connecting those factors | this is how information flows between datasets |
 | `optimise(..., updater=...)` | `EPOptimiser(updater=...)` | the supplied update policy survives lowering unchanged; omitting it preserves the undamped `delta=1.0` default |
 | compound prior (`prior_a * x + prior_b`, `mapper/prior/arithmetic/`) | **no graph variable** — the arithmetic is evaluated at instance-creation inside every factor that references it; only its component priors are variables | the relation is enforced *exactly* inside each tilted fit (no extra approximation — cf. §6); consequently the compound quantity has no message, no marginal, no evidence contribution of its own. (A `model.<property>` sugar for building these was deliberately reverted in `be6411755`.) |
 | `HierarchicalFactor` | one `Factor` per drawn variable (plus the distribution's parameter variables) | deliberate dimensionality choice |
+| — (no declarative expression) | a `Factor` with an exact projection (§3.2) | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
 | — (no declarative expression) | `Factor(..., factor_out=v)` graph-level deterministic variables (§6.1) | **not reachable** from the declarative layer, by design as of the 2026-07 review (Phase 5, #1336): it trades the exact in-factor relation for a factorised q(v) with messages |
 
 Contract for contributors: a new statistical capability lands in the
 inner layer **together with** its row in this table — either a
 declarative expression, or an explicit "not exposed" entry with the
-reason. Capabilities that exist below but are silently absent above
-(the `PriorFactor` exact-hooks row) are the seam's known failure mode.
+reason. Capabilities that exist below but are silently absent above are
+the seam's known failure mode.
 
 ## 8. Reading
 
