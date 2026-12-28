@@ -7,7 +7,7 @@ import numpy as np
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.optimiser import AbstractFactorOptimiser
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.graphical.laplace import moments, newton
+from autofit.graphical.laplace import gauss_hermite, moments, newton
 from autofit.graphical.laplace.gradient_check import lost_gradient_variable
 from autofit.graphical.mean_field import MeanField, FactorApproximation
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
@@ -62,7 +62,24 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     ``moment_max_size`` flattened free parameters, or deterministic variables
     takes the mode path unchanged. The default ``"mode"`` is the Laplace
     projection described above.
+
+    ``n_gauss_hermite`` (off by default) refines the mode path: the mean, covariance
+    and evidence of the tilted distribution replace the mode, curvature and Laplace
+    evidence, by an adaptive Gauss–Hermite rule of that many nodes per free
+    parameter started at the Laplace projection (`laplace.gauss_hermite`). 15 nodes
+    suit one parameter and 11 suit two or three. An update makes about 3 to 5 times
+    ``n_gauss_hermite ** n_parameters`` factor calls on top of the Laplace fit. A
+    factor with more than ``gauss_hermite_max_size`` flattened free parameters or
+    with deterministic variables, or for which the rule is not reliable, keeps the
+    Laplace projection, and the status messages say so.
     """
+
+    # Gauss-Hermite refinement of the mode path (`laplace.gauss_hermite`): nodes per
+    # free parameter, or None for the plain Laplace projection. Set on an instance only
+    # when it is on: an `Identifier` reads the instance's settings, and the output
+    # folders of existing fits must keep their names.
+    n_gauss_hermite: Optional[int] = None
+    gauss_hermite_max_size: int = 3
 
     def __init__(
         self,
@@ -90,6 +107,8 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         quadrature_half_width: float = 8.0,
         moment_max_size: int = 4,
         moment_max_outer: int = 2,
+        n_gauss_hermite: Optional[int] = None,
+        gauss_hermite_max_size: int = 3,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -102,6 +121,14 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             raise ValueError(
                 f"projection must be 'mode' or 'moments', got {projection!r}"
             )
+        if n_gauss_hermite is not None:
+            if n_gauss_hermite < gauss_hermite.MIN_NODES:
+                raise ValueError(
+                    f"n_gauss_hermite must be at least {gauss_hermite.MIN_NODES}, "
+                    f"got {n_gauss_hermite!r}"
+                )
+            if hessian != "fd":
+                raise ValueError("n_gauss_hermite needs hessian='fd'")
 
         self.make_hessian = make_hessian
         self.make_det_hessian = make_det_hessian or make_hessian
@@ -141,6 +168,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         self.quadrature_half_width = quadrature_half_width
         self.moment_max_size = moment_max_size
         self.moment_max_outer = moment_max_outer
+
+        if n_gauss_hermite is not None:
+            self.n_gauss_hermite = n_gauss_hermite
+            self.gauss_hermite_max_size = gauss_hermite_max_size
 
         # The ids of the factors already warned about (`_lost_gradient_message`)
         self._lost_gradient_factors = set()
@@ -387,6 +418,15 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             )
 
         projection = mean_field.from_opt_state(next_state)
+        if self.n_gauss_hermite is not None:
+            return gauss_hermite.refine_projection(
+                self,
+                factor_approx,
+                mean_field,
+                projection,
+                next_state.parameters,
+                status,
+            )
         return projection, status
 
     def _lost_gradient_message(

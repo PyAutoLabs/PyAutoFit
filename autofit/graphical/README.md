@@ -171,6 +171,30 @@ tilted distribution is then *fitted* by the factor's optimiser:
   a node carrying more than 1e-10 of the mass is a `BAD_PROJECTION`, an
   inner search that does not converge at such a node a `FAILURE`; both
   return the mean field unchanged.
+- **Gauss–Hermite refinement** (`LaplaceOptimiser(n_gauss_hermite=15)`,
+  `graphical/laplace/gauss_hermite.py`, PyAutoFit#1823): the tilted moments
+  of Eq. (8) for a general factor with few parameters, started at the
+  Laplace path's result. A tensor rule of `n_gauss_hermite` nodes per
+  parameter is placed on a Gaussian `N(m, C)` in the base coordinates `u`,
+
+      Ẑₐ ≈ Σ_k w_k p̂(u_k) / N(u_k | m, C),   u_k = m + L z_k,  L Lᵀ = C   (6b)
+
+  where `p̂ = fₐ q^{\a}` is unnormalised. The tilted mean and covariance under
+  the rule give the next `N(m, C)`, until they agree (at most 12 passes). As
+  for Eq. (6a) there is no Jacobian. The projection goes through
+  `MeanField.from_weighted_nodes` and carries `log_norm = log Ẑₐ`. The rule is
+  then checked against one with a node fewer per parameter on a Gaussian 1.4
+  times as wide. If they differ by more than 0.05 std in the mean, 10 % in the
+  covariance or 0.05 in `log Ẑₐ` (heavy tails, edges, several modes), if more
+  than 1e-6 of the mass lies beyond a truncation limit, or if the factor
+  cannot be evaluated at a node, the Laplace projection is kept and the status
+  messages say why. A second mode that neither rule reaches goes unnoticed.
+  Not applied to a factor with more than `gauss_hermite_max_size` (3)
+  flattened free parameters or with deterministic variables, nor when the
+  Laplace path itself fails: a tilted density without an interior mode needs
+  `projection="moments"`. It costs about 3 to 5 times `n^d` factor calls per
+  update. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
+  15 nodes bring the error in the mean from 0.32 std to below 0.001.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
   itself a message of the same family as the cavity

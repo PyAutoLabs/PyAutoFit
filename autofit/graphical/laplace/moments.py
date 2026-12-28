@@ -448,9 +448,7 @@ class MomentProjection:
         self.mean_field = mean_field
         self.kwargs = kwargs
 
-        self.outer, self.inner, scales = split_variables(
-            factor_approx, mean_field, distant
-        )
+        self.outer, self.inner, scales = self._split(distant)
         cavity = factor_approx.cavity_dist
         self.axes = [
             _OuterAxis(v, mean_field[v], cavity.get(v), v in scales)
@@ -501,6 +499,10 @@ class MomentProjection:
         self.n_polished = 0
         self.f_count = 0
         self.g_count = 0
+
+    def _split(self, distant):
+        """The outer and inner variables, and the scale variables."""
+        return split_variables(self.factor_approx, self.mean_field, distant)
 
     @property
     def factor_name(self):
