@@ -25,12 +25,17 @@ with the rule along that line. The grid also spans the cavity, more coarsely, so
 peak there that is narrower than about a tenth of the cavity can be missed. With more
 than one dimension, a peak away from all the axes goes unnoticed.
 
+A Gamma or Beta variable is integrated in its log or logit (`laplace.unconstrained`),
+where a shape below one has an exponential tail that the rule follows badly. If it is the
+only parameter, the fine grid is taken in place of the rule. Otherwise the two rules also
+have to agree on the mean and variance of the variable itself.
+
 No random numbers are drawn.
 """
 import itertools
 import math
 from operator import attrgetter
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -42,6 +47,7 @@ from autofit.graphical.laplace.moments import (
     _logsumexp,
     _mass_beyond_limits,
 )
+from autofit.graphical.laplace.unconstrained import UnconstrainedMessage
 from autofit.graphical.mean_field import MeanField, is_message
 from autofit.graphical.utils import Status
 from autofit.messages.composed_transform import TransformedMessage
@@ -75,6 +81,10 @@ MAX_OUTER_POINTS = 250
 
 class _Unreliable(Exception):
     """The rule does not give moments that can be trusted; says why."""
+
+
+class _Disagreement(_Unreliable):
+    """Two rules give different moments. More nodes may help."""
 
 
 class _Moments:
@@ -147,8 +157,13 @@ def _line_grid(step: float, centre: float, width: float) -> np.ndarray:
 class GaussHermiteProjection(MomentProjection):
     """
     One refinement of the Laplace projection of ``factor_approx``, whose mode is
-    ``params``, with the settings of ``optimiser`` (a ``LaplaceOptimiser``).
+    ``params``, with ``n`` nodes per parameter and the other settings of ``optimiser``
+    (a ``LaplaceOptimiser``).
     """
+
+    def __init__(self, optimiser, factor_approx, mean_field, params, n: int):
+        super().__init__(optimiser, factor_approx, mean_field, params)
+        self.n = n
 
     def _split(self, distant):
         free = sorted(self.factor_approx.free_variables, key=attrgetter("id"))
@@ -207,20 +222,71 @@ class GaussHermiteProjection(MomentProjection):
         """
         z, w = np.polynomial.hermite_e.hermegauss(n)
         log_w = np.log(w) + 0.5 * z**2
-        cavity_mean, cavity_std = self._cavity_scale()
 
         for axis in chol.T:
-            # Where the cavity lies along this line, in units of ``axis``
-            u = axis / cavity_std
-            width = 1 / np.linalg.norm(u)
-            centre = width**2 * (u @ ((cavity_mean - mean) / cavity_std))
-            grid = _line_grid(LINE_RANGE / (LINE_STEPS * n), centre, width)
+            grid = self._grid_along(axis, n, mean)
             log_step = np.log(np.gradient(grid))
             rule = _Moments(z[:, None], log_w + self._log_tilted(mean + z[:, None] * axis))
             fine = _Moments(
                 grid[:, None], log_step + self._log_tilted(mean + grid[:, None] * axis)
             )
             self._check_agreement(rule, fine, "a fine grid along a line disagrees")
+
+    def _grid_along(self, axis, n: int, mean) -> np.ndarray:
+        """The steps of the fine grid through ``mean``, in units of ``axis``."""
+        cavity_mean, cavity_std = self._cavity_scale()
+        # Where the cavity lies along this line
+        u = axis / cavity_std
+        width = 1 / np.linalg.norm(u)
+        centre = width**2 * (u @ ((cavity_mean - mean) / cavity_std))
+        return _line_grid(LINE_RANGE / (LINE_STEPS * n), centre, width)
+
+    def _grid_moments(self, n: int, mean, chol) -> _Moments:
+        """
+        The tilted moments of a single parameter from the fine grid, which have to agree
+        with those from every second point of it.
+        """
+        grid = self._grid_along(chol[:, 0], n, mean)
+        nodes = mean + grid[:, None] * chol[:, 0]
+        log_tilted = self._log_tilted(nodes)
+        moments, check = (
+            _Moments(
+                nodes[::stride],
+                np.log(np.gradient(nodes[::stride, 0])) + log_tilted[::stride],
+            )
+            for stride in (1, 2)
+        )
+        self._check_agreement(moments, check, "a grid of half as many points disagrees")
+        self._check_unconstrained(moments, check)
+        return moments
+
+    def _check_unconstrained(self, moments: _Moments, check: _Moments):
+        """
+        Compare the mean and variance of each Gamma and Beta variable, which are what is
+        projected and depend on the tails of its log or logit.
+        """
+        for v, (_, s) in zip(self.inner, self._slices()):
+            message = self.mean_field[v]
+            if not isinstance(message, UnconstrainedMessage):
+                continue
+            projected, other = (
+                message.project(m.nodes[:, s], m.log_weights[:, None])
+                for m in (moments, check)
+            )
+            mean_difference = np.max(
+                np.abs(other.mean - projected.mean) / np.sqrt(projected.variance)
+            )
+            variance_difference = np.max(
+                np.abs(other.variance / projected.variance - 1)
+            )
+            if not (
+                mean_difference <= CHECK_MEAN_TOL
+                and variance_difference <= CHECK_COVARIANCE_TOL
+            ):
+                raise _Disagreement(
+                    f"two rules disagree by {mean_difference:.2g} std in the mean of "
+                    f"{v.name} and {variance_difference:.2g} in its relative variance"
+                )
 
     @staticmethod
     def _check_agreement(moments: _Moments, check: _Moments, label: str):
@@ -233,7 +299,7 @@ class GaussHermiteProjection(MomentProjection):
             or covariance_difference > CHECK_COVARIANCE_TOL
             or log_norm_difference > CHECK_LOG_NORM_TOL
         ):
-            raise _Unreliable(
+            raise _Disagreement(
                 f"{label} by {mean_difference:.2g} std in the mean, "
                 f"{covariance_difference:.2g} in the relative covariance and "
                 f"{log_norm_difference:.2g} in log Z"
@@ -265,12 +331,16 @@ class GaussHermiteProjection(MomentProjection):
                 raise _Unreliable(f"{v.name} reaches a limit of its support")
 
     def _converged_moments(self) -> _Moments:
-        n = self.optimiser.n_gauss_hermite
+        n = self.n
         node = self._solve_node({}, 0.0, self.start)
         if not node.ok:
             raise _Unreliable(node.reason)
 
         mean, chol = node.mode, node.chol_cov
+        # The rule then only finds where the grid has to be
+        is_line = len(mean) == 1 and isinstance(
+            self.mean_field[self.inner[0]], UnconstrainedMessage
+        )
         for _ in range(MAX_PASSES):
             moments = self._moments(n, mean, chol)
             self.n_passes += 1
@@ -279,11 +349,16 @@ class GaussHermiteProjection(MomentProjection):
                 break
             mean, chol = moments.mean, moments.chol
         else:
-            raise _Unreliable(f"the moments did not settle in {MAX_PASSES} passes")
+            if not is_line:
+                raise _Unreliable(f"the moments did not settle in {MAX_PASSES} passes")
+
+        if is_line:
+            return self._grid_moments(n, mean, chol)
 
         self._check_support(moments)
         check = self._moments(n - 1, mean, CHECK_SCALE * chol)
         self._check_agreement(moments, check, "two rules disagree")
+        self._check_unconstrained(moments, check)
         self._check_lines(n, mean, chol)
         return moments
 
@@ -317,10 +392,17 @@ class GaussHermiteProjection(MomentProjection):
 
 
 def refine_projection(
-    optimiser, factor_approx, mean_field, laplace: MeanField, mode, status: Status
+    optimiser,
+    factor_approx,
+    mean_field,
+    laplace: MeanField,
+    mode,
+    status: Status,
+    n_nodes: Sequence[int],
 ) -> Tuple[MeanField, Status]:
     """
-    The Gauss–Hermite refinement of the projection ``laplace``, made at ``mode``.
+    The Gauss–Hermite refinement of the projection ``laplace``, made at ``mode``, with
+    the first of ``n_nodes`` per parameter whose rule passes its checks.
 
     If the refinement does not apply to the factor, or its rule is not reliable,
     ``laplace`` is returned. The messages of the status say which, and why.
@@ -332,20 +414,29 @@ def refine_projection(
         factor_approx, mean_field, optimiser.gauss_hermite_max_size
     )
     projection = laplace
-    if reason is None:
-        refinement = GaussHermiteProjection(optimiser, factor_approx, mean_field, mode)
+    applies, f_count = reason is None, 0
+    for n in n_nodes if applies else ():
+        refinement = GaussHermiteProjection(
+            optimiser, factor_approx, mean_field, mode, n
+        )
         try:
-            projection = refinement()
+            projection, reason = refinement(), None
+            break
+        except _Disagreement as e:
+            reason = str(e)
+            f_count += refinement.f_count
         except _Unreliable as e:
             reason = str(e)
+            break
         except Exception as e:
             # The factor may not be defined at the nodes. The Laplace projection
             # does not need them.
             reason = f"{type(e).__name__}: {e}"
+            break
     if reason is None:
         message = (
             f"{label}: n_nodes={refinement.n_nodes}, passes={refinement.n_passes}, "
-            f"f_count={refinement.f_count}"
+            f"f_count={f_count + refinement.f_count}"
         )
     else:
         message = f"{label}: {reason}; Laplace projection kept"

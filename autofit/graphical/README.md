@@ -198,6 +198,26 @@ tilted distribution is then *fitted* by the factor's optimiser:
   `projection="moments"`. It costs about 3 to 5 times `n^d` factor calls per
   update, and `21 n d` more for the grids. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
   15 nodes bring the error in the mean from 0.32 std to below 0.001.
+- **Gamma and Beta variables** (`graphical/laplace/unconstrained.py`): a
+  variable with a `GammaMessage` or `BetaMessage` is fitted in `u = log x` or
+  `u = logit x`, as the density `p̂(x(u)) |dx/du|`. In x the density can have its
+  mode on a limit, and elsewhere its mode and curvature are not its mean and
+  variance. The projection is the message with the mean and variance of x under
+  p̂ (`from_mode`, which takes these two). They are integrated by the
+  Gauss–Hermite rule above, placed in u, which such a factor uses without
+  `n_gauss_hermite` being set: for one parameter the fine grid of its line
+  check is summed in place of the rule, for two 11 and then 21 nodes are tried,
+  for three 11. Each update therefore costs about 200 to 400 factor calls for
+  one parameter, 700 to 3000 for two and 6000 for three. `n_gauss_hermite=0`
+  turns it off. Then, and where the rule does not apply or fails its checks, the
+  projection is the message whose own density of u has the mode and curvature
+  of p̂: `α = 1/s²`, `β = α e^{−m}` for a mode `m` and inverse curvature `s²` in
+  `log x`. That is exact if p̂ is itself a Gamma (Beta) density. On 45 one-parameter
+  test densities with shapes from 0.5 to 20 the integration is within 0.001 std
+  of the mean and 0.1 % of the variance; the mode and curvature in u are off by up
+  to 0.56 std and 84 %, 0.08 std and 2 % in the median. Matching the mean and
+  variance is not quite Eq. (8), which for these families matches
+  `E[log x]` (and `E[log(1 − x)]`) with `E[x]`; the two agree when p̂ is in the family.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
   itself a message of the same family as the cavity
@@ -285,6 +305,8 @@ message of zero precision (`zeros_like`), and counts as a flat density of 1 in
 
   A `GammaMessage` or `BetaMessage` variable has no prior class in the
   declarative layer, so both are for graphs built from `Factor`s.
+  Any other factor on such a variable is fitted by `LaplaceOptimiser`, in log
+  or logit space.
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
@@ -329,7 +351,8 @@ weighted samples `{x_s, log w_s}`:
 numerical stabilisation, and the mean weight supplies the projection's
 `log_norm`). `from_sufficient_statistics` then inverts Eq. (8) to
 natural parameters per family. On the Laplace path the "projection" is
-the Gaussian mode/covariance construction instead.
+the Gaussian mode/covariance construction instead, except for Gamma and
+Beta variables, whose mean and variance are matched (§3.2).
 
 On the moments path (§3.2) the same Eq. (9) runs over quadrature nodes
 rather than samples: `log w_s` are the node weights of Eq. (6a), the

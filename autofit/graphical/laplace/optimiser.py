@@ -7,7 +7,7 @@ import numpy as np
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.optimiser import AbstractFactorOptimiser
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.graphical.laplace import gauss_hermite, moments, newton
+from autofit.graphical.laplace import gauss_hermite, moments, newton, unconstrained
 from autofit.graphical.laplace.gradient_check import lost_gradient_variable
 from autofit.graphical.mean_field import MeanField, FactorApproximation
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
@@ -76,12 +76,21 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     factor with more than ``gauss_hermite_max_size`` flattened free parameters or
     with deterministic variables, or for which the rule is not reliable, keeps the
     Laplace projection, and the status messages say so.
+
+    A factor on variables with a `GammaMessage` or `BetaMessage` is fitted in their
+    log or logit (`laplace.unconstrained`), and the projection has the mean and variance
+    of the tilted distribution. These need the Gauss–Hermite rule, so it is on for such a
+    factor unless ``n_gauss_hermite=0``: 15 nodes for one parameter, 11 for two or three,
+    and 21 for two where 11 are not enough.
+    Where it does not apply, the projection is the message with the mode and curvature of
+    the tilted density in that coordinate.
     """
 
     # Gauss-Hermite refinement of the mode path (`laplace.gauss_hermite`): nodes per
-    # free parameter, or None for the plain Laplace projection. Set on an instance only
-    # when it is on: an `Identifier` reads the instance's settings, and the output
-    # folders of existing fits must keep their names.
+    # free parameter, 0 for the plain Laplace projection, or None for the default: plain,
+    # except for a factor on Gamma or Beta variables. Set on an instance only when it is
+    # given: an `Identifier` reads the instance's settings, and the output folders of
+    # existing fits must keep their names.
     n_gauss_hermite: Optional[int] = None
     gauss_hermite_max_size: int = 3
 
@@ -125,10 +134,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             raise ValueError(
                 f"projection must be 'mode' or 'moments', got {projection!r}"
             )
-        if n_gauss_hermite is not None:
+        if n_gauss_hermite:
             if n_gauss_hermite < gauss_hermite.MIN_NODES:
                 raise ValueError(
-                    f"n_gauss_hermite must be at least {gauss_hermite.MIN_NODES}, "
+                    f"n_gauss_hermite must be 0 or at least {gauss_hermite.MIN_NODES}, "
                     f"got {n_gauss_hermite!r}"
                 )
             if hessian != "fd":
@@ -374,6 +383,26 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     ) -> Tuple[MeanField, Status]:
 
         mean_field = mean_field or factor_approx.model_dist
+        variables = unconstrained.unconstrained_variables(factor_approx, mean_field)
+        if variables:
+            return unconstrained.optimise_approx(
+                self, factor_approx, mean_field, params, variables, **kwargs
+            )
+        return self.optimise_unconstrained(factor_approx, mean_field, params, **kwargs)
+
+    def optimise_unconstrained(
+        self,
+        factor_approx: Union[
+            FactorApprox, "unconstrained.UnconstrainedApproximation"
+        ],
+        mean_field: MeanField,
+        params: VariableData = None,
+        **kwargs
+    ) -> Tuple[MeanField, Status]:
+        """
+        The projection of a tilted density none of whose variables has to be fitted in
+        another coordinate.
+        """
         if self.projection == "moments":
             result = self._moment_projection(
                 factor_approx, mean_field, params, **kwargs
@@ -442,7 +471,8 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             )
 
         projection = mean_field.from_opt_state(next_state)
-        if self.n_gauss_hermite is not None:
+        n_nodes = self._gauss_hermite_nodes(factor_approx, n_params)
+        if n_nodes:
             return gauss_hermite.refine_projection(
                 self,
                 factor_approx,
@@ -450,8 +480,24 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
                 projection,
                 next_state.parameters,
                 status,
+                n_nodes,
             )
         return projection, status
+
+    def _gauss_hermite_nodes(
+        self, factor_approx: FactorApprox, n_params: int
+    ) -> Tuple[int, ...]:
+        """
+        The nodes per parameter to try in turn for the Gauss-Hermite refinement of a
+        factor. Empty when it is not to be refined.
+        """
+        if self.n_gauss_hermite is not None:
+            return (self.n_gauss_hermite,) if self.n_gauss_hermite else ()
+        if self.hessian != "fd" or not isinstance(
+            factor_approx, unconstrained.UnconstrainedApproximation
+        ):
+            return ()
+        return {1: (15,), 2: (11, 21)}.get(n_params, (11,))
 
     def _lost_gradient_message(
         self,
@@ -464,6 +510,11 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         step of the factor was lost to precision there, or ``None``. Also logged, the
         first time for each factor.
         """
+        if isinstance(factor_approx, unconstrained.UnconstrainedApproximation):
+            # A variable of the factor itself is checked, where it stopped
+            state = factor_approx.physical_state(state)
+            factor_approx = factor_approx.physical
+            mean_field = factor_approx.model_dist
         # `variance` rather than `std`: TransformedMessage exposes only the former
         variance = MeanField.variance.fget(mean_field)
         widths = {
