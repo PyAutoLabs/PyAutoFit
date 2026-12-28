@@ -11,17 +11,21 @@ close to a Gaussian times a polynomial.
 
 - The lattice (`Lattice`) has its axes along those of the Laplace fit, and its steps are a
   fraction of the widths.
-- It starts from the mode, and from any of a set of points over the cavity where the
-  density is not negligible, so that it finds other peaks too. It grows from each to where
-  the density is negligible.
-- The steps are halved until the moments no longer change.
+- It starts from the mode, and from any of a set of points over the cavity (seeds) where
+  the density is not negligible, so that it finds other peaks too. It grows from each to
+  where the density is negligible.
+- The steps are halved until the moments no longer change, and the lattice shows the
+  density at every seed.
 
 `SeparateProjection` does so for any number of parameters that are independent under the
 tilted density, such as the elements of an array, with a lattice for each.
-`LatticeProjection` does so for up to ``MAX_SIZE`` others, with one over them all. For any
-other factor the projection has the mode and curvature (`UnconstrainedMessage.matched`),
+`LatticeProjection` does so for up to ``MAX_SIZE`` others, with one over them all. If that
+takes too many points, `ScaleLattice` has another lattice for the other parameters at each
+value of one Gamma or Beta variable. The others are then resolved where that variable is a
+scale and their widths go to zero with it (a funnel). For any other factor the projection has the mode and curvature (`UnconstrainedMessage.matched`),
 and a warning is logged.
 """
+import itertools
 import math
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -34,6 +38,7 @@ from autofit.graphical.laplace.gauss_hermite import (
     fallback_reason,
 )
 from autofit.graphical.laplace.moments import _has_bounded_support
+from autofit.graphical.laplace.unconstrained import UnconstrainedMessage
 from autofit.graphical.mean_field import MeanField
 from autofit.graphical.utils import Status
 from autofit.messages.composed_transform import TransformedMessage
@@ -46,7 +51,11 @@ MAX_SIZE = 3
 FIRST_STEP = 1.3
 #: A lattice ends where the density is below that of its peak by this many nats.
 DROP = 16.0
+#: The same for the lattices within a `ScaleLattice`.
+INNER_DROP = 11.0
 MAX_POINTS = 20000
+#: The most points before a `ScaleLattice` is tried.
+FIRST_POINTS = 5000
 
 #: Two lattices agree when their moments differ by less than this: std (mean), fraction
 #: (covariance) and nats (log Z).
@@ -54,13 +63,18 @@ TOL = (0.01, 0.02, 0.01)
 #: The same for the finest lattice within MAX_POINTS, if none agree that well.
 LAST_TOL = (0.05, 0.1, 0.05)
 
-#: Points over the cavity at which to look for other peaks, per parameter.
+#: Points over the cavity at which to look for other peaks, per parameter, and the same
+#: for the other variables at each point of a `ScaleLattice`.
 N_SEEDS = 32
+N_INNER_SEEDS = 8
+#: A lattice shows the density at a seed if that at a corner of the cell around it is at
+#: most this much lower (nats).
+SEED_TOL = 1.0
 
 #: Parameters are independent when their correlations given the others are below the
 #: first, and the density away from the mode is the product of the changes along each axis
-#: to within the second (nats), at this many points at each of these distances (std). Up
-#: to MAX_SIZE of them are also compared at the points over the cavity.
+#: to within the second (nats), at this many points at each of these distances (std), and
+#: at points over the cavity: N_SEEDS, times their number up to MAX_SIZE of them.
 MAX_CORRELATION = 0.02
 SEPARATE_TOL = 0.02
 SEPARATE_POINTS = 24
@@ -88,12 +102,17 @@ def _normal_points(n: int, d: int) -> np.ndarray:
 
 
 class Lattice:
+    seed_tol = SEED_TOL
+
     def __init__(
         self,
         log_density: Callable[[np.ndarray], np.ndarray],
         origin: np.ndarray,
         chol: np.ndarray,
         seeds: np.ndarray,
+        seed_values: Optional[np.ndarray] = None,
+        max_points: int = MAX_POINTS,
+        drop: float = DROP,
     ):
         """
         The integral of a density over a lattice.
@@ -107,47 +126,93 @@ class Lattice:
         chol
             The axes of the lattice, as its columns: a Cholesky factor of the covariance.
         seeds
-            Points near which to look for other peaks, (n, d).
+            Points at which to look for other peaks, (n, d).
+        seed_values
+            The log of the density at each seed, if it is known.
+        max_points
+            The most points of the lattice.
+        drop
+            It ends where the density is below that of its peak by this many nats.
         """
         self.log_density = log_density
         self.origin = origin
         self.chol = chol
+        self.max_points = max_points
+        self.drop = drop
         self.step = FIRST_STEP
         self.values: Dict[Tuple[int, ...], float] = {}
         d = len(origin)
         self._neighbours = [
             tuple(sign * (i == j) for j in range(d)) for i in range(d) for sign in (-1, 1)
         ]
+        self._corners = list(itertools.product((0, 1), repeat=d))
 
-        start = tuple([0] * d)
-        self._evaluate([start])
-        starts = {start}
-        whitened = np.linalg.solve(chol, (seeds - origin).T).T / self.step
-        for key in sorted({tuple(map(int, row)) for row in np.rint(whitened)}):
-            try:
-                self._evaluate([key])
-                starts.add(key)
-            except Exception:
-                # The factor may not be defined so far out
-                self.values.pop(key, None)
-        self._grow(starts)
+        self._whitened_seeds = np.linalg.solve(chol, (seeds - origin).T).T
+        self._seed_values = (
+            np.array([self._value_or_none(seed) for seed in seeds])
+            if seed_values is None
+            else seed_values
+        )
+        self._start = [tuple([0] * d)]
+        self._evaluate(self._start)
+        self._grow(self._start)
+
+    def _value_or_none(self, point) -> float:
+        """The factor may not be defined at a seed, far out in the cavity."""
+        try:
+            return float(self.log_density(point[None])[0])
+        except Exception:
+            return -math.inf
 
     def _nodes(self, keys) -> np.ndarray:
         return self.origin + (np.array(keys, dtype=float) * self.step) @ self.chol.T
 
     def _evaluate(self, keys: List[Tuple[int, ...]]):
-        if len(self.values) + len(keys) > MAX_POINTS:
-            raise _Unreliable(f"a lattice takes more than {MAX_POINTS} points")
+        if len(self.values) + len(keys) > self.max_points:
+            raise _Unreliable(f"a lattice takes more than {self.max_points} points")
         self.values.update(zip(keys, self.log_density(self._nodes(keys))))
+
+    @property
+    def _floor(self) -> float:
+        """Where the density is negligible."""
+        return max([*self.values.values(), *self._seed_values]) - self.drop
+
+    def _cells(self) -> List[Tuple[float, List[Tuple[int, ...]]]]:
+        """
+        The value at each seed where the density is not negligible, and the corners of the
+        cell around it.
+        """
+        floor = self._floor
+        return [
+            (
+                value,
+                [
+                    tuple(int(k) + c for k, c in zip(np.floor(seed / self.step), corner))
+                    for corner in self._corners
+                ],
+            )
+            for value, seed in zip(self._seed_values, self._whitened_seeds)
+            if value > floor
+        ]
+
+    def _shows_seeds(self) -> bool:
+        return all(
+            max(self.values[corner] for corner in corners) > value - self.seed_tol
+            for value, corners in self._cells()
+        )
 
     def _grow(self, starts):
         """
-        Add the neighbours of ``starts``, then theirs, up to where the density is
-        negligible.
+        Add the neighbours of ``starts`` and of the seeds, then theirs, up to where the
+        density is negligible.
         """
-        frontier = list(starts)
+        corners = {corner for _, corners in self._cells() for corner in corners}
+        new = sorted(corners - self.values.keys())
+        if new:
+            self._evaluate(new)
+        frontier = {*starts, *corners}
         while frontier:
-            floor = max(self.values.values()) - DROP
+            floor = self._floor
             new = {
                 tuple(k + n for k, n in zip(key, neighbour))
                 for key in frontier
@@ -159,12 +224,17 @@ class Lattice:
                 self._evaluate(frontier)
 
     def _refine(self):
-        """Halve the step."""
-        self.step /= 2
-        self.values = {
-            tuple(2 * k for k in key): value for key, value in self.values.items()
-        }
-        self._grow(self.values)
+        """
+        Halve the step. The lattice is unchanged if that takes more than ``max_points``.
+        """
+        step, values = self.step, self.values
+        self.step = step / 2
+        self.values = {tuple(2 * k for k in key): value for key, value in values.items()}
+        try:
+            self._grow(self.values)
+        except _Unreliable:
+            self.step, self.values = step, values
+            raise
 
     def _moments(self) -> _Moments:
         keys = list(self.values)
@@ -185,15 +255,20 @@ class Lattice:
             try:
                 self._refine()
             except _Unreliable:
-                if moments is not None and np.all(np.less(difference, LAST_TOL)):
+                if (
+                    moments is not None
+                    and np.all(np.less(difference, LAST_TOL))
+                    and self._shows_seeds()
+                ):
                     return moments
                 raise _Unreliable(
-                    f"the moments on a lattice of up to {MAX_POINTS} points still change"
+                    f"the moments on a lattice of up to {self.max_points} points still "
+                    f"change"
                 )
             last, moments = moments, self._moments()
             if last is not None:
                 difference = self._difference(last, moments, to_physical)
-                if np.all(np.less(difference, TOL)):
+                if np.all(np.less(difference, TOL)) and self._shows_seeds():
                     return moments
 
     def _moments_or_none(self) -> Optional[_Moments]:
@@ -219,6 +294,151 @@ class Lattice:
                 max(covariance, np.max(np.abs(v0 / v1 - 1))),
                 abs(last.log_norm - moments.log_norm),
             )
+
+
+class ScaleLattice(Lattice):
+    """
+    A lattice over one parameter, with a lattice over the others at each of its points.
+
+    The axes of the inner lattices follow the density: they are those of its curvature in
+    the other parameters at that point.
+    """
+
+    # The values at its seeds are those of a Gaussian, not of a lattice
+    seed_tol = 3.0
+
+    def __init__(self, log_density, origin, chol, seeds, index, scale_seeds, scale_std):
+        """
+        Parameters
+        ----------
+        log_density, origin, chol, seeds
+            As those of a `Lattice` over all parameters.
+        index
+            The index of the outer parameter.
+        scale_seeds
+            Values of it at which to look for other peaks, where the others are taken to
+            be Gaussian.
+        scale_std
+            Its std under the cavity. Its first step is not wider, as the curvature at the
+            mode can be almost zero.
+        """
+        self.full_log_density = log_density
+        self.index = index
+        self.others = np.delete(np.arange(len(origin)), index)
+        self.inner_seeds = seeds[:, self.others]
+        # The outer value, and the mode and Cholesky factor of the others at it
+        covariance = chol @ chol.T
+        precision = np.linalg.inv(covariance)[np.ix_(self.others, self.others)]
+        self._modes = [
+            (
+                origin[index],
+                origin[self.others],
+                np.linalg.cholesky(np.linalg.inv(precision)),
+            )
+        ]
+        self._inner: Dict[float, Tuple[np.ndarray, np.ndarray]] = {}
+        self._n_inner = 0
+        super().__init__(
+            self._log_marginal,
+            origin[[index]],
+            np.array([[min(math.sqrt(covariance[index, index]), scale_std)]]),
+            scale_seeds[:, None],
+        )
+
+    def _inner_density(self, outer: float):
+        def log_density(points):
+            return self.full_log_density(
+                np.insert(points, self.index, outer, axis=1)
+            )
+
+        return log_density
+
+    def _inner_mode(self, log_density, mode, chol):
+        """
+        A few of Newton's steps from the mode and widths at the nearest outer point. They
+        need not converge: the lattice grows to wherever the density is.
+        """
+        d, h = len(mode), 0.3
+        eye = np.eye(d)
+        pairs = [(i, j) for i in range(d) for j in range(i)]
+        points = np.concatenate(
+            [np.zeros((1, d)), h * eye, -h * eye]
+            + [
+                h * np.array([[a, b] @ eye[[i, j]]])
+                for i, j in pairs
+                for a, b in ((1, 1), (1, -1), (-1, 1), (-1, -1))
+            ]
+        )
+        for _ in range(12):
+            value = log_density(mode + points @ chol.T)
+            up, down = value[1 : d + 1], value[d + 1 : 2 * d + 1]
+            gradient = (up - down) / (2 * h)
+            hessian = np.diag((up + down - 2 * value[0]) / h**2)
+            for k, (i, j) in enumerate(pairs):
+                a, b, c, e = value[2 * d + 1 + 4 * k : 2 * d + 5 + 4 * k]
+                hessian[i, j] = hessian[j, i] = (a - b - c + e) / (4 * h**2)
+            if not np.all(np.isfinite(hessian)):
+                break
+            curvature, axes = np.linalg.eigh(-hessian)
+            # At most 4 times wider or narrower at a time, and 3 of the new widths away
+            width = 1 / np.sqrt(np.clip(curvature, 1 / 16, 16))
+            shift = np.clip(axes.T @ gradient * width, -3, 3) * width
+            covariance = (axes * width**2) @ axes.T
+            mode = mode + chol @ (axes @ shift)
+            chol = np.linalg.cholesky(chol @ covariance @ chol.T)
+            if np.all(np.abs(shift) < 0.5) and np.all(np.abs(np.log(width)) < 0.3):
+                break
+        return mode, chol
+
+    def _nearest_mode(self, outer: float):
+        _, mode, chol = min(self._modes, key=lambda m: abs(m[0] - outer))
+        return self._inner_mode(self._inner_density(outer), mode, chol)
+
+    def _value_or_none(self, point) -> float:
+        try:
+            mode, chol = self._nearest_mode(point[0])
+            (peak,) = self._inner_density(point[0])(mode[None])
+        except Exception:
+            return -math.inf
+        return float(
+            peak
+            + np.sum(np.log(np.diag(chol)))
+            + 0.5 * len(mode) * math.log(2 * math.pi)
+        )
+
+    def _log_marginal(self, points: np.ndarray) -> np.ndarray:
+        values = []
+        for (outer,) in points:
+            log_density = self._inner_density(outer)
+            mode, chol = self._nearest_mode(outer)
+            # In whitened coordinates, as the covariance can be singular to rounding
+            lattice = Lattice(
+                lambda z: log_density(mode + z @ chol.T),
+                np.zeros(len(mode)),
+                np.eye(len(mode)),
+                np.linalg.solve(chol, (self.inner_seeds - mode).T).T,
+                max_points=MAX_POINTS - self._n_inner,
+                drop=INNER_DROP,
+            )
+            moments = lattice.moments(lambda nodes: nodes)
+            log_volume = np.sum(np.log(np.diag(chol)))
+            self._n_inner += len(lattice.values)
+            self._modes.append((outer, mode, chol))
+            self._inner[outer] = (
+                mode + moments.nodes @ chol.T,
+                moments.log_weights + log_volume,
+            )
+            values.append(moments.log_norm + log_volume)
+        return np.array(values)
+
+    def _moments(self) -> _Moments:
+        log_step = math.log(self.chol[0, 0] * self.step)
+        nodes, log_weights = [], []
+        for (outer,) in self._nodes(list(self.values)):
+            inner_nodes, inner_log_weights = self._inner[outer]
+            nodes.append(np.insert(inner_nodes, self.index, outer, axis=1))
+            log_weights.append(inner_log_weights + log_step)
+        return _Moments(np.concatenate(nodes), np.concatenate(log_weights))
 
 
 class LatticeProjection(GaussHermiteProjection):
@@ -261,7 +481,41 @@ class LatticeProjection(GaussHermiteProjection):
         except np.linalg.LinAlgError:
             raise _Unreliable("the mode has no curvature")
         seeds = self._seeds(np.arange(len(self.mode)))
-        lattice = Lattice(self._log_tilted, self.mode, chol, seeds)
+        scales = [
+            s.start
+            for v, (_, s) in zip(self.inner, self._slices())
+            for _ in range(s.stop - s.start)
+            if isinstance(self.mean_field[v], UnconstrainedMessage)
+        ]
+        lattice = None
+        try:
+            lattice = Lattice(
+                self._log_tilted, self.mode, chol, seeds, max_points=FIRST_POINTS
+            )
+            return lattice.moments(self._to_physical)
+        except _Unreliable:
+            if len(self.mode) == 1:
+                raise
+
+        reason = None
+        for index in scales:
+            scale_seeds = self._seeds(np.array([index]))[:, 0]
+            try:
+                return ScaleLattice(
+                    self._log_tilted,
+                    self.mode,
+                    chol,
+                    seeds[: N_INNER_SEEDS * (len(self.mode) - 1)],
+                    index,
+                    scale_seeds,
+                    self._cavity_scale()[1][index],
+                ).moments(self._to_physical)
+            except _Unreliable as e:
+                reason = e
+
+        if lattice is None:
+            raise reason
+        lattice.max_points = MAX_POINTS
         return lattice.moments(self._to_physical)
 
 
@@ -276,6 +530,7 @@ class SeparateProjection(LatticeProjection):
         Raise unless the parameters are independent. Returns the log density at the mode.
         """
         d = len(std)
+        (peak,) = self._log_tilted(self.mode[None])
         scale = np.sqrt(np.diag(self.precision))
         correlation = self.precision / np.outer(scale, scale) - np.eye(d)
         largest = np.max(np.abs(correlation))
@@ -285,7 +540,6 @@ class SeparateProjection(LatticeProjection):
             raise _Unreliable(f"its parameters are correlated ({largest:.2g})")
 
         signs = np.random.default_rng(0).choice([-1.0, 1.0], size=(SEPARATE_POINTS, d))
-        (peak,) = self._log_tilted(self.mode[None])
         for distance in SEPARATE_DISTANCES:
             alone = {
                 sign: self._log_tilted(self.mode + sign * distance * np.diag(std)) - peak
@@ -295,13 +549,9 @@ class SeparateProjection(LatticeProjection):
             expected = np.where(signs > 0, alone[1.0], alone[-1.0]).sum(axis=1)
             self._check_same(together, expected)
 
-        if d <= MAX_SIZE:
-            seeds = self._seeds(np.arange(d))
-            alone = np.where(np.eye(d, dtype=bool), seeds[:, None, :], self.mode)
-            changes = self._log_tilted(alone.reshape(-1, d)) - peak
-            self._check_same(
-                self._log_tilted(seeds) - peak, changes.reshape(-1, d).sum(axis=1)
-            )
+        self._check_same(
+            self._log_tilted(self.seeds) - peak, (self.seed_values - peak).sum(axis=1)
+        )
         return peak
 
     @staticmethod
@@ -312,6 +562,39 @@ class SeparateProjection(LatticeProjection):
         matters = np.maximum(change, expected) > -DROP
         if not np.all(np.abs(change - expected)[matters] < SEPARATE_TOL):
             raise _Unreliable("its parameters are not independent")
+
+    def __init__(self, optimiser, factor_approx, mean_field, params, hessian):
+        super().__init__(optimiser, factor_approx, mean_field, params, hessian)
+        d = len(self.mode)
+        if d > optimiser.hessian_max_size:
+            self.precision = np.diag(self._curvatures())
+
+        # Points over the cavity, and the density with one parameter at a time at them
+        mean, std = self._cavity_scale()
+        if d <= MAX_SIZE:
+            points = _normal_points(N_SEEDS * d, d)
+        else:
+            rng = np.random.default_rng(0)
+            points = _normal_points(N_SEEDS, 1)[:, 0]
+            points = np.stack([rng.permutation(points) for _ in range(d)], axis=1)
+        self.seeds = mean + std * points
+        if not np.all(np.isfinite(self.seeds)):
+            self.seeds = np.empty((0, d))
+        alone = np.where(np.eye(d, dtype=bool), self.seeds[:, None, :], self.mode)
+        self.seed_values = self._log_tilted(alone.reshape(-1, d)).reshape(-1, d)
+
+    def _curvatures(self) -> np.ndarray:
+        """
+        The curvature of the density along each axis at the mode, from differences at a
+        thousandth of the width of the cavity.
+        """
+        h = 1e-3 * np.diag(self._cavity_scale()[1])
+        (peak,) = self._log_tilted(self.mode[None])
+        up, down = (self._log_tilted(self.mode + step) for step in (h, -h))
+        curvature = (2 * peak - up - down) / np.diag(h) ** 2
+        if not np.all(curvature > 0):
+            raise _Unreliable("the mode has no curvature")
+        return curvature
 
     def __call__(self) -> MeanField:
         std = 1 / np.sqrt(np.diag(self.precision))
@@ -339,7 +622,8 @@ class SeparateProjection(LatticeProjection):
                     log_density,
                     self.mode[[i]],
                     np.array([[std[i]]]),
-                    self._seeds(np.array([i])),
+                    self.seeds[:, [i]],
+                    self.seed_values[:, i],
                 ).moments(to_physical)
                 weights = np.exp(moments.log_weights - moments.log_norm)
                 x = to_physical(moments.nodes[:, 0])

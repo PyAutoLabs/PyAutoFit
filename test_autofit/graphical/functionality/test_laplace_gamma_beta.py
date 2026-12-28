@@ -217,6 +217,57 @@ def test__two_parameters_far_from_a_gaussian(cavity, function):
     assert_moments(projection, cavity, exact(function, cavity, 4001), tol=0.02)
 
 
+def test__scale_of_two_other_variables():
+    # The width of q - m goes to zero with x: no lattice with fixed axes covers it
+    z = g.Variable("z")
+    cavity = {
+        x: GammaMessage(1.0, 1.0),
+        y: NormalMessage(0.0, 3.0),
+        z: NormalMessage(1.0, 1.0),
+    }
+
+    def function(x, y, z):
+        return stats.norm.logpdf(z, y, x)
+
+    dist = MeanField(cavity)
+    projection, status = af.LaplaceOptimiser().optimise(
+        FactorApproximation(g.Factor(function, x, y, z), dist, dist, dist)
+    )
+
+    # With y and z integrated out
+    u = np.linspace(-40, 6, 200001)
+    weights = u - np.exp(u) + stats.norm.logpdf(1.0, 0.0, np.sqrt(10 + np.exp(2 * u)))
+    log_norm = np.log(np.sum(np.exp(weights)) * (u[1] - u[0]))
+    weights = np.exp(weights) / np.sum(np.exp(weights))
+    mean = weights @ np.exp(u)
+    variance = weights @ (np.exp(u) - mean) ** 2
+
+    assert status.success
+    assert projection[x].mean == pytest.approx(mean, abs=0.01)
+    assert projection[x].variance == pytest.approx(variance, rel=0.02)
+    assert projection.log_norm == pytest.approx(log_norm, abs=0.01)
+
+
+def test__more_elements_than_the_hessian_takes():
+    n = 70
+    dist = MeanField({x: GammaMessage(np.full(n, 2.0), np.full(n, 0.5))})
+    projection, status = af.LaplaceOptimiser().optimise(
+        FactorApproximation(
+            g.Factor(lambda x: np.sum(stats.norm.logpdf(3.0, x, 1.0)), x),
+            dist,
+            dist,
+            dist,
+        )
+    )
+    _, mean, variance = exact(
+        lambda x: stats.norm.logpdf(3.0, x, 1.0), {x: GammaMessage(2.0, 0.5)}, 200001
+    )
+
+    assert status.success
+    assert projection[x].mean == pytest.approx(np.full(n, mean[0]), abs=0.01)
+    assert projection[x].variance == pytest.approx(np.full(n, variance[0]), rel=0.02)
+
+
 @pytest.mark.parametrize(
     "message, function",
     [

@@ -87,7 +87,7 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     log or logit (`laplace.unconstrained`), and the projection has the mean and variance
     of the tilted distribution, summed over a lattice (`laplace.lattice`) unless
     ``n_gauss_hermite=0``. That applies to a factor of up to three free parameters, or of
-    any number (up to ``hessian_max_size``) that are independent. For any other, the
+    any number that are independent. For any other, the
     projection is the message with the mode and curvature of the tilted density in that
     coordinate, and a warning is logged once for each factor.
     """

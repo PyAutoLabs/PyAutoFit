@@ -206,16 +206,22 @@ tilted distribution is then *fitted* by the factor's optimiser:
   p̂ (`from_mode`, which takes these two), summed over a lattice in u
   (`laplace/lattice.py`). Its axes are those of the Laplace fit, it grows from
   the mode to where p̂ is `e⁻¹⁶` of its peak, and its step is halved until the
-  moments agree with those of twice the step (0.01 std, 2 %). It also starts
-  from 32 points per parameter over the cavity, so it finds other peaks unless
-  they are far narrower than the cavity. It is used without `n_gauss_hermite`
-  being set, and turned off by `n_gauss_hermite=0`, for
+  moments agree with those of twice the step (0.01 std, 2 %). It also looks at
+  32 points per parameter over the cavity, so it finds other peaks, except some
+  that are narrower than about 0.1 of the cavity's std (0.05 for one
+  parameter). It is used without `n_gauss_hermite` being set, and turned off
+  by `n_gauss_hermite=0`, for
 
-  - any number of parameters, up to `hessian_max_size`, that are independent
-    under p̂, such as the elements of an array: a lattice for each, with about 40
-    to 250 factor calls per parameter, more for shapes well below 0.5;
-  - up to 3 others: one lattice over them all, with about 400 to 4000 calls for
-    two and 4000 for three. An edge or a very narrow ridge can take up to 20000.
+  - any number of parameters that are independent under p̂, such as the elements
+    of an array: a lattice for each, with about 70 to 250 factor calls per
+    parameter, more for shapes well below 0.5. Peaks that only appear if four or
+    more parameters move together can be missed;
+  - up to 3 others: one lattice over them all, or, if that takes too many
+    points, one over a Gamma or Beta variable with another over the rest at each
+    of its values. This resolves a scale whose fit has mass towards zero, where
+    the widths of the others go to zero with it. It takes about 500 to 5000
+    calls for two parameters and 4000 to 20000 for three, and at most some
+    45000.
 
   For any other factor, or if the sum does not converge, the projection is the
   message whose own density of u has the mode and curvature of p̂: `α = 1/s²`,
