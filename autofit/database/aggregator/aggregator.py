@@ -418,6 +418,12 @@ class Aggregator(AbstractAggregator):
             to their class path.
         completed_only
             If true only searches that have completed are added
+
+        Raises
+        ------
+        AggregatorException
+            If two fits with the same settings, model and unique tag, but another name or
+            path prefix, would be added to one row. Nothing is added.
         """
         scraper = Scraper(
             directory,

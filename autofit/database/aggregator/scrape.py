@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path, PurePath
+from types import SimpleNamespace
 from typing import Optional, Union
 
 from .. import model as m
@@ -48,11 +49,63 @@ class Scraper:
         """
         Recursively scrape fits from the directory and
         add them to the session
+
+        Raises
+        ------
+        AggregatorException
+            If an output would be added to the row of another fit. Nothing is added.
         """
+        self._check_identities()
         for fit in self._fits():
             self.session.add(fit)
         for grid_search in self._grid_searches():
             self.session.add(grid_search)
+
+    def _check_identities(self):
+        """
+        Raise an ``AggregatorException`` if an output would be added to the row of another
+        fit, which is in the database or in the same directory.
+
+        All outputs are checked before the first is added, so that the database is not left
+        with some of them.
+        """
+        rows = {}
+        for item in self.aggregator:
+            row = rows.get(item.id)
+            if row is None:
+                try:
+                    fit = self._retrieve_model_fit(item)
+                    row = SimpleNamespace(
+                        name=fit.name,
+                        unique_tag=fit.unique_tag,
+                        path_prefix=fit.path_prefix,
+                        directory=None,
+                    )
+                except sa.orm.exc.NoResultFound:
+                    pass
+
+            if row is not None:
+                if item.custom_identifier is not None:
+                    _check_custom_identity(row, item)
+                else:
+                    _check_name(row, item)
+
+            if row is None or (row.path_prefix is None and row.name is not None):
+                row = SimpleNamespace(
+                    name=item.name,
+                    unique_tag=item.unique_tag,
+                    path_prefix=_path_prefix_of(item),
+                    directory=item.directory,
+                )
+            rows[item.id] = row
+
+            for i, _ in enumerate(item.children):
+                rows.setdefault(
+                    f"{item.id}_{i}",
+                    SimpleNamespace(
+                        name=None, unique_tag=None, path_prefix=None, directory=None
+                    ),
+                )
 
     def _fits(self):
         """
@@ -74,11 +127,11 @@ class Scraper:
                 f"{item.id} "
             )
 
-            custom = item.custom_identifier is not None
             try:
                 fit = self._retrieve_model_fit(item)
-                if custom:
-                    _check_custom_identity(fit, item)
+                if fit.path_prefix is None and fit.name is not None:
+                    # Added before the path prefix was recorded.
+                    fit.path_prefix = _path_prefix_of(item)
                 logger.warning(f"Fit already existed with identifier {item.id}")
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
@@ -91,11 +144,9 @@ class Scraper:
                     info=item.info,
                     max_log_likelihood=item.max_log_likelihood,
                     parent_id=item.parent_identifier,
+                    # Tells apart another fit with this identifier (``_check_identities``).
+                    path_prefix=_path_prefix_of(item),
                 )
-                if custom:
-                    # Recorded so a later output reusing this custom identifier can be
-                    # told apart (``_check_custom_identity``).
-                    fit.path_prefix = _path_prefix_of(item)
 
             _add_files_fit(fit, item)
             for i, child_analysis in enumerate(item.children):
@@ -159,7 +210,63 @@ def _path_prefix_of(item: SearchOutput) -> str:
     return prefix.as_posix() if isinstance(prefix, PurePath) else str(prefix)
 
 
-def _check_custom_identity(fit: m.Fit, item: SearchOutput):
+def _check_name(row, item: SearchOutput):
+    """
+    Raise an ``AggregatorException`` if ``row``, which has the identifier of ``item``, is of
+    a fit with another name or path prefix.
+
+    Neither is part of the identifier, so two fits with the same settings, model and unique
+    tag have the same one, also if their data is not the same. The row would have values of
+    both.
+
+    The outputs of the fits of sensitivity mapping and of expectation propagation record an
+    empty name and path prefix, so they are not told apart from each other.
+
+    Parameters
+    ----------
+    row
+        The ``name``, ``path_prefix`` (``None`` if it was not recorded) and ``directory``
+        (``None`` if it is not one of the outputs which are added now) of the row.
+    item
+        The output of a search.
+    """
+    if row.name is None:
+        return
+
+    if row.path_prefix is None:
+        recorded, current = Path(row.name), Path(item.name)
+        is_same = recorded == current
+    else:
+        recorded = Path(row.path_prefix) / row.name
+        current = Path(_path_prefix_of(item)) / item.name
+        # Until 2024 the unique tag was added to the path prefix.
+        tag = item.unique_tag or ""
+        is_same = (
+            recorded == current
+            or recorded == Path(_path_prefix_of(item)) / tag / item.name
+            or current == Path(row.path_prefix) / tag / row.name
+        )
+
+    if is_same:
+        return
+
+    from autofit import exc
+
+    other = f"a fit with the name '{recorded.as_posix()}'"
+    if row.directory is not None:
+        other += f", at {row.directory},"
+
+    raise exc.AggregatorException(
+        f"The output at {item.directory}, with the name '{current.as_posix()}', has the "
+        f"settings, model and unique_tag of {other} which "
+        f"{'is in the database' if row.directory is None else 'is added with it'}. The "
+        f"database does not tell fits apart by their name or path_prefix, so they would be "
+        f"mixed. Nothing was added. Fit each with a different unique_tag, or add them to "
+        f"different databases."
+    )
+
+
+def _check_custom_identity(fit, item: SearchOutput):
     """
     Raise an ``AggregatorException`` when ``item``, an output with a custom
     ``identifier=`` string, would reuse the row ``fit`` stored under that identifier
