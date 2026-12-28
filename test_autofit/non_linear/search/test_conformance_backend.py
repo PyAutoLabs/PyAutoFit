@@ -429,7 +429,7 @@ def _execute(entry, output_path: Path) -> BackendRun:
         conf.instance.push(new_path=str(CONFIG_PATH), output_path=str(output_path))
         # The test configuration disables samples.csv output; the package default
         # (and every user run) writes it, and layer (ii) asserts on it.
-        conf.instance["general"]["output"]["samples_to_csv"] = True
+        patch.setitem(conf.instance["general"]["output"], "samples_to_csv", True)
 
         calls = []
         original_fit = cls._fit
