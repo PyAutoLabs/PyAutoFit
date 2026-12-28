@@ -270,8 +270,10 @@ def test__database__model_changed_in_place(session, output_directory):
     model.normalization = 2.0
     result_b = search.fit(model=model, analysis=Analysis())
 
+    result_b._samples = None
+
     _assert_samples_and_model_agree(result_a.samples, 1.0)
-    assert result_b.instance.normalization == 2.0
+    _assert_samples_and_model_agree(result_b.samples, 2.0)
 
 
 def test__database__fitting_the_first_model_again(session, output_directory):
@@ -283,6 +285,68 @@ def test__database__fitting_the_first_model_again(session, output_directory):
 
     assert again.instance.centre == first.instance.centre
     assert session.query(af.db.Fit).count() == 2
+
+
+def test__database__reading_a_cell_of_an_earlier_grid_search(session, output_directory):
+    """The row of the cell stays in the grid search it is of."""
+    results = []
+
+    class AnalysisKeepingResults(Analysis):
+        # The grid search fits a copy of the analysis.
+        def make_result(self, *args, **kwargs):
+            results.append(super().make_result(*args, **kwargs))
+            return results[-1]
+
+    grid_search = af.SearchGridSearch(
+        search=af.Drawer(name="reused_grid_cell", total_draws=5, session=session),
+        number_of_steps=2,
+    )
+    for normalization in (1.0, 2.0):
+        model = _model(normalization)
+        grid_search.fit(
+            model=model, analysis=AnalysisKeepingResults(), grid_priors=[model.centre]
+        )
+
+    assert len(results) == 4
+    for result in results:
+        result._samples = None
+        assert result.samples is not None
+
+    session.commit()
+    for fit in af.Aggregator(session).grid_searches().fits:
+        assert len(fit.children) == 2
+        for child in fit.children:
+            assert child.model.normalization == fit.model.normalization
+
+
+def test__database__parent_used_again(session, output_directory):
+    first = af.Drawer(name="reused_parent", total_draws=5, session=session)
+    result_first = first.fit(model=_model(1.0), analysis=Analysis())
+
+    second = af.Drawer(name="child", total_draws=5, session=session)
+    second.paths.parent = first.paths
+    result = second.fit(model=_model(3.0), analysis=Analysis())
+    parent = session.query(af.db.Fit).filter_by(name="child").one().parent
+
+    first.fit(model=_model(2.0), analysis=Analysis())
+    result._samples = None
+    assert result.samples is not None
+    session.commit()
+
+    row = session.query(af.db.Fit).filter_by(name="child").one()
+    assert parent is not None and row.parent is parent
+    assert row.parent.instance.centre == result_first.instance.centre
+
+
+def test__database__parent_set_after_the_row_was_made(session, output_directory):
+    first = af.Drawer(name="late_parent", total_draws=5, session=session)
+    second = af.Drawer(name="late_child", total_draws=5, session=session)
+    for search in (first, second):
+        search.fit(model=_model(1.0), analysis=Analysis())
+
+    second.paths.parent = first.paths
+
+    assert second.paths.fit.parent is first.paths.fit
 
 
 def test__database__grid_search_used_again(session, output_directory):

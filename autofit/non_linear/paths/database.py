@@ -58,6 +58,9 @@ class DatabasePaths(AbstractPaths):
                 "The parent of search that uses the database must also use the database"
             )
         self._parent = parent
+        if hasattr(self, "session"):
+            # Look the row up again, which gives it the new parent.
+            self._fit = None
 
     @property
     def is_grid_search(self) -> bool:
@@ -372,8 +375,10 @@ class DatabasePaths(AbstractPaths):
                 )
                 self.session.add(self._fit)
 
-        if self.parent is not None:
-            self._fit.parent = self.parent.fit
+            # Only once: when an earlier result is read, the parent may have been used again
+            # and have the row of a later fit.
+            if self.parent is not None:
+                self._fit.parent = self.parent.fit
         return self._fit
 
     @property

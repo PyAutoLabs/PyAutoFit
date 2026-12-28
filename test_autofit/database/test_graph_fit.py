@@ -3,6 +3,8 @@ A graph of analyses (``FactorGraphModel``) fitted with a database ``session``, w
 are written to the database during the fit and loaded with the aggregator.
 """
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -336,6 +338,17 @@ def test__more_than_ten_factors_keep_their_order(
     fitted = graph()
     search.fit(model=fitted.global_prior_model, analysis=fitted)
     folder = str(output_directory / "many_factors")
+
+    # Whatever the order the file system lists the folders in.
+    glob = Path.glob
+    monkeypatch.setattr(
+        Path,
+        "glob",
+        lambda self, *args, **kwargs: iter(
+            sorted(glob(self, *args, **kwargs), reverse=True)
+        ),
+    )
+
     added = af.Aggregator(session)
     added.add_directory(folder)
     (scraped,) = added.fits
