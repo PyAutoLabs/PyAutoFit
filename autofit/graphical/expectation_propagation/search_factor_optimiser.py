@@ -9,7 +9,11 @@ The expectation-propagation adapter of a non-linear search.
 import logging
 from typing import Tuple
 
+import numpy as np
+
 from autonerves import conf
+
+from autofit import exc
 
 from autofit.graphical.mean_field import FactorApproximation, MeanField, Status
 from autofit.graphical.expectation_propagation.factor_optimiser import (
@@ -17,6 +21,44 @@ from autofit.graphical.expectation_propagation.factor_optimiser import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+#: A search is started only if at least this many of this many draws from the cavity
+#: meet the assertions of the model.
+MIN_ASSERTION_DRAWS = 5
+N_ASSERTION_DRAWS = 20000
+
+
+def check_assertions_can_be_met(model):
+    """
+    Raise an ``InitializerException`` if next to no point drawn from the priors of
+    ``model`` meets its assertions.
+
+    The priors are the cavity, which the other factors can move to where the assertions
+    do not hold. A search would then draw its first points for ever.
+    """
+    if (
+        not model._assertions
+        or conf.instance["general"]["test"]["exception_override"]
+    ):
+        return
+
+    rng = np.random.default_rng(0)
+    priors = model.priors_ordered_by_id
+    n_met = 0
+    for _ in range(N_ASSERTION_DRAWS):
+        vector = model.vector_from_unit_vector(rng.uniform(size=len(priors)))
+        try:
+            model.check_assertions(dict(zip(priors, vector)))
+        except exc.FitException:
+            continue
+        n_met += 1
+        if n_met == MIN_ASSERTION_DRAWS:
+            return
+    raise exc.InitializerException(
+        f"Only {n_met} of {N_ASSERTION_DRAWS} points drawn from the cavity meet the "
+        f"assertions of the model: the other factors contradict them"
+    )
 
 
 class SearchFactorOptimiser(AbstractFactorOptimiser):
@@ -101,6 +143,7 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         # The new model has no assertions, and its priors keep the ids that the
         # original ones refer to.
         model._assertions = factor.prior_model.gathered_assertions()
+        check_assertions_can_be_met(model)
 
         analysis = factor.analysis
 

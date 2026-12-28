@@ -7,6 +7,10 @@ import pytest
 import autofit as af
 from autofit import exc
 from autofit import graphical as graph
+from autofit.graphical.expectation_propagation.identity import ep_identity_from
+from autofit.graphical.expectation_propagation.optimiser import factor_step
+from autofit.graphical.utils import StatusFlag
+from autofit.messages.normal import NormalMessage
 
 
 class Stop(Exception):
@@ -61,3 +65,44 @@ def test_factor_search_keeps_assertions(make_model):
 
     # The factor's own model is unchanged
     assert len(model.gathered_assertions()) == 1
+
+
+def make_contradicted_graph(optimiser):
+    """One factor puts x above y, by far, and the other asserts that x < y."""
+    x, y = (af.GaussianPrior(mean=0.0, sigma=1.0) for _ in range(2))
+    first, second = af.Collection(x=x, y=y), af.Collection(x=x, y=y)
+    second.add_assertion(second.x < second.y)
+    factor_graph = graph.FactorGraphModel(
+        graph.AnalysisFactor(first, analysis=Analysis(), name="first"),
+        graph.AnalysisFactor(second, analysis=Analysis(), optimiser=optimiser, name="second"),
+    )
+    approx = factor_graph.mean_field_approximation()
+    factors = {f.name: f for f in factor_graph.graph.factors}
+    approx.update_factor_mean_field(
+        factors["first"],
+        graph.MeanField({x: NormalMessage(5.0, 0.1), y: NormalMessage(-5.0, 0.1)}),
+    )
+    return factors["second"], approx.factor_approximation(factors["second"])
+
+
+def test_a_cavity_that_contradicts_the_assertions_is_a_failed_update():
+    search = CapturingSearch()
+    factor, factor_approx = make_contradicted_graph(search)
+
+    # The search would draw its first points for ever, so it is not started
+    dist, status = factor_step(factor_approx, factor.optimiser)
+
+    assert not hasattr(search, "model")
+    assert status.flag is StatusFlag.EXCEPTION
+    assert "contradict" in status.messages[0]
+
+
+def test_assertions_change_the_output_folder():
+    # Results of versions that ignored them must not be reloaded
+    def identity(model):
+        factor = graph.AnalysisFactor(model, analysis=Analysis())
+        return ep_identity_from([factor], {factor: af.DynestyStatic()}, af.SimplerUpdater())
+
+    without = af.Model(af.ex.Gaussian)
+    assert "assertions_enforced" in identity(make_component())
+    assert "assertions_enforced" not in identity(without)

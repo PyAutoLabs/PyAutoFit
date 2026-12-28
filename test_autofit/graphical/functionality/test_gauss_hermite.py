@@ -346,3 +346,14 @@ def test__a_gaussian_passes_with_the_fewest_nodes(n):
         lambda x: -0.5 * (x - 1.0) ** 2, {x: NormalMessage(0.0, 1.0)}, n=n
     )
     assert _is_refined(status)
+
+
+def test__second_mode_inside_the_cavity_is_not_missed():
+    # The rule settles on one of two equal peaks, 20 widths apart
+    x = graph.Variable("x")
+
+    def function(x):
+        return np.logaddexp(*(-0.5 * ((x - m) / 0.1) ** 2 for m in (-1.0, 1.0)))
+
+    _, status = _project(function, {x: NormalMessage(0.3, 1.0)})
+    assert not _is_refined(status)

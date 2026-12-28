@@ -21,8 +21,9 @@ projection is kept.
 
 Both rules can step over a narrow peak between their nodes. So the density is also
 summed on a fine grid along each principal axis through the mean, which has to agree
-with the rule along that line. In one dimension this covers the whole density. With
-more, a peak away from all the axes goes unnoticed.
+with the rule along that line. The grid also spans the cavity, more coarsely, so a
+peak there that is narrower than about a tenth of the cavity can be missed. With more
+than one dimension, a peak away from all the axes goes unnoticed.
 
 No random numbers are drawn.
 """
@@ -154,16 +155,41 @@ class GaussHermiteProjection(MomentProjection):
             raise _Unreliable("the tilted density is not finite at a node")
         return values
 
+    def _cavity_scale(self) -> Tuple[np.ndarray, np.ndarray]:
+        """The flat mean and std of the cavity in base coordinates."""
+        means, stds = [], []
+        for v in self.inner:
+            message = self.factor_approx.cavity_dist[v]
+            message = getattr(message, "base_message", message)
+            shape = self.shapes[v]
+            means.append(np.broadcast_to(message.mean, shape).ravel())
+            stds.append(np.broadcast_to(np.sqrt(message.variance), shape).ravel())
+        return np.concatenate(means), np.concatenate(stds)
+
     def _check_lines(self, n: int, mean, chol):
         """
-        Compare the rule with a fine grid along each column of ``chol``.
+        Compare the rule with a grid along each column of ``chol``, which is fine over
+        the width of the rule and also covers that of the cavity.
         """
         z, w = np.polynomial.hermite_e.hermegauss(n)
         log_w = np.log(w) + 0.5 * z**2
-        grid = np.linspace(-LINE_RANGE, LINE_RANGE, 2 * LINE_STEPS * n + 1)
-        log_step = np.log(grid[1] - grid[0])
+        cavity_mean, cavity_std = self._cavity_scale()
 
         for axis in chol.T:
+            # Where the cavity lies along this line, in units of ``axis``
+            u = axis / cavity_std
+            width = 1 / np.linalg.norm(u)
+            centre = width**2 * (u @ ((cavity_mean - mean) / cavity_std))
+            grid = np.unique(
+                np.concatenate(
+                    [
+                        c + s * LINE_RANGE * np.linspace(-1, 1, 2 * LINE_STEPS * n + 1)
+                        for c, s in ((0.0, 1.0), (centre, width))
+                        if np.isfinite(c) and np.isfinite(s)
+                    ]
+                )
+            )
+            log_step = np.log(np.gradient(grid))
             rule = _Moments(z[:, None], log_w + self._log_tilted(mean + z[:, None] * axis))
             fine = _Moments(
                 grid[:, None], log_step + self._log_tilted(mean + grid[:, None] * axis)

@@ -190,13 +190,13 @@ tilted distribution is then *fitted* by the factor's optimiser:
   covariance or 0.05 in `log Ẑₐ` (heavy tails, edges, several modes), if more
   than 1e-6 of the mass lies beyond a truncation limit, or if the factor
   cannot be evaluated at a node, the Laplace projection is kept and the status
-  messages say why. With more than one parameter, a second mode away from the
-  axes goes unnoticed.
+  messages say why. A second mode goes unnoticed if it is much narrower than a
+  tenth of the cavity or, with more than one parameter, away from the axes.
   Not applied to a factor with more than `gauss_hermite_max_size` (3)
   flattened free parameters or with deterministic variables, nor when the
   Laplace path itself fails: a tilted density without an interior mode needs
   `projection="moments"`. It costs about 3 to 5 times `n^d` factor calls per
-  update, and `11 n d` more for the grids. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
+  update, and `21 n d` more for the grids. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
   15 nodes bring the error in the mean from 0.32 std to below 0.001.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
@@ -414,7 +414,7 @@ default is part of the output folder's identifier.
 **Failed factor update**: a factor's own optimiser may *raise* rather
 than return — most commonly `InitializerException`, when EP has driven
 the factor to a state where every drawn start point has the same figure
-of merit. `factor_step` catches this, degrades to the factor's previous
+of merit, or where the cavity contradicts the assertions of its model. `factor_step` catches this, degrades to the factor's previous
 message, and flags `StatusFlag.EXCEPTION`, so one bad factor costs one
 sweep's update rather than the whole graph fit. This is distinct from a
 *returned* `StatusFlag.FAILURE` (e.g. the Laplace optimiser's "line

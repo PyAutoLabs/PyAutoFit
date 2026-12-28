@@ -121,6 +121,15 @@ def test__stationary_start_stays_a_success(likelihood, mean, caplog):
     assert not caplog.records
 
 
+def test__lost_step_of_a_narrow_likelihood():
+    # 15 widths from the mode, where rounding at a small step looks like curvature
+    def likelihood(x):
+        return np.float32(-0.5) * ((np.float32(x) + np.float32(1.0)) / np.float32(0.07)) ** 2
+
+    _, status = _optimise(likelihood, mean=0.05, sigma=1.0)
+    assert status.flag is StatusFlag.FAILURE
+
+
 @pytest.mark.parametrize(
     "likelihood",
     [

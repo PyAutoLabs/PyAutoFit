@@ -58,7 +58,8 @@ def _is_displaced(value_at, x: float, f0: float, eps: float, width: float) -> bo
             # or an edge next to a flat region, or a skewed mode, does not.
             smaller, larger = sorted((abs(rise), abs(fall)))
             has_slope = rise * fall > 0 and smaller > MIN_SLOPE_RATIO * larger
-            curvature = max((fall - rise) / step**2, 0.0) + width**-2
+            # Less the noise, which a small step would turn into a huge curvature
+            curvature = max(fall - rise - noise, 0.0) / step**2 + width**-2
             displacement = abs(rise + fall) / (2 * step) / np.sqrt(curvature)
             return bool(
                 has_slope
