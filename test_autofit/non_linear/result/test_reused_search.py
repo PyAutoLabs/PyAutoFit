@@ -316,7 +316,7 @@ def test__database__reading_a_cell_of_an_earlier_grid_search(session, output_dir
     for fit in af.Aggregator(session).grid_searches().fits:
         assert len(fit.children) == 2
         for child in fit.children:
-            assert child.model.normalization == fit.model.normalization
+            assert child.instance.normalization == fit.instance.normalization
 
 
 def test__database__parent_used_again(session, output_directory):
