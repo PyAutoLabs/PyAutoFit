@@ -378,7 +378,7 @@ class DirectoryPaths(AbstractPaths):
                     samples.save_covariance_matrix(directory / "covariance.csv")
                 except (ValueError, ZeroDivisionError) as e:
                     logger.warning(
-                        f"Could not save covariance matrix because of the following error:\n{e}"
+                        f"Could not save the covariance matrix {directory / 'covariance.csv'}: {e}"
                     )
 
             samples.write_table(filename=directory / "samples.csv")
