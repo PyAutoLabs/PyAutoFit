@@ -970,9 +970,10 @@ class Fitness:
 
         It is a copy of this `Fitness` with the fallback analysis swapped in and fresh objective
         caches, so it shares every figure-of-merit convention (log likelihood or posterior,
-        chi-squared, resample value, assertions, ceiling) and compiles its own objectives. Its
-        objectives are called directly, never through its `call_wrap`, so it records no history
-        and drives no quick update: the primary `Fitness` books the rescued value.
+        chi-squared, resample value, assertions, ceiling) and has its own objectives (an EP
+        factor keeps them for its next search, like those of the primary). Its objectives are
+        called directly, never through its `call_wrap`, so it records no history and drives no
+        quick update: the primary `Fitness` books the rescued value.
         """
         fallback_analysis = self._fallback_analysis()
 
@@ -984,6 +985,8 @@ class Fitness:
             fallback.analysis = fallback_analysis
             fallback.__dict__.pop("_grad", None)
             fallback._objectives = {}
+            # `__getstate__`, which the copy goes through, leaves it out.
+            fallback._compiled_objectives = self.__dict__.get("_compiled_objectives")
             fallback._is_fallback = True
             fallback._fallback_analysis_cache = None
             fallback._fallback_fitness = None
@@ -1543,6 +1546,7 @@ class Fitness:
             model=self.model,
             analysis=self.analysis,
             build=build,
+            same_analysis=not self._is_fallback,
         )
 
     def _resolved_gradient_mode(self, kind: str) -> str:

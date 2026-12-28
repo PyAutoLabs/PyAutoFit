@@ -304,9 +304,10 @@ one (the nested samplers). A log posterior has the cavity compiled into it, so
 MCMC searches and minimizers compile at every step, as do factors that are
 handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
 the factor's analysis, or the constants, classes or assertions of its model,
-have changed. A change that pickling them does not show (a module global, a
-class attribute) is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to compile at
-every step. The compiled code of every factor stays in memory with the factor.
+have changed, and at every step if the analysis holds something whose state
+cannot be read (a lock, an object of a compiled extension). A changed module
+global or class attribute is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to
+compile at every step. The compiled code of every factor stays in memory with the factor.
 
 ### 3.3 Projection (moment matching) — `AbstractMessage.project`
 

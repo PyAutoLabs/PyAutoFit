@@ -6,6 +6,8 @@ Under ``jax.jit`` the Python body of a likelihood runs only while it is traced, 
 its calls counts the traces. The JAX trace preflight and the search share one trace.
 """
 import gc
+import io
+import logging
 import pickle
 import threading
 import weakref
@@ -219,6 +221,255 @@ def test__another_analysis_is_compiled_again():
     assert values[0] != values[1]
 
 
+def test__an_equal_analysis_which_is_another_object_is_compiled_again():
+    """
+    The objective traces the analysis it was built with, again for every new batch length, so
+    it may not serve another analysis: the first can change without the second changing.
+    """
+    model, cache = make_model(), CompiledObjectives()
+    first, second = make_analysis(), make_analysis()
+
+    fitness_from(model, first, cache, batched=True)(VECTOR)
+    fitness = fitness_from(model, second, cache, batched=True)
+    rebind_data(first)
+
+    expected = Fitness(model=model, analysis=second)(VECTOR)
+    np.testing.assert_allclose(fitness(np.array([VECTOR, VECTOR])), expected)
+
+
+class ScaledAnalysis(CountingAnalysis):
+    """
+    A likelihood times what its ``scale`` holds.
+    """
+
+    def log_likelihood_function(self, instance):
+        scale = self.scale
+        scale = scale() if callable(scale) else getattr(scale, "value", scale)
+        return super().log_likelihood_function(instance=instance) * scale
+
+
+class DropsScale(ScaledAnalysis):
+    def __getstate__(self):
+        return {key: value for key, value in self.__dict__.items() if key != "scale"}
+
+
+class Value:
+    def __init__(self, value):
+        self.value = value
+
+
+class DropsValue(Value):
+    def __getstate__(self):
+        return {}
+
+
+class ReducesToNothing(Value):
+    def __reduce__(self):
+        return ReducesToNothing, (None,)
+
+
+class SlotValue:
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __getstate__(self):
+        return None
+
+
+class ArrayValue(np.ndarray):
+    """
+    ``numpy`` leaves the attributes of a subclass out of its pickle.
+    """
+
+
+def array_value(value):
+    array = np.ones(2).view(ArrayValue)
+    array.value = value
+    return array
+
+
+def numpy_subclass_value(value):
+    array = np.ones(2).view(np.recarray)
+    array.value = value
+    return array
+
+
+def function_value(value):
+    def scale():
+        return scale.value
+
+    scale.value = value
+    return scale
+
+
+def set_scale(analysis):
+    analysis.scale = 2.0
+
+
+def set_value(analysis):
+    analysis.scale.value = 2.0
+
+
+@pytest.mark.parametrize(
+    "cls, make_scale, change",
+    [
+        (DropsScale, float, set_scale),
+        (ScaledAnalysis, DropsValue, set_value),
+        (ScaledAnalysis, ReducesToNothing, set_value),
+        (ScaledAnalysis, SlotValue, set_value),
+        (ScaledAnalysis, array_value, set_value),
+        (ScaledAnalysis, numpy_subclass_value, set_value),
+        (ScaledAnalysis, function_value, set_value),
+    ],
+)
+def test__state_left_out_of_a_pickle_is_compiled_again(cls, make_scale, change):
+    model, cache = make_model(), CompiledObjectives()
+    analysis = make_analysis(cls=cls)
+    analysis.scale = make_scale(1.0)
+
+    before = [fitness_from(model, analysis, cache)(VECTOR) for _ in range(2)]
+    assert len(traces) == 1
+
+    change(analysis)
+    after = fitness_from(model, analysis, cache)(VECTOR)
+
+    assert after == Fitness(model=model, analysis=analysis)(VECTOR)
+    assert after == pytest.approx(2.0 * before[0])
+
+
+def test__ordinary_state_is_reused():
+    import jax
+    import jax.numpy as jnp
+
+    model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
+    analysis.state = {
+        "numpy": np.arange(3.0),
+        "jax": jnp.arange(3.0),
+        "objects": [Value(np.float32(1.0)), SlotValue(2), DropsValue({1, 2})],
+        "functions": (jax.jit(lambda x: x), len, np.add, Value(1).__eq__),
+        "random": np.random.default_rng(1),
+        "logger": logging.getLogger(__name__),
+    }
+
+    for _ in range(3):
+        fitness_from(model, analysis, cache)(VECTOR)
+    assert len(traces) == 1
+
+    analysis.state["jax"] = analysis.state["jax"].at[0].set(1.0)
+    fitness_from(model, analysis, cache)(VECTOR)
+    assert len(traces) == 2
+
+
+def test__state_in_a_compiled_extension_is_never_reused():
+    class Stream(io.BytesIO):
+        def __reduce__(self):
+            return Stream, ()
+
+    assert fingerprint_of(Stream(b"1")) is None
+
+
+def fixed_model():
+    return make_model(normalization=5.0)
+
+
+def relational_model():
+    model = make_model()
+    model.sigma = 2.0 * model.centre + 1.0
+    return model
+
+
+def tuple_model():
+    model = af.Collection(gaussian=make_model(sigma=1), extra=np.ones(2))
+    model.offset = 3.0
+    return model
+
+
+@pytest.mark.parametrize("make", [fixed_model, relational_model, tuple_model])
+def test__constants_and_relations_do_not_change_between_steps(make):
+    model = make()
+
+    first, second = (
+        fingerprint_of(step_model(model, mean, 1.0), priors_by_id=True)
+        for mean in (1.0, 2.0)
+    )
+    assert first is not None
+    assert first == second
+
+
+def test__a_model_with_a_constant_and_a_relation_is_compiled_once():
+    model, analysis, cache = fixed_model(), make_analysis(), CompiledObjectives()
+    model.sigma = 2.0 * model.centre + 1.0
+
+    for mean in (10.0, 8.0, 6.0):
+        step = step_model(model, mean, 1.0)
+        value = fitness_from(step, analysis, cache)(VECTOR[:1])
+    assert len(traces) == 1
+    assert value == Fitness(model=step, analysis=analysis)(VECTOR[:1])
+
+    model.sigma = 2.0 * model.centre + 2.0
+    changed = fitness_from(model, analysis, cache)(VECTOR[:1])
+    assert changed != value
+    assert changed == Fitness(model=model, analysis=analysis)(VECTOR[:1])
+
+
+class FallbackAnalysis(CountingAnalysis):
+    """
+    A likelihood that always fails and is rescued by another analysis.
+    """
+
+    new_each_time = False
+
+    def log_likelihood_function(self, instance):
+        return super().log_likelihood_function(instance=instance) * np.nan
+
+    def fallback_analysis(self):
+        if self.new_each_time:
+            return make_analysis(self.level)
+        return self.rescue
+
+
+@pytest.mark.parametrize("new_each_time", [False, True])
+def test__the_fallback_is_compiled_once(new_each_time):
+    model, cache = make_model(), CompiledObjectives()
+    analysis = make_analysis(cls=FallbackAnalysis)
+    analysis.new_each_time = new_each_time
+    analysis.level, analysis.rescue = 1.0, make_analysis(1.0)
+
+    def rescued(mean):
+        fitness = fitness_from(step_model(model, mean, 1.0), analysis, cache)
+        value = fitness.call_wrap(VECTOR)
+        assert fitness.fallback_counts["rescued"] == 1
+        return value
+
+    expected = Fitness(model=model, analysis=make_analysis(1.0))(VECTOR)
+    traces.clear()
+    assert [rescued(mean) for mean in (10.0, 8.0, 6.0)] == [expected] * 3
+    # The primary and the fallback.
+    assert len(traces) == 2
+
+    analysis.level, analysis.rescue.data = 2.0, np.full(N_PIXELS, 2.0)
+    changed = rescued(10.0)
+    assert changed != expected
+    assert changed == Fitness(model=model, analysis=make_analysis(2.0))(VECTOR)
+
+
+def test__a_fallback_changed_since_it_was_compiled_is_not_reused():
+    model, cache = make_model(), CompiledObjectives()
+    first, second = make_analysis(), make_analysis()
+
+    def objective(analysis):
+        return cache.objective(
+            "key", model, analysis, build=lambda trace: object(), same_analysis=False
+        )
+
+    kept = objective(first)
+    assert objective(second) is kept
+    rebind_data(first)
+    assert objective(second) is not kept
+
+
 class WideGaussian(af.ex.Gaussian):
     def model_data_from(self, xvalues, xp=np):
         return 2.0 * super().model_data_from(xvalues=xvalues, xp=xp)
@@ -330,6 +581,35 @@ def test__fingerprint_of_functions():
     assert before == fingerprint_of([closure])
     values.append(2.0)
     assert before != fingerprint_of([closure])
+
+
+def test__a_fingerprint_keeps_what_it_compares_by_identity():
+    """
+    Else a new function could be given the id of one that is gone, and pass for it.
+    """
+
+    def make():
+        return lambda: None
+
+    function = make()
+    reference = weakref.ref(function)
+    fingerprint = fingerprint_of([function])
+    del function
+    gc.collect()
+    assert reference() is not None
+
+    del fingerprint
+    gc.collect()
+    assert reference() is None
+
+
+def test__fingerprint_of_a_recursive_function():
+    def recursive():
+        return recursive
+
+    before = fingerprint_of(recursive)
+    assert before is not None
+    assert before == fingerprint_of(recursive)
 
 
 class CavityAnalysis(CountingAnalysis):
