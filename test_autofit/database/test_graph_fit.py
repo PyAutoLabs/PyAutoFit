@@ -344,7 +344,7 @@ def test__more_than_ten_factors_keep_their_order(
     data = [factor.analysis.data for factor in fitted.model_factors]
     for loaded in (
         written.child_values("data"),
-        scraped.child_values("data"),
-        output.child_values("data"),
+        scraped.child_values("dataset.data"),
+        output.child_values("dataset.data"),
     ):
         assert np.array(loaded) == pytest.approx(np.array(data))
