@@ -8,6 +8,7 @@ from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.optimiser import AbstractFactorOptimiser
 from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.laplace import moments, newton
+from autofit.graphical.laplace.gradient_check import lost_gradient_variable
 from autofit.graphical.mean_field import MeanField, FactorApproximation
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
 from autofit.mapper.variable_operator import VariableData, VariableFullOperator
@@ -40,7 +41,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
     A failed optimisation (line-search failure) returns the mean field it was
     handed, unchanged, so that the caller's projection reproduces the previous
-    message exactly.
+    message exactly. So does one that stopped where the factor's finite-difference
+    gradient is zero only because its step was lost to precision, as it is for a
+    likelihood computed in 32-bit (`laplace.gradient_check`): that is a ``FAILURE``,
+    and is logged once for each factor.
 
     ``projection="moments"`` replaces the mode/curvature pair by a moment match
     of the tilted distribution, computed by nested quadrature
@@ -137,6 +141,9 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         self.quadrature_half_width = quadrature_half_width
         self.moment_max_size = moment_max_size
         self.moment_max_outer = moment_max_outer
+
+        # The ids of the factors already warned about (`_lost_gradient_message`)
+        self._lost_gradient_factors = set()
 
     @property
     def default_kws(self):
@@ -321,6 +328,17 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
         state = self.prepare_state(factor_approx, mean_field, params)
         next_state, status = self.optimise_state(state, **kwargs)
+        lost_gradient = self._lost_gradient_message(
+            factor_approx, next_state, mean_field
+        )
+        if lost_gradient:
+            status = Status(
+                success=False,
+                messages=status.messages + (lost_gradient,),
+                updated=False,
+                flag=StatusFlag.FAILURE,
+                result=status.result,
+            )
         if not status.success:
             # The optimiser did not land anywhere: hand back the mean field
             # unchanged so the projection reproduces the previous message.
@@ -370,6 +388,48 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
         projection = mean_field.from_opt_state(next_state)
         return projection, status
+
+    def _lost_gradient_message(
+        self,
+        factor_approx: FactorApprox,
+        state: newton.OptimisationState,
+        mean_field: MeanField,
+    ) -> Optional[str]:
+        """
+        Why the point the optimiser stopped at is no mode, if the finite-difference
+        step of the factor was lost to precision there, or ``None``. Also logged, the
+        first time for each factor.
+        """
+        # `variance` rather than `std`: TransformedMessage exposes only the former
+        variance = MeanField.variance.fget(mean_field)
+        widths = {
+            v: np.sqrt(np.abs(np.asanyarray(variance[v], dtype=float)))
+            for v in state.parameters
+        }
+        variable = lost_gradient_variable(factor_approx, state, widths)
+        if variable is None:
+            return None
+
+        factor = factor_approx.factor
+        message = (
+            f"the finite-difference gradient of factor {factor.name} is exactly zero, "
+            f"but the factor does change with {variable.name}: its step "
+            f"eps={factor.eps:g} is lost in the precision of the likelihood, which "
+            f"probably computes in 32-bit"
+        )
+        if factor.id not in self._lost_gradient_factors:
+            self._lost_gradient_factors.add(factor.id)
+            step = 1e-3 * min(float(np.min(w)) for w in widths.values())
+            logger.warning(
+                "Laplace: %s. Its updates are skipped. Compute the likelihood in "
+                "64-bit (with JAX, enable jax_enable_x64). Failing that, set the "
+                "factor's `eps` to about %.0e and loosen the optimiser's tolerances to "
+                "match, with LaplaceOptimiser(stop_kws=dict(gtol=1e-2, ftol=1e-3, "
+                "xtol=1e-4)).",
+                message,
+                step,
+            )
+        return message
 
     def _moment_projection(
         self,

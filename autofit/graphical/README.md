@@ -376,6 +376,22 @@ count towards `max_consecutive_failures` (only raises do), but a factor
 that is skipped on every sweep never updates, and the **STALE FACTORS**
 warning covers that case too.
 
+**A gradient lost to 32-bit precision**: a `Factor` differentiates itself by
+forward differences with a step of `eps = 1e-8`, which a 32-bit likelihood
+cannot resolve: every difference is exactly zero, and the start point passes
+for the mode. When the factor's own gradient is exactly zero where the
+optimiser stopped, `LaplaceOptimiser` therefore evaluates the factor at
+larger steps (`laplace/gradient_check.py`; the dtype alone does not tell,
+as a likelihood may return a Python float). If they show a slope that moves
+the mode by more than 0.1 of its width, the update is skipped as a `FAILURE`
+and one warning for the factor names the remedy: compute in 64-bit, or raise
+the factor's `eps` together with the optimiser's tolerances. A larger `eps`
+alone is not enough, because the forward difference is then biased and the
+line search fails near the mode. A true stationary point stays `NO_CHANGE`.
+Not checked: a factor with its own gradient or with deterministic variables,
+a gradient lost in only some of the parameters, and the moments path
+(PyAutoFit#1823).
+
 The result is still returned in that state — a partly-failed graph may
 still hold converged messages worth having — but never quietly. If
 enough factors raise, *nothing* in the mean field changes, so the KL
