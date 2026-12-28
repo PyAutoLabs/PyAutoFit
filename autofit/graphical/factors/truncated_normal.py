@@ -8,7 +8,30 @@ from autofit.mapper.variable import Variable
 from autofit.messages.normal import NormalMessage
 from autofit.messages.truncated_normal import truncated_normal_moments
 
-from .utils import LOG_2PI, fixed_array, flat_natural_parameters, normal_messages
+from .utils import (
+    LOG_2PI,
+    broadcast_setting,
+    check_variables,
+    fixed_array,
+    flat_natural_parameters,
+    normal_messages,
+)
+
+
+def _limit(name: str, value) -> float:
+    """
+    A limit as a float, which may be infinite. A prior is refused, as `float` would take
+    its median.
+    """
+    if not isinstance(value, Variable) and np.ndim(value) == 0:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            pass
+    raise TypeError(
+        f"{name} must be a fixed number, the same for every element of x, got "
+        f"{type(value).__name__}"
+    )
 
 
 class _TruncatedNormal:
@@ -27,6 +50,15 @@ class _TruncatedNormal:
             mean, sigma, lower_limit, upper_limit
         )[2]
 
+    def _broadcast(self, shape) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        The mean and sigma of each element of `x`.
+        """
+        return (
+            broadcast_setting("mean", self.mean, shape),
+            broadcast_setting("sigma", self.sigma, shape),
+        )
+
     def _log_norm(self, shape) -> float:
         return np.sum(
             np.broadcast_to(
@@ -35,9 +67,10 @@ class _TruncatedNormal:
         )
 
     def __call__(self, x) -> float:
+        mean, sigma = self._broadcast(np.shape(x))
         if np.any((x < self.lower_limit) | (x > self.upper_limit)):
             return -np.inf
-        z = (x - self.mean) / self.sigma
+        z = (x - mean) / sigma
         return self._log_norm(np.shape(z)) - 0.5 * np.sum(z ** 2)
 
     def factor_jacobian(self, x) -> Tuple[float, Tuple[np.ndarray]]:
@@ -52,10 +85,9 @@ class _TruncatedNormal:
         The mean and variance of the truncated normal times its cavity, which is
         another truncated normal with the same limits.
         """
-        mean, s2, log_mass = (
-            np.broadcast_to(value, cavity.shape).ravel()
-            for value in (self.mean, self.sigma ** 2, self._log_mass)
-        )
+        mean, sigma = (value.ravel() for value in self._broadcast(cavity.shape))
+        s2 = sigma ** 2
+        log_mass = np.broadcast_to(self._log_mass, cavity.shape).ravel()
         eta, precision = flat_natural_parameters(cavity)
 
         total = precision + 1.0 / s2
@@ -100,8 +132,8 @@ class TruncatedNormalFactor(Factor):
         makes every message of its variable truncated.
 
         When the cavity is a `NormalMessage` the EP update is exact: the mean, variance
-        and evidence of the truncated distribution, however far in a tail the limits
-        are. The posterior EP reports is a Gaussian of that mean and variance, so it has
+        and evidence of the truncated distribution, also far in a tail (see
+        `truncated_normal_moments`). The posterior EP reports is a Gaussian of that mean and variance, so it has
         some mass outside the limits.
 
         Parameters
@@ -112,21 +144,24 @@ class TruncatedNormalFactor(Factor):
             Fixed values, those of the normal distribution before it is cut, that
             broadcast to the shape of `x`.
         lower_limit, upper_limit
-            The limits, which are the same for every element of `x`.
+            The limits, fixed numbers which are the same for every element of `x`.
         name
             The name of the factor.
         """
         sigma = fixed_array("sigma", sigma, "an unknown width has no exact update")
         if not (sigma > 0.0).all():
             raise ValueError("sigma must be positive")
+        check_variables("x", [x], "an array of values is one variable")
+        lower_limit = _limit("lower_limit", lower_limit)
+        upper_limit = _limit("upper_limit", upper_limit)
         if not lower_limit < upper_limit:
             raise ValueError("lower_limit must be below upper_limit")
 
         function = _TruncatedNormal(
             fixed_array("mean", mean, "use a LinearGaussianFactor and limits of its own"),
             sigma,
-            float(lower_limit),
-            float(upper_limit),
+            lower_limit,
+            upper_limit,
         )
         super().__init__(
             function,

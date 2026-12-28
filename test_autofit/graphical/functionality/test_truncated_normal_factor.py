@@ -7,6 +7,7 @@ import pytest
 from scipy.integrate import quad
 from scipy.stats import norm, truncnorm
 
+import autofit as af
 import autofit.graphical as g
 from autofit.graphical.mean_field import MeanField
 from autofit.messages.normal import NormalMessage
@@ -40,6 +41,50 @@ def test_projection(x, cavity, limits):
     assert projection.log_norm == pytest.approx(log_norm)
     assert projection[x].mean == pytest.approx(m)
     assert projection[x].variance == pytest.approx(v)
+
+
+def test_projection_of_an_array(x):
+    """
+    Each element has a mean, a sigma and a cavity of its own.
+    """
+    means, sigmas = np.array([0.7, -1.0, 3.0]), np.array([1.5, 0.6, 2.0])
+    cavity = NormalMessage(np.array([0.5, 3.0, -2.0]), np.array([0.8, 0.4, 0.5]))
+    projection = g.TruncatedNormalFactor(x, means, sigmas, 0.0, 2.0)
+    projection = projection.calc_exact_projection(MeanField({x: cavity}))
+
+    log_norms, m, v = np.transpose(
+        [
+            _moments(
+                lambda t: truncnorm.pdf(t, -mean / sigma, (2.0 - mean) / sigma, mean, sigma)
+                * norm.pdf(t, *parameters),
+                0.0,
+                2.0,
+            )
+            for mean, sigma, *parameters in zip(means, sigmas, cavity.mean, cavity.sigma)
+        ]
+    )
+    assert projection.log_norm == pytest.approx(log_norms.sum())
+    assert projection[x].mean == pytest.approx(m)
+    assert projection[x].variance == pytest.approx(v)
+
+
+@pytest.mark.parametrize("setting", ["mean", "sigma"])
+@pytest.mark.parametrize("x_shape, shape", [((), (3,)), ((3,), (3, 1))])
+def test_settings_larger_than_x(x, setting, x_shape, shape):
+    """
+    They would count each x several times.
+    """
+    kwargs = {"mean": 0.0, "sigma": 1.0, setting: np.ones(shape)}
+    factor = g.TruncatedNormalFactor(x, lower_limit=0.0, **kwargs)
+    values = {x: np.ones(x_shape)}
+    message = NormalMessage(np.ones(x_shape)[()], np.ones(x_shape)[()])
+    for call in (
+        lambda: factor(values),
+        lambda: factor.func_jacobian(values),
+        lambda: factor.calc_exact_projection(MeanField({x: message})),
+    ):
+        with pytest.raises(ValueError, match=f"{setting} has shape"):
+            call()
 
 
 def test_flat_cavity(x):
@@ -107,3 +152,13 @@ def test_arguments(x):
         g.TruncatedNormalFactor(x, 0.0, g.Variable("s"))
     with pytest.raises(ValueError, match="below upper_limit"):
         g.TruncatedNormalFactor(x, 0.0, 1.0, 1.0, 0.0)
+    with pytest.raises(TypeError, match="x must be a variable"):
+        g.TruncatedNormalFactor(1.0, 0.0, 1.0)
+
+
+@pytest.mark.parametrize("limit", [af.GaussianPrior(0.5, 1.0), None, np.zeros(2), "low"])
+def test_limits_are_numbers(x, limit):
+    with pytest.raises(TypeError, match="lower_limit must be a fixed number"):
+        g.TruncatedNormalFactor(x, 0.0, 1.0, limit, 5.0)
+    with pytest.raises(TypeError, match="upper_limit must be a fixed number"):
+        g.TruncatedNormalFactor(x, 0.0, 1.0, -5.0, limit)

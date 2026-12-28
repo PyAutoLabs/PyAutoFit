@@ -37,8 +37,12 @@ def truncated_normal_moments(
     variance, lose every digit when the interval is far in a tail or much narrower than
     `sigma`. The integrals are taken by Gauss-Legendre quadrature instead, in the
     distance from the highest point of the density in the interval and over the part of
-    it where the density is above exp(-40) of its peak. That is accurate to about 1e-12
-    in every case.
+    it where the density is above exp(-40) of its peak.
+
+    The relative error of the mean's distance from the limit, and of the variance, is
+    about 1e-14. The limits themselves are rounded, which adds about 1e-16 d / w for an
+    interval d sigma from the mean and w sigma wide: 1e-6 with d = 1e5 and w = 1e-5. The
+    error of the log mass is about 1e-16 d^2.
 
     Parameters
     ----------
@@ -456,14 +460,16 @@ class TruncatedNormalMessage(AbstractMessage):
 
     def exact_kl(self, dist: "TruncatedNormalMessage") -> np.ndarray:
         """
-        KL(self || dist) between the truncated distributions, at any distance from the
-        limits.
+        KL(self || dist) between the truncated distributions, also far from the limits.
 
         `kl` is the same quantity from a difference of normal CDFs. With `mean` more than
-        about 8 `sigma` below the lower limit, or 37 above the upper one, it returns a
+        about 6 `sigma` below the lower limit, or 35 above the upper one, it returns a
         wrong value, which can be negative, and then NaN or infinity. `kl` decides when
         an EP run stops and does not call this, as that would change when existing runs
         stop.
+
+        With a mean d `sigma` outside the limits the absolute error is about 1e-16 d^2:
+        1e-6 at d = 1e5. Beyond d = 1e7 the result is meaningless.
 
         It is infinite if `dist` does not cover the support of this message.
         """

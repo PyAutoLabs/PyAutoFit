@@ -130,6 +130,21 @@ def test_exact_kl(case):
         assert p.exact_kl(q) == pytest.approx(p.kl(q))
 
 
+@pytest.mark.parametrize("distance", [1e2, 1e4, 1e5])
+def test_exact_kl_very_far_in_a_tail(distance):
+    """
+    Exponential distributions there, whose rates are the distances of the means. The
+    absolute error grows as the distance squared.
+    """
+    p = TruncatedNormalMessage(-distance, 1.0, 0.0, INF)
+    q = TruncatedNormalMessage(-1.05 * distance, 1.0, 0.0, INF)
+
+    expected = 0.05 - np.log(1.05)
+    assert p.exact_kl(q) == pytest.approx(
+        expected, abs=2.0 / distance ** 2 + 1e-15 * distance ** 2
+    )
+
+
 def test_exact_kl_of_different_supports():
     narrow = TruncatedNormalMessage(0.0, 1.0, 0.0, 1.0)
     wide = TruncatedNormalMessage(0.0, 1.0, 0.0, INF)
