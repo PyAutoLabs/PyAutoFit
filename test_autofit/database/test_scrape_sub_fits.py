@@ -13,6 +13,7 @@ from autonerves import conf
 import autofit as af
 from autofit import exc
 from autofit.aggregator import Aggregator
+from autofit.database.aggregator.scrape import _max_log_likelihood_of, _row_id_of
 from autofit.non_linear.grid.sensitivity import Sensitivity
 
 x = np.arange(20.0)
@@ -86,7 +87,7 @@ def _map(path_prefix, name="mapping", **kwargs):
     ).run()
 
 
-def _ep(path_prefix, name="ep", normalization=3.0, **kwargs):
+def _ep(path_prefix, name="ep", normalization=3.0, factor="factor_{}", **kwargs):
     """
     Two factors, whose fits only differ by their data and step. There are up to two steps,
     as it stops if it has converged.
@@ -96,7 +97,7 @@ def _ep(path_prefix, name="ep", normalization=3.0, **kwargs):
         af.AnalysisFactor(
             prior_model=_model(centre),
             analysis=EPAnalysis(_gaussian(i * normalization)(x)),
-            name=f"factor_{i}",
+            name=factor.format(i),
         )
         for i in (1, 2)
     ]
@@ -187,6 +188,12 @@ def test__runs_with_the_same_identifier_are_refused(
     assert len(_fits(session)) == before
 
 
+def test__names_of_factors_with_the_same_last_folder(session, output_directory):
+    _ep("lens", factor="lens_{}/factor")
+    _add(session, output_directory)
+    _assert_rows(session, output_directory)
+
+
 def test__runs_with_unique_tags(session, output_directory):
     for i, normalization in enumerate((3.0, 1.5)):
         _ep(f"lens_{i}", normalization=normalization, unique_tag=f"lens_{i}")
@@ -234,18 +241,50 @@ def test__mappings_with_unique_tags(session, output_directory):
     _assert_rows(session, output_directory)
 
 
-def test__run_which_was_not_finished(session, output_directory):
-    """Its rows get the values of the finished fits."""
-    _ep("lens")
+@pytest.mark.parametrize("samples", [True, False])
+def test__run_which_was_not_finished(session, output_directory, monkeypatch, samples):
+    """Its rows get the values of the finished fits, and none of the old ones."""
+    monkeypatch.setitem(conf.instance["output"], "samples", samples)
+    _ep("lens", normalization=1.5)
     _add(session, output_directory)
+    before = {row.id: row.max_log_likelihood for row in _fits(session)}
     for row in _fits(session):
         row.is_complete = False
-        row.max_log_likelihood -= 1.0
     session.commit()
 
+    shutil.rmtree(output_directory / "lens")
+    _ep("lens")
     _add(session, output_directory)
+    session.expire_all()
+
+    outputs = list(Aggregator.from_directory(output_directory))
+    values = {_row_id_of(item): _max_log_likelihood_of(item) for item in outputs}
+    assert len(values) == len(outputs)
+    for row_id, value in values.items():
+        row = session.get(af.db.Fit, row_id)
+        assert row.is_complete
+        assert row.max_log_likelihood == value != before.get(row_id)
+        if samples:
+            assert max(row.samples.log_likelihood_list) == value
+
+
+def test__ordinary_fit_which_was_not_finished(session, output_directory):
+    def fit(normalization):
+        shutil.rmtree(output_directory / "main", ignore_errors=True)
+        af.Drawer(name="main", total_draws=3).fit(
+            model=af.Collection(gaussian=_model()),
+            analysis=Analysis(_gaussian(normalization)(x)),
+        )
+        _add(session, output_directory)
+        session.expire_all()
+        (row,) = _fits(session)
+        return row
+
+    fit(30.0).is_complete = False
+    session.commit()
+
+    assert fit(3.0).is_complete
     _assert_rows(session, output_directory)
-    assert all(row.is_complete for row in _fits(session))
 
 
 def test__ordinary_fit_with_the_model_of_a_base_fit(session, output_directory):

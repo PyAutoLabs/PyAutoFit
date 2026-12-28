@@ -202,6 +202,12 @@ class Scraper:
                 f"{item.id} "
             )
 
+            max_log_likelihood = (
+                _max_log_likelihood_of(item)
+                if _is_sub_fit(item)
+                else item.max_log_likelihood
+            )
+
             try:
                 fit = self._retrieve_model_fit(item)
                 if (
@@ -213,10 +219,12 @@ class Scraper:
                     # Added before the path prefix was recorded. The log likelihood is not
                     # the same if it was the output of another fit.
                     fit.path_prefix = _path_prefix_of(item)
-                if not fit.is_complete and item.max_log_likelihood is not None:
+                if not fit.is_complete and (
+                    max_log_likelihood is not None or fit.max_log_likelihood is None
+                ):
                     # The fit was continued. Its samples and files are replaced below.
                     fit.is_complete = item.is_complete
-                    fit.max_log_likelihood = item.max_log_likelihood
+                    fit.max_log_likelihood = max_log_likelihood
                     fit.instance = item.instance
                 logger.warning(f"Fit already existed with identifier {fit.id}")
             except sa.orm.exc.NoResultFound:
@@ -228,11 +236,7 @@ class Scraper:
                     instance=item.instance,
                     is_complete=item.is_complete,
                     info=item.info,
-                    max_log_likelihood=(
-                        _max_log_likelihood_of(item)
-                        if _is_sub_fit(item)
-                        else item.max_log_likelihood
-                    ),
+                    max_log_likelihood=max_log_likelihood,
                     parent_id=item.parent_identifier,
                     # Tells apart another fit with this identifier (``_check_identities``).
                     path_prefix=_path_prefix_of(item),
@@ -326,8 +330,8 @@ def _row_id_of(item: SearchOutput) -> str:
 
     The searches of a sensitivity mapping or of expectation propagation often only differ by
     their data, which is not in the identifier. That of the run is added for these, and the
-    last two folders, which are the place of the fit in the run (``centre_5.0/[base]`` or
-    ``factor/optimization_1``). They stay the same if the run is moved, copied or renamed.
+    folder of the fit in the run (``centre_5.0/[base]`` or ``factor/optimization_1``). They
+    stay the same if the run is moved, copied or renamed.
     """
     if not _is_sub_fit(item):
         return item.id
@@ -341,8 +345,15 @@ def _row_id_of(item: SearchOutput) -> str:
             run = f"{run} {(folder / '.is_grid_search').read_text()}"
             break
 
+    # The last two folders, or more if the name of a factor has a ``/``. This is only seen
+    # if the folder of the run has the name of its identifier.
+    parts = directory.parts
+    place = parts[-2:]
+    if item.parent_identifier in parts[:-2]:
+        place = parts[parts.index(item.parent_identifier) + 1 :]
+
     # Not an ``Identifier``, which depends on the config: a row must be found again.
-    values = [item.id, run, *directory.parts[-2:]]
+    values = [item.id, run, *place]
     return md5(json.dumps(values).encode()).hexdigest()
 
 

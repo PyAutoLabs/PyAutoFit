@@ -269,11 +269,19 @@ class Fit(Base, fit_interface.Fit):
     name = sa.Column(sa.String)
     path_prefix = sa.Column(sa.String)
 
+    # With the active history the samples which are replaced are detached from the row.
+    # Without it both stay attached, and the old ones are loaded.
     _samples = sa.orm.relationship(
-        Object, uselist=False, foreign_keys=[Object.samples_for_id]
+        Object,
+        uselist=False,
+        foreign_keys=[Object.samples_for_id],
+        active_history=True,
     )
     _latent_samples = sa.orm.relationship(
-        Object, uselist=False, foreign_keys=[Object.latent_samples_for_id]
+        Object,
+        uselist=False,
+        foreign_keys=[Object.latent_samples_for_id],
+        active_history=True,
     )
 
     @property
