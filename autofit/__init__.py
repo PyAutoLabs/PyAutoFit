@@ -21,6 +21,7 @@ from .graphical.expectation_propagation.optimiser import (
     ApproxUpdater,
     DynamicUpdater,
     FactorUpdater,
+    ScheduledUpdater,
     SimplerUpdater,
 )
 from .graphical.laplace import LaplaceOptimiser

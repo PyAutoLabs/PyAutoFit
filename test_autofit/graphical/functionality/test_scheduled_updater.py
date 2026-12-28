@@ -1,0 +1,224 @@
+"""
+Updaters are told the index of each sweep, and ``ScheduledUpdater`` damps by it
+(PyAutoFit#1823).
+"""
+import numpy as np
+import pytest
+
+import autofit as af
+from autofit import graphical as graph
+from autofit.graphical.expectation_propagation.factor_optimiser import (
+    AbstractFactorOptimiser,
+    ExactFactorFit,
+)
+from autofit.graphical.expectation_propagation.history import EPHistory
+from autofit.graphical.expectation_propagation.identity import ep_identity_from
+from autofit.messages.normal import NormalMessage
+
+
+class Failing(AbstractFactorOptimiser):
+    def __init__(self, failures):
+        """Raises on the calls whose indices are given, and is exact otherwise."""
+        super().__init__()
+        self.failures = failures
+        self.n_calls = 0
+
+    def optimise(self, factor_approx, status=graph.Status()):
+        self.n_calls += 1
+        if self.n_calls - 1 in self.failures:
+            raise ValueError("no fit")
+        return self.exact_fit(factor_approx, status)
+
+
+class Recording:
+    """A constant schedule which records the sweeps it is asked for."""
+
+    def __init__(self):
+        self.sweeps = []
+
+    def __call__(self, sweep):
+        self.sweeps.append(sweep)
+        return 0.5
+
+
+def make_optimiser(updater, first_optimiser=None):
+    x = graph.Variable("x")
+    factors = [
+        NormalMessage(1.0, 2.0).as_factor(x, name="prior_x"),
+        NormalMessage(3.0, 0.5).as_factor(x, name="like_x"),
+    ]
+    approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph(factors), {x: NormalMessage(0.0, 10.0)}
+    )
+    optimiser = graph.EPOptimiser(
+        approx.factor_graph,
+        factor_optimisers={
+            factors[0]: first_optimiser or ExactFactorFit(),
+            factors[1]: ExactFactorFit(),
+        },
+        ep_history=EPHistory(kl_tol=None),
+        updater=updater,
+        paths=False,
+    )
+    return optimiser, approx
+
+
+def rows(optimiser):
+    return [
+        (row["mean"], row["std"], row["factor"])
+        for row in optimiser.diagnostics.variable_rows
+    ]
+
+
+@pytest.mark.parametrize("failures", [(), (1,), (0, 2)])
+def test_schedule_sees_each_sweep_once(failures):
+    schedule = Recording()
+    optimiser, approx = make_optimiser(
+        af.ScheduledUpdater(schedule), Failing(failures)
+    )
+    optimiser.run(approx, max_steps=4)
+    assert schedule.sweeps == [0, 1, 2, 3]
+
+
+def test_a_run_that_is_abandoned_mid_sweep_restarts_from_zero():
+    schedule = Recording()
+    optimiser, approx = make_optimiser(
+        af.ScheduledUpdater(schedule), Failing(range(1, 4))
+    )
+    optimiser.run(approx, max_steps=10)
+    assert schedule.sweeps == [0, 1, 2, 3]
+    optimiser.run(approx, max_steps=2)
+    assert schedule.sweeps == [0, 1, 2, 3, 0, 1]
+
+
+def test_reusing_the_updater_restarts_the_schedule():
+    updater = af.ScheduledUpdater([0.2, 0.7, 1.0])
+    first, approx = make_optimiser(updater)
+    first.run(approx, max_steps=5)
+    second, approx = make_optimiser(updater)
+    second.run(approx, max_steps=5)
+    assert rows(first) == rows(second)
+
+
+def test_schedule_sets_the_damping_of_each_sweep():
+    """The first sweep is that of a constant 0.2, and the second is not."""
+    scheduled, approx = make_optimiser(af.ScheduledUpdater([0.2, 1.0]))
+    scheduled.run(approx, max_steps=2)
+    constant, approx = make_optimiser(af.SimplerUpdater(delta=0.2))
+    constant.run(approx, max_steps=2)
+
+    assert rows(scheduled)[:2] == rows(constant)[:2]
+    assert rows(scheduled)[2] != rows(constant)[2]
+
+
+def test_constant_schedule_is_a_simpler_updater():
+    scheduled, approx = make_optimiser(af.ScheduledUpdater(lambda sweep: 0.5))
+    scheduled.run(approx, max_steps=3)
+    constant, approx = make_optimiser(af.SimplerUpdater(delta=0.5))
+    constant.run(approx, max_steps=3)
+    assert rows(scheduled) == rows(constant)
+
+
+class Analysis(af.Analysis):
+    def log_likelihood_function(self, instance):
+        return -((instance.centre - 1.0) ** 2)
+
+
+def test_decomposed_hierarchical_factors_are_one_sweep():
+    """
+    A ``HierarchicalFactor`` becomes one factor per drawn variable, all of one name,
+    so a count of calls per factor would run ahead of the sweeps.
+    """
+    hierarchical = graph.HierarchicalFactor(
+        af.GaussianPrior,
+        mean=af.GaussianPrior(mean=1.0, sigma=5.0),
+        sigma=af.TruncatedGaussianPrior(
+            mean=2.0, sigma=1.0, lower_limit=0.0, upper_limit=np.inf
+        ),
+    )
+    factors = []
+    for _ in range(3):
+        centre = af.GaussianPrior(mean=2.0, sigma=5.0)
+        hierarchical.add_drawn_variable(centre)
+        model = af.Model(af.ex.Gaussian, centre=centre, normalization=1.0, sigma=1.0)
+        factors.append(graph.AnalysisFactor(model, analysis=Analysis(use_jax=False)))
+
+    class Deltas(af.ScheduledUpdater):
+        used = []
+
+        def delta(self, factor, model_approx):
+            self.used.append(super().delta(factor, model_approx))
+            return self.used[-1]
+
+    schedule = [0.3, 0.6]
+    graph.FactorGraphModel(*factors, hierarchical).optimise(
+        af.LaplaceOptimiser(),
+        paths=False,
+        ep_history=EPHistory(kl_tol=None),
+        updater=Deltas(schedule),
+        max_steps=2,
+    )
+    n = len(Deltas.used) // 2
+    assert n >= 6
+    assert Deltas.used == [0.3] * n + [0.6] * n
+
+
+def test_stochastic_batches_are_sweeps():
+    schedule = Recording()
+    plate = graph.Plate(name="obs")
+    x = graph.Variable("x", plate)
+    factor = NormalMessage(np.zeros(4), np.ones(4)).as_factor(x, name="like")
+    approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph([factor]), {x: NormalMessage(np.ones(4), np.ones(4))}
+    )
+    optimiser = graph.StochasticEPOptimiser(
+        approx.factor_graph,
+        factor_optimisers={factor: ExactFactorFit()},
+        ep_history=EPHistory(kl_tol=None),
+        updater=af.ScheduledUpdater(schedule),
+        paths=False,
+    )
+    optimiser.visualiser = lambda *_: None
+    optimiser.run(approx, [{plate: [0, 1]}, {plate: [2, 3]}, {plate: [0, 2]}])
+    assert schedule.sweeps == [0, 1, 2]
+
+
+def test_updaters_with_only_delta_still_work():
+    class Mine(af.ApproxUpdater):
+        def delta(self, factor, model_approx):
+            return 0.5
+
+    mine, approx = make_optimiser(Mine())
+    mine.run(approx, max_steps=3)
+    constant, approx = make_optimiser(af.SimplerUpdater(delta=0.5))
+    constant.run(approx, max_steps=3)
+    assert rows(mine) == rows(constant)
+
+
+def test_delta_outside_of_a_run_is_that_of_the_first_sweep():
+    assert af.ScheduledUpdater([0.2, 1.0]).delta(None, None) == 0.2
+
+
+@pytest.mark.parametrize("bad", [1.5, -0.1, float("nan"), None, [0.5]])
+def test_invalid_deltas(bad):
+    optimiser, approx = make_optimiser(af.ScheduledUpdater(lambda sweep: bad))
+    with pytest.raises(ValueError, match="sweep 0"):
+        optimiser.run(approx, max_steps=1)
+
+
+def test_empty_schedule():
+    with pytest.raises(ValueError, match="empty"):
+        af.ScheduledUpdater([])
+
+
+def test_identity():
+    def identity(schedule):
+        return ep_identity_from([], {}, af.ScheduledUpdater(schedule))
+
+    assert identity([0.2, 1.0]) == identity([0.2, 1.0])
+    assert identity([0.2, 1.0]) != identity([0.3, 1.0])
+    assert identity([0.2, 1.0]) != identity([0.2, 0.2, 1.0])
+    # The same deltas give the same run, however they are written.
+    assert identity([0.2, 1.0]) == identity(lambda sweep: 1.0 if sweep else 0.2)
+    assert identity(lambda sweep: [0.2, 0.5][sweep])[1:] == ["0.2", "0.5"]
+    assert identity([1.0]) != ep_identity_from([], {}, af.SimplerUpdater(1.0))

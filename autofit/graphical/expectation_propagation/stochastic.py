@@ -94,7 +94,8 @@ class StochasticEPOptimiser(EPOptimiser):
         should_visualise = IntervalCounter(visualise_interval)
         should_output = IntervalCounter(output_interval)
 
-        for batch in batches:
+        for sweep, batch in enumerate(batches):
+            self.updater.start_sweep(sweep)
             subset_approx = model_approx[batch]
 
             for factor, optimiser in self.factor_optimisers.items():

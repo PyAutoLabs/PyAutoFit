@@ -10,6 +10,7 @@ from .expectation_propagation.optimiser import (
     DynamicUpdater,
     EPOptimiser,
     FactorUpdater,
+    ScheduledUpdater,
     SimplerUpdater,
 )
 from .expectation_propagation import StochasticEPOptimiser

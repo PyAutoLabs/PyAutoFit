@@ -7,6 +7,7 @@ from .optimiser import (
     DynamicUpdater,
     EPOptimiser,
     FactorUpdater,
+    ScheduledUpdater,
     SimplerUpdater,
 )
 from .stochastic import StochasticEPOptimiser

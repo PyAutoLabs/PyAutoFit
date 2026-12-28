@@ -2,7 +2,9 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, Optional, List, Set, Tuple
+from typing import Callable, Dict, Optional, List, Sequence, Set, Tuple, Union
+
+import numpy as np
 
 from autofit import exc
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
@@ -33,6 +35,14 @@ from .visualise import Visualise
 logger = logging.getLogger(__name__)
 
 
+def _check_invalid_projection(invalid_projection: str):
+    if invalid_projection not in INVALID_PROJECTION_MODES:
+        raise ValueError(
+            f"invalid_projection must be one of {INVALID_PROJECTION_MODES}, "
+            f"got {invalid_projection!r}"
+        )
+
+
 class ApproxUpdater(ABC):
     """
     Handles updating of the EPMeanField using new model distributions from
@@ -45,6 +55,19 @@ class ApproxUpdater(ABC):
     """
 
     invalid_projection: str = "revert"
+
+    def start_sweep(self, sweep: int):
+        """
+        Called at the start of each sweep over the factors of the graph.
+
+        Does nothing by default; an updater whose delta depends on the sweep overrides
+        it.
+
+        Parameters
+        ----------
+        sweep
+            The index of the sweep, from 0 in every run.
+        """
 
     @abstractmethod
     def delta(self, factor: Factor, model_approx: EPMeanField):
@@ -102,11 +125,7 @@ class SimplerUpdater(ApproxUpdater):
             What becomes of a variable whose new factor message is invalid:
             ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
         """
-        if invalid_projection not in INVALID_PROJECTION_MODES:
-            raise ValueError(
-                f"invalid_projection must be one of {INVALID_PROJECTION_MODES}, "
-                f"got {invalid_projection!r}"
-            )
+        _check_invalid_projection(invalid_projection)
         self._delta = delta
         self.invalid_projection = invalid_projection
 
@@ -119,6 +138,79 @@ class SimplerUpdater(ApproxUpdater):
             str(self._delta),
             *self._invalid_projection_identity,
         ]
+
+
+class ScheduledUpdater(ApproxUpdater):
+    # How many sweeps of the schedule identify the output folder of a run.
+    n_identity_sweeps = 100
+
+    def __init__(
+        self,
+        schedule: Union[Callable[[int], float], Sequence[float]],
+        invalid_projection: str = "revert",
+    ):
+        """
+        Set delta by the sweep, the same for every factor. For example, damp the first
+        sweeps, in which the cavities are still far from the posterior, and then update
+        in full:
+
+            af.ScheduledUpdater([0.3, 0.6, 1.0])
+            af.ScheduledUpdater(lambda sweep: min(1.0, 0.2 * (sweep + 1)))
+
+        Parameters
+        ----------
+        schedule
+            The delta of each sweep, in [0, 1]: either a function of the index of the
+            sweep, which starts from 0 in every run, or a sequence whose last value
+            holds for all later sweeps.
+        invalid_projection
+            What becomes of a variable whose new factor message is invalid:
+            ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
+        """
+        _check_invalid_projection(invalid_projection)
+        self.invalid_projection = invalid_projection
+
+        if not callable(schedule):
+            schedule = tuple(schedule)
+            if not schedule:
+                raise ValueError("The schedule of a ScheduledUpdater is empty")
+        self.schedule = schedule
+        self._delta: Optional[float] = None
+
+    def _delta_for(self, sweep: int) -> float:
+        if callable(self.schedule):
+            return self.schedule(sweep)
+        return self.schedule[min(sweep, len(self.schedule) - 1)]
+
+    def start_sweep(self, sweep: int):
+        delta = self._delta_for(sweep)
+        if not (np.isscalar(delta) and 0 <= delta <= 1):
+            raise ValueError(
+                f"The schedule gives a delta of {delta!r} for sweep {sweep}, "
+                f"which is not a number in [0, 1]"
+            )
+        self._delta = delta
+
+    def delta(self, factor, model_approx):
+        if self._delta is None:
+            # Used outside of a run, which has no sweeps.
+            self.start_sweep(0)
+        return self._delta
+
+    def identity_from(self, factors):
+        """
+        The deltas of the first ``n_identity_sweeps`` sweeps, as a function has no other
+        reproducible description. They do not depend on ``max_steps``, so that a run can
+        be extended. A function that is not defined for all of them is identified by
+        those before the first at which it raises.
+        """
+        deltas = []
+        for sweep in range(self.n_identity_sweeps):
+            try:
+                deltas.append(str(self._delta_for(sweep)))
+            except Exception:
+                break
+        return [type(self).__name__, *deltas, *self._invalid_projection_identity]
 
 
 class FactorUpdater(SimplerUpdater):
@@ -695,7 +787,8 @@ class EPOptimiser:
         self._variables_changed = {}
         self._factor_sweeps = {}
 
-        for _ in range(max_steps):
+        for sweep in range(max_steps):
+            self.updater.start_sweep(sweep)
             _should_log = should_log()
             _should_visualise = should_visualise()
             _should_output = should_output()

@@ -340,7 +340,8 @@ equivalently, an exponential moving average on natural parameters:
     ηₐ ← (1 − δ) ηₐ + δ ( η_{q*} − η_cav )                            (11)
 
 `δ` is supplied by an `ApproxUpdater` (`optimiser.py`): `SimplerUpdater`
-(one fixed value), `FactorUpdater` (per factor), or `DynamicUpdater`
+(one fixed value), `FactorUpdater` (per factor), `ScheduledUpdater` (per
+sweep), or `DynamicUpdater`
 (per variable, `δᵢ ∝ min_count / count(i)` — variables shared by more
 factors update more slowly). `δ` may therefore be a scalar or a
 per-variable `MeanField` of scalars.
@@ -351,6 +352,12 @@ The declarative API accepts this policy explicitly:
         optimiser,
         updater=af.SimplerUpdater(delta=0.5),
     )
+
+`ScheduledUpdater` sets `δ` by the sweep, from a sequence or a function of the
+sweep's index: `af.ScheduledUpdater([0.3, 0.6, 1.0])`. The optimiser calls
+`ApproxUpdater.start_sweep(sweep)` at the start of every sweep, from 0 in each
+run, which an updater of your own may override; one that only defines `delta`
+needs no change. In a `StochasticEPOptimiser` a sweep is one batch.
 
 `updater=None` is the default and preserves the existing undamped
 `SimplerUpdater(delta=1.0)` behaviour. Damping is problem-dependent rather
