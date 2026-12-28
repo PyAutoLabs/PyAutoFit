@@ -259,8 +259,9 @@ def restore_output(search, analysis):
     Point ``search.paths`` at this fit's output and make it resumable: set the
     identifier's ``unique_tag`` and ``analysis_tag`` (``Analysis.identifier_tag``),
     refuse an output recorded with another analysis tag
-    (``AbstractPaths.check_analysis_tag``), ``restore`` a zipped output, then check
-    the restored output again.
+    (``AbstractPaths.check_analysis_tag``) or a database row of another name
+    (``AbstractPaths.check_name``), ``restore`` a zipped output, then check the restored
+    output again.
 
     The first check reads both stores, the output directory and its zip, before
     ``restore`` may replace an incomplete directory with the zip's contents or delete
@@ -272,6 +273,7 @@ def restore_output(search, analysis):
 
     search.paths.unique_tag = search.unique_tag
     search.paths.analysis_tag = identifier_tag_of(analysis)
+    search.paths.check_name()
     search.paths.check_analysis_tag(archive=True)
     search.paths.restore()
     search.paths.check_analysis_tag()

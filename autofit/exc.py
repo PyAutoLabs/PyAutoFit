@@ -70,6 +70,14 @@ class AnalysisTagMismatch(SearchException):
     """
 
 
+class FitNameMismatch(SearchException):
+    """
+    A fit refused to resume or reload the database row of a fit with another name or path
+    prefix. The refusal leaves the row untouched, so it is not recorded as a failed
+    attempt of a fit.
+    """
+
+
 class SearchBudgetExceeded(SearchException):
     """A search reached its budget before it produced any posterior samples."""
 

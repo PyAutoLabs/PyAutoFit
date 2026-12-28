@@ -38,8 +38,6 @@ class DatabasePaths(AbstractPaths):
         )
         self.session = session
         self._fit = None
-        # The ``analysis_tag`` when ``_fit`` was cached (see ``fit``).
-        self._fit_analysis_tag = None
         self.save_all_samples = save_all_samples
         self.unique_tag = unique_tag
 
@@ -60,6 +58,9 @@ class DatabasePaths(AbstractPaths):
                 "The parent of search that uses the database must also use the database"
             )
         self._parent = parent
+        if hasattr(self, "session"):
+            # Look the row up again, which gives it the new parent.
+            self._fit = None
 
     @property
     def is_grid_search(self) -> bool:
@@ -151,6 +152,61 @@ class DatabasePaths(AbstractPaths):
         except KeyError:
             return NOT_RECORDED
 
+    def check_name(self, is_cell: bool = False):
+        """
+        Raise ``FitNameMismatch`` if the row of the current identifier was made by a fit
+        with another name or path prefix.
+
+        Neither is part of the identifier. Two searches with the same settings, model and
+        unique tag would share the row, and the second be given the result of the first.
+        This is so even if the row has no samples yet, as both would then write to it.
+
+        ``None`` is not recorded: the scraper of an output folder does not write the path
+        prefix, nor the name of a grid search.
+
+        Parameters
+        ----------
+        is_cell
+            Whether this is a cell of a grid search, whose name the user cannot choose.
+        """
+        fit = self._existing_fit()
+        if fit is None or fit.name is None:
+            return
+
+        name = Path(self.name)
+
+        if fit.path_prefix is None:
+            description = "name"
+            recorded = Path(fit.name)
+            current = name
+            accepted = (current,)
+        else:
+            description = "path_prefix and name"
+            recorded = Path(fit.path_prefix) / fit.name
+            current = Path(self.path_prefix) / name
+            # Until 2024 the unique tag was added to the path prefix.
+            accepted = (current, Path(self.path_prefix) / (self.unique_tag or "") / name)
+
+        if recorded in accepted:
+            return
+
+        from autofit import exc
+
+        advice = "Give this search a different unique_tag"
+        if not is_cell:
+            advice += (
+                f" if it is another fit (e.g. of other data). If it is the same fit, use "
+                f"the {description} of the row"
+            )
+
+        raise exc.FitNameMismatch(
+            f"The database already has a fit with the settings, model and unique_tag of "
+            f"{'a cell of this grid search' if is_cell else 'this search'}, made with the "
+            f"{description} '{recorded.as_posix()}' instead of '{current.as_posix()}'. "
+            f"The database does not tell fits apart by these, so the result of the other "
+            f"fit would be loaded. Nothing was written. {advice}."
+        )
+
     def holds_prior_fit(self) -> bool:
         """
         Whether the database row of the current identifier holds a fit (it is
@@ -239,8 +295,8 @@ class DatabasePaths(AbstractPaths):
         the run that wrote it, so the samples of one analysis of a graph could not be
         told apart by the priors of that analysis.
 
-        The row of another fit, which an untagged search used again keeps (see ``fit``),
-        is returned with the model it was sampled with.
+        Pickled paths may only have the row of an earlier fit (see ``fit``), which is
+        returned with the model it was sampled with.
         """
         fit = self.fit
         samples = fit.samples
@@ -353,19 +409,13 @@ class DatabasePaths(AbstractPaths):
 
         if (
             self._fit is not None
-            and (
-                self.analysis_tag is not None
-                or getattr(self, "_fit_analysis_tag", None) is not None
-            )
             and self._fit.id != self.identifier
+            and hasattr(self, "session")
         ):
-            # The identifier changed since the row was cached and a tag is involved
-            # (e.g. the search was reused for an analysis of another tag): the cached
-            # row belongs to the other fit. Untagged fits keep the cached row, as
-            # before the tag existed.
+            # The search was used again, for another model or analysis tag: the cached row
+            # belongs to the earlier fit. Pickled paths have no session, so only that row.
             self._fit = None
         if self._fit is None:
-            self._fit_analysis_tag = self.analysis_tag
             try:
                 self._fit = (
                     self.session.query(Fit).filter(Fit.id == self.identifier).one()
@@ -380,8 +430,10 @@ class DatabasePaths(AbstractPaths):
                 )
                 self.session.add(self._fit)
 
-        if self.parent is not None:
-            self._fit.parent = self.parent.fit
+            # Only once: when an earlier result is read, the parent may have been used again
+            # and have the row of a later fit.
+            if self.parent is not None:
+                self._fit.parent = self.parent.fit
         return self._fit
 
     @property

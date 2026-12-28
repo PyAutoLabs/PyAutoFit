@@ -2,6 +2,7 @@ import csv
 import json
 import logging
 import pickle
+import sys
 import tempfile
 import weakref
 import zipfile
@@ -144,6 +145,15 @@ def plain(document):
             plain_document = {"class_path": document["class_path"], **plain_document}
         return plain_document
     return {k: plain(v) for k, v in document.items()}
+
+
+def _analysis_folder_key(directory: Path) -> Tuple[int, str]:
+    """
+    Sorts the folders of the analyses of a graph (``analysis_<i>``) by number. A folder
+    with another name is put after them.
+    """
+    number = directory.name.rpartition("_")[2]
+    return (int(number) if number.isdecimal() else sys.maxsize), directory.name
 
 
 class AbstractSearchOutput(ABC):
@@ -648,9 +658,18 @@ class SearchOutput(AbstractSearchOutput, fit_interface.Fit):
     @property
     def children(self):
         """
-        A list of child analyses loaded from the analyses directory
+        A list of child analyses loaded from the analyses directory, in the order of the
+        factors of the graph.
+
+        The file system lists the folders (``analysis_<i>``) in any order. They are sorted
+        by number, as sorted by name ``analysis_10`` is before ``analysis_2``.
         """
-        return list(map(SearchOutput, self.directory.glob("analyses/*")))
+        return [
+            SearchOutput(directory)
+            for directory in sorted(
+                self.directory.glob("analyses/*"), key=_analysis_folder_key
+            )
+        ]
 
     @property
     def model_results(self) -> str:
