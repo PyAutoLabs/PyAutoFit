@@ -49,11 +49,28 @@ def _identity_of(value) -> List[str]:
     raise TypeError(type(value).__name__)
 
 
+def _attributes_of(value) -> List[str]:
+    """
+    What can be hashed of an object that holds settings, such as a configuration.
+    """
+    identity = []
+    if not isinstance(value, type):
+        for name, attribute in sorted(getattr(value, "__dict__", {}).items()):
+            # An id is a new one in every run
+            if name != "id" and not name.startswith("_"):
+                try:
+                    identity.extend([name, *_identity_of(attribute)])
+                except TypeError:
+                    identity.append(name)
+    return identity
+
+
 def _rounded(values) -> List[str]:
     """
-    Numbers as strings to hash, without the last digits, which differ between machines.
+    Numbers as strings to hash, without the digits that can differ between two machines.
     """
-    return [f"{float(value):.10g}" for value in np.ravel(values)]
+    # Adding zero turns -0.0 into 0.0
+    return [f"{round(float(value), 6) + 0.0:.8g}" for value in np.ravel(values)]
 
 
 class ExactModelFactor(AbstractModelFactor):
@@ -163,7 +180,7 @@ class ExactModelFactor(AbstractModelFactor):
         none for them.
         """
         messages = [prior.message for prior in self.args]
-        if self._has_exact_projection and not self._has_exact_projection(*messages):
+        if not (self._has_exact_projection and self._has_exact_projection(*messages)):
             return ()
         return tuple((self._calc_exact_projection or self._calc_exact_update)(*messages))
 
@@ -198,38 +215,54 @@ class ExactModelFactor(AbstractModelFactor):
         """
         What identifies the factor, as strings to hash into the identifier of an EP run.
 
-        That is its class, its settings which are numbers, arrays, texts or messages, and
-        what it does: its log density at a few quantiles of its priors, and its closed form
-        update for their messages. The last two depend on settings of any kind, such as a
-        function.
+        That is its class and its settings. A setting can be of a kind that has no
+        representation which is the same in every run, such as a function. Then what the
+        factor does is included too (`_values_at_priors`).
         """
-        cls = type(self._factor)
-        identity = [f"{cls.__module__}.{cls.__qualname__}"]
-        if isinstance(self._factor, MessageInterface):
-            identity.extend(_identity_of(self._factor))
-        else:
-            for name, value in sorted(getattr(self._factor, "__dict__", {}).items()):
-                try:
-                    identity.extend([name, *_identity_of(value)])
-                except TypeError:
-                    identity.append(type(value).__name__)
+        function = self._factor
+        named = function if hasattr(function, "__qualname__") else type(function)
+        identity = [f"{named.__module__}.{named.__qualname__}"]
+        # A function can have a closure, and slots are not in the `__dict__`
+        all_known = named is not function and hasattr(function, "__dict__")
 
+        if isinstance(function, MessageInterface):
+            settings = {"message": function}
+        else:
+            settings = getattr(function, "__dict__", {})
+        for name, value in sorted(settings.items()):
+            try:
+                identity.extend([name, *_identity_of(value)])
+            except TypeError:
+                identity.extend([name, type(value).__name__, *_attributes_of(value)])
+                all_known = False
+        return identity if all_known else identity + self._values_at_priors()
+
+    def _values_at_priors(self) -> List[str]:
+        """
+        The log density at a few quantiles of the priors, and the closed form update for
+        their messages.
+        """
+        values = []
         n = len(self.args)
         quantiles = np.concatenate(
             [
-                np.full((3, n), [[0.2], [0.5], [0.8]]),
-                np.random.default_rng(0).uniform(0.1, 0.9, size=(5, n)),
+                np.repeat([[0.001], [0.03], [0.2], [0.5], [0.8], [0.97], [0.999]], n, 1),
+                np.random.default_rng(0).uniform(size=(5, n)),
             ]
         )
         for units in quantiles:
-            values = [prior.value_for(unit) for prior, unit in zip(self.args, units)]
+            point = [prior.value_for(unit) for prior, unit in zip(self.args, units)]
             try:
-                identity.extend(_rounded(self._factor(*values)))
+                values.extend(_rounded(self._factor(*point)))
             except Exception as e:
-                identity.append(type(e).__name__)
+                values.append(type(e).__name__)
         for message in self._update_at_priors():
-            identity.extend(_rounded([*message.parameters, message.log_norm]))
-        return identity
+            message = getattr(message, "base_message", message)
+            width = np.sqrt(message.variance)
+            # The mean in widths: one that should be zero is a rounding error
+            for value in (message.mean / width, np.log(width), message.log_norm):
+                values.extend(_rounded(value))
+        return values
 
     def visualize(
         self, paths: AbstractPaths, instance: ModelInstance, during_analysis: bool

@@ -8,6 +8,7 @@ import os
 import pickle
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -282,6 +283,17 @@ class Linked(Shifted):
     message = property(lambda self: self.family(self.link(3.0), 1.0))
 
 
+class Limited(Shifted):
+    """The setting is in an object, and only matters far from the median of the prior."""
+
+    def __init__(self, config):
+        self.config = config
+        self.value = 1.0
+
+    def __call__(self, x):
+        return -np.inf if x > self.config.limit else super().__call__(x)
+
+
 def times(factor):
     return lambda x: factor * x
 
@@ -314,6 +326,8 @@ def test__output_folder_depends_on_the_class_and_every_setting():
         lambda: Linked(times(1.0)),
         lambda: Linked(times(-1.0)),
         lambda: Linked(functools.partial(np.multiply, 2.0)),
+        lambda: Limited(SimpleNamespace(limit=2.5)),
+        lambda: Limited(SimpleNamespace(limit=3.0)),
     ]
     assert [identity(f()) for f in functions] == [identity(f()) for f in functions]
     assert len({identity(f()) for f in functions}) == len(functions)
@@ -416,6 +430,59 @@ def test__density_that_is_not_defined_everywhere():
         graph = g.FactorGraphModel(g.Factor(function, x, name="f", arg_names=["x"]))
         assert fit(graph).updated_ep_mean_field.mean_field[x].mean == pytest.approx(1.0)
         assert graph.model_factors[0].identity
+
+
+def test__output_folder_does_not_depend_on_rounding():
+    """
+    The mean of `c` is exactly zero, so its value depends on the linear algebra library.
+    """
+    priors = [af.GaussianPrior(mean=0.0, sigma=1.0) for _ in range(3)]
+    k = np.linspace(-1.0, 1.0, 11)
+    factor = g.LinearGaussianFactor(
+        priors, y=1 + 2 * k, sigma=0.1, A=[np.ones(11), k, k ** 2 - 0.4], name="f"
+    )
+    (wrapped,) = g.FactorGraphModel(factor).model_factors
+    values = wrapped._values_at_priors()
+    assert not any("e-1" in value or value == "-0" for value in values)
+    assert not set(values) & set(wrapped.identity)
+
+
+def test__messages_a_closed_form_may_return():
+    x, y = af.GaussianPrior(mean=0.0, sigma=1.0), af.LogGaussianPrior(mean=0.0, sigma=1.0)
+
+    class OfSizeOne(Linked):
+        def calc_exact_update(self, cavity):
+            return (NormalMessage(np.array([1.0]), np.array([1.0])),)
+
+    class Transformed(Linked):
+        def has_exact_projection(self, cavity):
+            return True
+
+        def calc_exact_update(self, cavity):
+            return (af.LogGaussianPrior(mean=1.0, sigma=1.0).message,)
+
+    for function, prior in ((OfSizeOne, x), (Transformed, y)):
+        factor = g.Factor(function(times(1.0)), prior, name="f", arg_names=["x"])
+        assert g.FactorGraphModel(factor).model_factors[0].identity
+
+
+def test__closed_form_that_is_never_used():
+    """
+    Without `has_exact_projection` EP does not use it, so it need not work for the prior.
+    """
+
+    class Unused:
+        def __call__(self, x):
+            return NormalMessage(1.0, 0.5)(x)
+
+        def calc_exact_projection(self, cavity):
+            return (NormalMessage(1.0, cavity.sigma),)
+
+    x = af.UniformPrior(lower_limit=-10.0, upper_limit=10.0)
+    graph = g.FactorGraphModel(g.Factor(Unused(), x, name="f", arg_names=["x"]))
+    assert fit(graph).updated_ep_mean_field.mean_field[x].mean == pytest.approx(
+        1.0, abs=1e-2
+    )
 
 
 def test__search_on_a_factor_without_a_closed_form(tmp_path):
