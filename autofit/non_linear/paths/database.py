@@ -38,8 +38,6 @@ class DatabasePaths(AbstractPaths):
         )
         self.session = session
         self._fit = None
-        # The ``analysis_tag`` when ``_fit`` was cached (see ``fit``).
-        self._fit_analysis_tag = None
         self.save_all_samples = save_all_samples
         self.unique_tag = unique_tag
 
@@ -239,8 +237,8 @@ class DatabasePaths(AbstractPaths):
         the run that wrote it, so the samples of one analysis of a graph could not be
         told apart by the priors of that analysis.
 
-        The row of another fit, which an untagged search used again keeps (see ``fit``),
-        is returned with the model it was sampled with.
+        Pickled paths may only have the row of an earlier fit (see ``fit``), which is
+        returned with the model it was sampled with.
         """
         fit = self.fit
         samples = fit.samples
@@ -353,19 +351,13 @@ class DatabasePaths(AbstractPaths):
 
         if (
             self._fit is not None
-            and (
-                self.analysis_tag is not None
-                or getattr(self, "_fit_analysis_tag", None) is not None
-            )
             and self._fit.id != self.identifier
+            and hasattr(self, "session")
         ):
-            # The identifier changed since the row was cached and a tag is involved
-            # (e.g. the search was reused for an analysis of another tag): the cached
-            # row belongs to the other fit. Untagged fits keep the cached row, as
-            # before the tag existed.
+            # The search was used again, for another model or analysis tag: the cached row
+            # belongs to the earlier fit. Pickled paths have no session, so only that row.
             self._fit = None
         if self._fit is None:
-            self._fit_analysis_tag = self.analysis_tag
             try:
                 self._fit = (
                     self.session.query(Fit).filter(Fit.id == self.identifier).one()

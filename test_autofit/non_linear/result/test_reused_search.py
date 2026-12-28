@@ -203,8 +203,6 @@ def test__result_without_output(paths):
 
 
 class TaggedAnalysis(Analysis):
-    """With a tag, every fit of a reused search has a database row of its own."""
-
     def __init__(self, tag):
         super().__init__()
         self.tag = tag
@@ -236,21 +234,24 @@ def _assert_samples_and_model_agree(samples, normalization):
 
 
 def test__database(session, output_directory):
-    result_a, result_b = _reuse_with_database(session, (Analysis(), Analysis()))
+    _assert_a_row_for_each_fit(session, (Analysis(), Analysis()))
 
-    _assert_samples_and_model_agree(result_a.samples, 1.0)
+
+def test__database__tagged(session, output_directory):
+    _assert_a_row_for_each_fit(session, (TaggedAnalysis("a"), TaggedAnalysis("b")))
+
+
+def _assert_a_row_for_each_fit(session, analyses):
+    result_a, result_b = _reuse_with_database(session, analyses)
+
     assert result_a.search_internal is None
+    assert result_a.instance.normalization == 1.0
+    assert result_b.instance.normalization == 2.0
 
-    # The untagged search still has the row of A, whose samples are not said to be of the
-    # model of B.
-    samples = result_b.samples
-    _assert_samples_and_model_agree(samples, samples.max_log_likelihood().normalization)
-
-
-def test__database__a_row_for_each_fit(session, output_directory):
-    result_a, result_b = _reuse_with_database(
-        session, (TaggedAnalysis("a"), TaggedAnalysis("b"))
-    )
+    rows = session.query(af.db.Fit).order_by(af.db.Fit.max_log_likelihood).all()
+    assert [row.instance.normalization for row in rows] == [1.0, 2.0]
+    assert [row.model.normalization for row in rows] == [1.0, 2.0]
+    assert all(row.is_complete for row in rows)
 
     _assert_samples_and_model_agree(result_a.samples, 1.0)
     _assert_samples_and_model_agree(result_b.samples, 2.0)
@@ -267,9 +268,41 @@ def test__database__model_changed_in_place(session, output_directory):
     result_a._samples = None
 
     model.normalization = 2.0
-    search.fit(model=model, analysis=Analysis())
+    result_b = search.fit(model=model, analysis=Analysis())
 
     _assert_samples_and_model_agree(result_a.samples, 1.0)
+    assert result_b.instance.normalization == 2.0
+
+
+def test__database__fitting_the_first_model_again(session, output_directory):
+    """It resumes the first fit, whose row is still there."""
+    search = af.Drawer(name="reused_again", total_draws=5, session=session)
+    first = search.fit(model=_model(1.0), analysis=Analysis())
+    search.fit(model=_model(2.0), analysis=Analysis())
+    again = search.fit(model=_model(1.0), analysis=Analysis())
+
+    assert again.instance.centre == first.instance.centre
+    assert session.query(af.db.Fit).count() == 2
+
+
+def test__database__grid_search_used_again(session, output_directory):
+    grid_search = af.SearchGridSearch(
+        search=af.Drawer(name="reused_grid", total_draws=5, session=session),
+        number_of_steps=2,
+    )
+    for normalization in (1.0, 2.0):
+        model = _model(normalization)
+        result = grid_search.fit(
+            model=model, analysis=Analysis(), grid_priors=[model.centre]
+        )
+        assert len(result.samples) == 2
+        for samples in result.samples:
+            assert samples.instance.normalization == normalization
+
+    session.commit()
+    grid_searches = af.Aggregator(session).grid_searches()
+    assert len(grid_searches) == 2
+    assert all(len(fit.children) == 2 for fit in grid_searches.fits)
 
 
 def test__database__result_made_by_hand(

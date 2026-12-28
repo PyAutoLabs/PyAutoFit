@@ -10,6 +10,7 @@ from autonerves import conf
 
 import autofit as af
 from autofit import database as db
+from autofit.aggregator import Aggregator
 from autofit.non_linear.paths.database import DatabaseAnalysisPaths
 
 
@@ -281,3 +282,69 @@ def test__one_factor_fitted_as_a_graph(fit_with_session, database):
     (fit,) = af.Aggregator.from_database(database).fits
     assert fit.instance[0].centre == pytest.approx(result.instance[0].centre)
     assert fit.model[0].prior_count == 2
+
+
+def test__search_used_for_a_second_graph(database, output_directory):
+    """Each graph has its own row, with its own factors."""
+    session = db.open_database(database)
+    search = af.DynestyStatic(name="graph", nlive=30, maxcall=300, seed=1, session=session)
+
+    results = []
+    for normalizations in ((3.0, 6.0), (8.0, 5.0)):
+        centre = af.UniformPrior(lower_limit=10.0, upper_limit=20.0)
+        # Another model too, so that the fits have different identifiers.
+        graph = af.FactorGraphModel(
+            *[_factor(normalization, centre) for normalization in normalizations]
+        )
+        if results:
+            graph.model_factors[0].prior_model.sigma = 2.5
+        results.append(search.fit(model=graph.global_prior_model, analysis=graph))
+    session.commit()
+
+    assert results[1].instance[0].normalization > results[1].instance[1].normalization
+
+    aggregator = af.Aggregator.from_database(database)
+    fits = aggregator.fits
+    assert len(fits) == 2
+    for fit in fits:
+        result = results[int(fit.instance[0].sigma == 2.5)]
+        assert fit.instance[0].normalization == pytest.approx(
+            result.instance[0].normalization
+        )
+        assert [
+            child.get_json("best_normalization") for child in fit.children
+        ] == pytest.approx([result[index].instance.normalization for index in range(2)])
+
+
+def test__more_than_ten_factors_keep_their_order(
+    fit_with_session, database, session, output_directory, monkeypatch
+):
+    monkeypatch.setitem(conf.instance["general"]["output"], "remove_files", False)
+
+    centre = af.UniformPrior(lower_limit=10.0, upper_limit=20.0)
+
+    def graph():
+        return af.FactorGraphModel(
+            *[_factor(1.0 + 0.5 * index, centre) for index in range(12)]
+        )
+
+    fit_with_session(graph())
+    aggregator = af.Aggregator.from_database(database)
+    (written,) = aggregator.fits
+
+    search = af.DynestyStatic(name="many_factors", nlive=30, maxcall=100, seed=1)
+    fitted = graph()
+    search.fit(model=fitted.global_prior_model, analysis=fitted)
+    folder = str(output_directory / "many_factors")
+    added = af.Aggregator(session)
+    added.add_directory(folder)
+    (scraped,) = added.fits
+    (output,) = Aggregator.from_directory(folder)
+
+    data = [factor.analysis.data for factor in fitted.model_factors]
+    for loaded in (
+        written.child_values("data"),
+        scraped.child_values("data"),
+        output.child_values("data"),
+    ):
+        assert np.array(loaded) == pytest.approx(np.array(data))
