@@ -109,3 +109,9 @@ model_graph: false # `model.graph`: graphical-model factor graph summary. Only m
 # one does NOT fall back to `default` when absent -- an absent key means off.
 
 model_figure: false # If True, output model.png beside model.info.
+
+# Numbers drawn on the `graph_state.png` of an expectation propagation run, if `model_figure` is True. Any of
+# `mean_std` (mean and std of each variable), `precision` (edges as wide as the precision each factor contributes)
+# and `kl` (the KL divergence between each factor's updates).
+
+model_figure_ep_overlays: [] # e.g. [mean_std, precision, kl]

@@ -101,6 +101,10 @@ class Visualise:
         third of a second, which is why it rides `visualise_interval` rather
         than every sweep.
 
+        The overlays of `graph_state.png` are those of the `model_figure_ep_overlays`
+        key, none by default. Without a `model_approx` those read from the mean field are
+        left out.
+
         A figure must never kill a fit, so the whole body is guarded exactly as
         `DirectoryPaths._save_model_info`'s is: anything that goes wrong is
         logged and the run carries on.
@@ -109,12 +113,13 @@ class Visualise:
             return
 
         try:
-            from autofit.model_figure.config import model_figure_enabled
+            from autofit.model_figure.config import ep_overlays, model_figure_enabled
             from autofit.non_linear.test_mode import skip_visualization
 
             if not model_figure_enabled() or skip_visualization():
                 return
 
+            from autofit.model_figure.ep.overlays import MEAN_FIELD_OVERLAYS
             from autofit.model_figure.ep.plotter import EPPlotter, FILENAMES
 
             if not self._model_written:
@@ -126,6 +131,12 @@ class Visualise:
                 )
                 self._model_written = True
 
+            overlays = tuple(
+                name
+                for name in ep_overlays()
+                if model_approx is not None or name not in MEAN_FIELD_OVERLAYS
+            )
+
             EPPlotter(
                 self.factor_graph,
                 ep_history=self.ep_history,
@@ -135,6 +146,7 @@ class Visualise:
                 filename=FILENAMES["state"],
                 format="png",
                 kind="state",
+                overlays=overlays,
             )
         except Exception as e:
             logger.info(f"graph_model.png / graph_state.png not written: {e!r}")

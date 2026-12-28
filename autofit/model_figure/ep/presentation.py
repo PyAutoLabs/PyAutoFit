@@ -45,8 +45,10 @@ specific claim wins.
 """
 
 from dataclasses import asdict, dataclass, field
+from math import floor, isfinite, log10
 from typing import Any, Dict, List, Optional, Tuple
 
+from autofit.model_figure.ep.overlays import EPOverlays
 from autofit.model_figure.ep.spec import EPGraphSpec, _strip_prefix
 
 __all__ = [
@@ -108,6 +110,11 @@ class EPNode:
         One of :data:`FACTOR_NODE_KINDS` or :data:`VARIABLE_NODE_KINDS`.
     plate_key
         The plate this node belongs to, or ``None``.
+    kl
+        The ``kl`` overlay of a factor: its KL divergences, oldest first, with ``None``
+        where an update did not land. ``None`` when the overlay is off.
+    kl_label
+        The latest of them as text, and in a plate the member they belong to.
     """
 
     key: str
@@ -119,6 +126,8 @@ class EPNode:
     members: Tuple[str, ...] = ()
     kind: str = "factor"
     plate_key: Optional[str] = None
+    kl: Optional[Tuple[Optional[float], ...]] = None
+    kl_label: Optional[str] = None
 
     @property
     def is_factor(self) -> bool:
@@ -140,12 +149,18 @@ class EPEdge:
     ``kind`` is one of :data:`EDGE_KINDS`. ``label`` is the name the factor
     gives the variable; it is not drawn (the variable node already carries it)
     but it is what a test reads to check *which* pair reverted.
+
+    ``precision`` and ``share`` are the ``precision`` overlay: the precision of the factor's
+    message to the variable, and that as a fraction of the variable's own. ``None`` when it
+    is off.
     """
 
     source_key: str
     target_key: str
     kind: str = "incidence"
     label: str = ""
+    precision: Optional[float] = None
+    share: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -184,6 +199,7 @@ class EPPresentation:
     legend: str = ""
     footer: str = ""
     kind: str = "model"
+    overlay_legend: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -193,6 +209,7 @@ class EPPresentation:
             "legend": self.legend,
             "footer": self.footer,
             "kind": self.kind,
+            "overlay_legend": self.overlay_legend,
         }
 
     def node(self, key: str) -> EPNode:
@@ -229,9 +246,10 @@ class _Group:
 class _Context:
     """Everything the rules need to see the whole spec at once."""
 
-    def __init__(self, spec: EPGraphSpec, state):
+    def __init__(self, spec: EPGraphSpec, state, overlays=None):
         self.spec = spec
         self.state = state
+        self.overlays = overlays or EPOverlays()
 
         self.factor_nodes = {factor.key: factor for factor in spec.factors}
         self.variable_nodes = {variable.key: variable for variable in spec.variables}
@@ -399,6 +417,108 @@ class _Context:
         return label
 
 
+    # -- overlays ----------------------------------------------------------
+
+    def member_name(self, factor_key) -> str:
+        """
+        The name of a plate member, or its number where the members share a name (those of a
+        ``HierarchicalFactor``).
+        """
+        factor = self.factor_nodes[factor_key]
+        plate = self.plates[factor.plate_key]
+        names = [self.factor_nodes[key].name for key in plate.member_keys]
+        if names.count(factor.name) == 1:
+            return factor.name
+        return f"member {factor.member_index + 1} of {plate.count}"
+
+    def kl_of(self, factor_keys) -> Dict[str, Any]:
+        """
+        The ``kl`` fields of a factor node: those of its worst member, which is one without
+        any KL divergence, else the one whose latest is largest.
+        """
+        members = [key for key in factor_keys if key in self.overlays.kl]
+        if not members:
+            return {}
+
+        def latest(key):
+            return next(
+                (kl for kl in reversed(self.overlays.kl[key]) if kl is not None), None
+            )
+
+        def badness(key):
+            value = latest(key)
+            if value is None:
+                return 2, 0.0
+            return (0, value) if isfinite(value) else (1, 0.0)
+
+        worst = max(members, key=badness)
+        value = latest(worst)
+        label = "no KL: no two updates in a row" if value is None else f"KL {value:.2g}"
+        if len(members) > 1:
+            label = f"{label} ({self.member_name(worst)})"
+        return dict(kl=self.overlays.kl[worst], kl_label=label)
+
+    def speaking_members(self, group: _Group) -> Tuple[str, ...]:
+        """
+        The members a plate node still stands for: those not drawn beside it, or all of them
+        if every one is.
+        """
+        return (
+            tuple(
+                key for key in group.plate.member_keys if key not in group.exceptional
+            )
+            or group.plate.member_keys
+        )
+
+    def mean_std_of(self, variable) -> Optional[str]:
+        """
+        The ``mean ± std`` line of a variable.
+
+        A variable that stands for one per plate member shows the widest of them and says
+        whose it is. A member that failed to update its own is shown before one that did.
+        """
+        members = [
+            key
+            for key in self.incident.get(variable.key, ())
+            if (key, variable.key) in self.overlays.mean_std
+        ]
+        if not members:
+            return None
+
+        owners = [
+            key
+            for key in members
+            if variable.plate_key is not None
+            and self.factor_nodes[key].plate_key == variable.plate_key
+        ]
+        repeated = variable.count > 1 and len(owners) > 1
+
+        def badness(key):
+            state = self.factor_state.get(key)
+            failed = state is not None and (
+                state.status == "stale" or variable.key in state.reverted_variable_keys
+            )
+            return failed, self.overlays.mean_std[(key, variable.key)][1]
+
+        worst = max(owners, key=badness) if repeated else members[0]
+        text = _mean_std_text(*self.overlays.mean_std[(worst, variable.key)])
+        if repeated:
+            text = f"{self.member_name(worst)}: {text}"
+        return text
+
+
+def _mean_std_text(mean: float, std: float) -> str:
+    """
+    ``mean ± std`` with two significant digits of the std, and the mean to the same place.
+    """
+    if isfinite(mean) and isfinite(std) and std > 0.0 and abs(mean) < 1e6:
+        decimals = 1 - floor(log10(std))
+        if -5 <= decimals <= 5:
+            decimals = max(decimals, 0)
+            return f"{mean:.{decimals}f} ± {std:.{decimals}f}"
+    return f"{mean:.4g} ± {std:.2g}"
+
+
 def _mode(values, precedence):
     """
     The most common value, ties broken by ``precedence`` then by first
@@ -444,7 +564,9 @@ def _sharpest(first: str, second: str) -> str:
     return min((first, second), key=EDGE_KINDS.index)
 
 
-def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
+def build_ep_presentation(
+    spec: EPGraphSpec, state=None, overlays: Optional[EPOverlays] = None
+) -> EPPresentation:
     """
     Turn a spec (and optionally a state) into the nodes, edges and plates that
     are drawn.
@@ -459,12 +581,15 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
         :meth:`~autofit.model_figure.ep.state.EPState.from_history`. ``None``
         gives the **model view**: the same figure with no run painted on it,
         which is what is drawn before the first sweep.
+    overlays
+        The numbers to add to the state view, from
+        :meth:`~autofit.model_figure.ep.overlays.EPOverlays.from_run`.
 
     Returns
     -------
     An :class:`EPPresentation`.
     """
-    context = _Context(spec, state)
+    context = _Context(spec, state, overlays)
 
     nodes: List[EPNode] = []
     plate_nodes: Dict[str, List[str]] = {plate.key: [] for plate in spec.plates}
@@ -485,6 +610,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
                     badges=context.factor_badges(state_of),
                     state=state_of.status if state_of else None,
                     kind=factor.kind,
+                    **context.kl_of((factor.key,)),
                 )
             )
             continue
@@ -504,6 +630,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
                     members=plate.member_keys,
                     kind=plate.kind,
                     plate_key=plate.key,
+                    **context.kl_of(context.speaking_members(group)),
                 )
             )
             plate_nodes[plate.key].append(plate.key)
@@ -526,6 +653,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
                     state=state_of.status,
                     kind=factor.kind,
                     plate_key=factor.plate_key,
+                    **context.kl_of((factor.key,)),
                 )
             )
 
@@ -535,6 +663,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
             EPNode(
                 key=variable.key,
                 title=context.variable_title(variable),
+                subtitle=context.mean_std_of(variable),
                 badges=context.variable_badges(variable),
                 kind=variable.kind,
                 plate_key=variable.plate_key,
@@ -568,20 +697,23 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
     # its claim is already on the figure and does not also colour the
     # aggregate. When *every* member is exceptional the plate would otherwise
     # be left floating, so then they all contribute.
-    contributions: Dict[Tuple[str, str], List[Tuple[str, bool, str]]] = {}
+    contributions: Dict[Tuple[str, str], List[Tuple[str, bool, str, Any]]] = {}
     order: List[Tuple[str, str]] = []
 
-    def _contribute(source, variable_key, kind, exceptional, label):
+    def _contribute(source, variable_key, kind, exceptional, label, precision):
         edge_key = (source, variable_key)
         if edge_key not in contributions:
             contributions[edge_key] = []
             order.append(edge_key)
-        contributions[edge_key].append((kind, exceptional, label))
+        contributions[edge_key].append((kind, exceptional, label, precision))
 
     for incidence in spec.incidences:
         state_of = context.factor_state.get(incidence.factor_key)
         kind = _edge_kind(state_of, incidence.variable_key)
         is_exceptional = incidence.factor_key in expanded
+        precision = context.overlays.precision.get(
+            (incidence.factor_key, incidence.variable_key)
+        )
 
         _contribute(
             context.collapsed[incidence.factor_key],
@@ -589,6 +721,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
             kind,
             is_exceptional,
             incidence.label,
+            precision,
         )
         if is_exceptional:
             _contribute(
@@ -597,6 +730,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
                 kind,
                 False,
                 incidence.label,
+                precision,
             )
 
     edges = []
@@ -606,12 +740,20 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
         kind = speaking[0][0]
         for other in speaking[1:]:
             kind = _sharpest(kind, other[0])
+        # The member that contributes least, by share.
+        precision, share = min(
+            (entry[3] for entry in speaking if entry[3] is not None),
+            key=lambda item: item[1],
+            default=(None, None),
+        )
         edges.append(
             EPEdge(
                 source_key=source,
                 target_key=target,
                 kind=kind,
                 label=speaking[0][2],
+                precision=precision,
+                share=share,
             )
         )
     edges = tuple(edges)
@@ -636,6 +778,7 @@ def build_ep_presentation(spec: EPGraphSpec, state=None) -> EPPresentation:
         legend=_legend(state),
         footer=_footer(spec, state),
         kind="state" if state else "model",
+        overlay_legend=_overlay_legend(context.overlays.names),
     )
 
 
@@ -648,6 +791,15 @@ def _legend(state) -> str:
             "green = converged",
         ]
     return "   ".join(lines)
+
+
+def _overlay_legend(names) -> str:
+    lines = {
+        "mean_std": "± = mean and std (x N: of a failed member, else the widest)",
+        "precision": "line width = share of the variable's precision",
+        "kl": "curve = KL divergence between updates (log, one scale)",
+    }
+    return "   ".join(lines[name] for name in names)
 
 
 def _footer(spec: EPGraphSpec, state) -> str:

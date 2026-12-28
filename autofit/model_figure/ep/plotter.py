@@ -61,8 +61,9 @@ class EPPlotter:
         ``EPOptimiser.ep_history``. Optional: without it only the model view
         can be drawn.
     model_approx
-        The latest ``EPMeanField``. Accepted and passed through; posterior
-        values (mean, std, precision, KL) are a later overlay.
+        The latest ``EPMeanField`` (what ``EPOptimiser.run`` returns, or
+        ``result.updated_ep_mean_field``). Read by the ``mean_std`` and
+        ``precision`` overlays only.
     """
 
     def __init__(self, factor_graph, ep_history=None, model_approx=None):
@@ -104,13 +105,43 @@ class EPPlotter:
             model_approx=self.model_approx,
         )
 
-    def presentation(self, kind: str = "model", show_prior_factors: bool = False):
+    def overlays(self, overlays=(), show_prior_factors: bool = False):
+        """The numbers of the requested overlays, or ``None`` when none is."""
+        from .overlays import EPOverlays, check_overlays
+
+        names = check_overlays(overlays)
+        if not names:
+            return None
+
+        from .spec import factor_by_key
+
+        return EPOverlays.from_run(
+            names,
+            self.spec(show_prior_factors=show_prior_factors),
+            ep_history=self.ep_history,
+            factor_graph=self.factor_graph,
+            factor_by_key=factor_by_key(self.factor_graph),
+            model_approx=self.model_approx,
+        )
+
+    def presentation(
+        self,
+        kind: str = "model",
+        show_prior_factors: bool = False,
+        overlays=(),
+    ):
         """Layer 3 -- nodes, edges, plates, legend and footer."""
         from .presentation import build_ep_presentation
 
+        state = self._state_for(kind, show_prior_factors)
+        if overlays and kind != "state":
+            raise ValueError(
+                "Overlays are numbers from a run, so they need kind='state'."
+            )
         return build_ep_presentation(
             self.spec(show_prior_factors=show_prior_factors),
-            self._state_for(kind, show_prior_factors),
+            state,
+            self.overlays(overlays, show_prior_factors=show_prior_factors),
         )
 
     def layout(
@@ -119,6 +150,7 @@ class EPPlotter:
         show_prior_factors: bool = False,
         width: float = 14.0,
         style=None,
+        overlays=(),
     ):
         """Layer 4 -- every box of the figure, in inches."""
         from autofit.model_figure.layout import Style
@@ -126,7 +158,11 @@ class EPPlotter:
         from .layout import build_ep_layout
 
         return build_ep_layout(
-            self.presentation(kind=kind, show_prior_factors=show_prior_factors),
+            self.presentation(
+                kind=kind,
+                show_prior_factors=show_prior_factors,
+                overlays=overlays,
+            ),
             style=style or Style(width=width),
         )
 
@@ -141,6 +177,7 @@ class EPPlotter:
         show_prior_factors: bool = False,
         width: float = 14.0,
         style=None,
+        overlays=(),
     ):
         """
         Draw the EP figure and show or save it.
@@ -165,6 +202,17 @@ class EPPlotter:
             say what a stub on the variable already says.
         width
             The width budget in inches. Text is never scaled down to fit.
+        overlays
+            Numbers to add to the ``state`` view, any of:
+
+            - ``"mean_std"``: ``mean ± std`` on every variable;
+            - ``"precision"``: edges as wide as the share of a variable's precision that
+              the factor contributes;
+            - ``"kl"``: a sparkline on every factor of the KL divergence between its
+              consecutive updates.
+
+            None by default, which leaves the figure as it is. A plate shows its worst
+            member, never an average.
 
         Returns
         -------
@@ -179,6 +227,7 @@ class EPPlotter:
             show_prior_factors=show_prior_factors,
             width=width,
             style=style,
+            overlays=overlays,
         )
         figure = draw(layout, layout.style)
         return save(

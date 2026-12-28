@@ -265,12 +265,27 @@ the plate. The figure above says `1 of 3 stale: AnalysisFactor2` and then draws 
 `0 updates / 4 sweeps` with its age and its `BAD_PROJECTION` flag. A stale factor in a plate of thirty is as visible as
 one in a plate of three.
 
+**Overlays** add the run's numbers to `graph_state.png`. All are off by default. `mean_std` writes `mean ± std` on every
+variable, the values of `mean_field_history.csv`. `precision` draws each edge as wide as the share of the variable's
+precision that the factor's message currently contributes, so a factor whose updates are rejected shows as a hairline
+unless the message it started with was already informative. `kl` draws a sparkline on every factor of the KL divergence
+between its consecutive updates, with a gap where an update did not land and the latest value beside it. All sparklines
+share one logarithmic scale, so a factor that does not converge stands out. A plate shows its worst member and never an
+average, and names it: the largest KL divergence, the smallest share of precision, and for a repeated variable the
+member that failed to update it, or else the one with the largest std:
+
+```{image} https://raw.githubusercontent.com/PyAutoLabs/PyAutoFit/main/docs/images/model_figures/ep_state_overlays.png
+:alt: The EP state figure of a four sweep run with all three overlays, showing mean and std on both variables, edges of different widths, a hairline dashed red edge for the reverted variable and a KL sparkline on the two prior factors.
+:width: 600
+```
+
 The figures are behind `output.yaml`'s `model_figure` key -- the same key the per-search `model.png` is behind -- which
 is read strictly, so a configuration that does not mention it writes neither file. Switch it on to get them:
 
 ```bash
 output:
   model_figure: true
+  model_figure_ep_overlays: [mean_std, precision, kl]  # Optional: no overlays if omitted.
 ```
 
 The same figure can be drawn straight from an `af.graphical.EPOptimiser` that has already run, which is the quickest way to look
@@ -293,6 +308,16 @@ the swept graph for exactly this purpose:
 result = factor_graph.optimise(af.LaplaceOptimiser(), max_steps=5)
 
 af.EPPlotter(result.factor_graph, ep_history=result.ep_history).figure(kind="state")
+```
+
+Overlays are the `overlays` argument of `figure`. `mean_std` and `precision` read the mean field, so they need it too:
+
+```bash
+af.EPPlotter(
+    result.factor_graph,
+    ep_history=result.ep_history,
+    model_approx=result.updated_ep_mean_field,
+).figure(kind="state", overlays=("mean_std", "precision", "kl"))
 ```
 
 `result.factor_graph` is the graph the optimiser swept -- the one `result.ep_history` is keyed by -- and not a rebuild
