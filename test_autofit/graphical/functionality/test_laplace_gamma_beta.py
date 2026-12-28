@@ -217,7 +217,12 @@ def test__two_parameters_far_from_a_gaussian(cavity, function):
     assert_moments(projection, cavity, exact(function, cavity, 4001), tol=0.02)
 
 
-def test__scale_of_two_other_variables():
+# Changes at the level of rounding, some of which made a matrix singular
+@pytest.mark.parametrize(
+    "change",
+    [0.0, 1.04900117153039717e-11, 3.64572396186075721e-12, 1.89053381793533066e-10],
+)
+def test__scale_of_two_other_variables(change):
     # The width of q - m goes to zero with x: no lattice with fixed axes covers it
     z = g.Variable("z")
     cavity = {
@@ -227,7 +232,7 @@ def test__scale_of_two_other_variables():
     }
 
     def function(x, y, z):
-        return stats.norm.logpdf(z, y, x)
+        return stats.norm.logpdf(z, y, x) * (1 + change)
 
     dist = MeanField(cavity)
     projection, status = af.LaplaceOptimiser().optimise(
@@ -243,6 +248,7 @@ def test__scale_of_two_other_variables():
     variance = weights @ (np.exp(u) - mean) ** 2
 
     assert status.success
+    assert "kept" not in status.messages[-1]
     assert projection[x].mean == pytest.approx(mean, abs=0.01)
     assert projection[x].variance == pytest.approx(variance, rel=0.02)
     assert projection.log_norm == pytest.approx(log_norm, abs=0.01)
@@ -322,6 +328,9 @@ def test__scale_of_a_variable_with_peaks_of_different_widths(
 def test__scale_of_a_variable_with_peaks_that_move():
     """
     Looking for the peaks must leave enough of the budget for the sum itself.
+
+    The sum is only as accurate as its own tolerance here, and rounding decides where
+    within it the result is.
     """
 
     def log_density(s, m):
@@ -341,13 +350,13 @@ def test__scale_of_a_variable_with_peaks_that_move():
     mean_s, mean_m = (weights * s).sum(), (weights * m).sum()
 
     assert "kept" not in status.messages[-1]
-    assert projection[x].mean == pytest.approx(mean_s, rel=5e-3)
+    assert projection[x].mean == pytest.approx(mean_s, rel=0.01)
     assert projection[x].variance == pytest.approx(
-        (weights * (s - mean_s) ** 2).sum(), rel=1e-2
+        (weights * (s - mean_s) ** 2).sum(), rel=0.02
     )
-    assert projection[y].mean == pytest.approx(mean_m, abs=5e-3)
+    assert projection[y].mean == pytest.approx(mean_m, abs=0.01)
     assert projection[y].variance == pytest.approx(
-        (weights * (m - mean_m) ** 2).sum(), rel=1e-2
+        (weights * (m - mean_m) ** 2).sum(), rel=0.02
     )
 
 

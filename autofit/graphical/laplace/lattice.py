@@ -419,9 +419,11 @@ class ScaleLattice(Lattice):
             # At most 4 times wider or narrower at a time, and 3 of the new widths away
             width = 1 / np.sqrt(np.clip(curvature, 1 / 16, 16))
             shift = np.clip(axes.T @ gradient * width, -3, 3) * width
-            covariance = (axes * width**2) @ axes.T
             mode = mode + chol @ (axes @ shift)
-            chol = np.linalg.cholesky(chol @ covariance @ chol.T)
+            # The Cholesky factor of the new covariance, without forming it: that can be
+            # singular to rounding, where one direction is much narrower than another
+            r = np.linalg.qr((chol @ (axes * width)).T, mode="r")
+            chol = r.T * np.where(np.diag(r) < 0, -1.0, 1.0)
             if np.all(np.abs(shift) < 0.5) and np.all(np.abs(np.log(width)) < 0.3):
                 break
         return mode, chol
