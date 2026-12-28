@@ -3,11 +3,11 @@ import logging
 import os
 from hashlib import md5
 from pathlib import Path, PurePath
-from typing import NamedTuple, Optional, Union
+from typing import List, NamedTuple, Optional, Union
 
 from .. import model as m
 from ..sqlalchemy_ import sa
-from autofit.aggregator.search_output import SearchOutput
+from autofit.aggregator.search_output import GridSearch, SearchOutput
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,7 @@ class Scraper:
         rows = {}
         sub_fits = {}
         for item in self.aggregator:
+            self._check_children(item)
             if _is_sub_fit(item):
                 row_id = _row_id_of(item)
                 self._check_sub_fit(item, sub_fits.get(row_id))
@@ -106,6 +107,24 @@ class Scraper:
                     directory=item.directory,
                 )
             rows[item.id] = row or _Row(directory=item.directory)
+
+    def _check_children(self, item: SearchOutput):
+        """
+        Raise an ``AggregatorException`` if a child analysis would be added to the row of
+        another fit, whose custom identifier is e.g. ``run_0``.
+        """
+        from autofit import exc
+
+        for i, _ in enumerate(item.children):
+            child_id = f"{_row_id_of(item)}_{i}"
+            row = self._fit_with_id(child_id)
+            if row is not None and row.parent_id != _row_id_of(item):
+                raise exc.AggregatorException(
+                    f"The child analysis {i} of the output at {item.directory} has the "
+                    f"custom identifier {child_id!r} of another fit in the database. "
+                    f"Nothing was added. Give the fit a different identifier, or add it to "
+                    f"another database."
+                )
 
     def _check_sub_fit(self, item: SearchOutput, other: Optional[SearchOutput]):
         """
@@ -243,11 +262,12 @@ class Scraper:
 
             _add_files_fit(fit, item)
             for i, child_analysis in enumerate(item.children):
-                child_fit = m.Fit(
-                    id=f"{fit.id}_{i}",
-                )
+                child_id = f"{fit.id}_{i}"
+                child_fit = self._fit_with_id(child_id)
+                if child_fit is None:
+                    child_fit = m.Fit(id=child_id)
+                    fit.children.append(child_fit)
                 _add_files_fit(child_fit, child_analysis, is_child=True)
-                fit.children.append(child_fit)
 
             yield fit
 
@@ -263,19 +283,69 @@ class Scraper:
         Fit objects representing grid searches with child fits associated
         """
         for item in self.aggregator.grid_searches():
-            grid_search = m.Fit(
-                id=item.id,
-                unique_tag=item.unique_tag,
-                is_grid_search=True,
-                is_complete=item.is_complete,
-            )
+            cells = [self._retrieve_model_fit(search) for search in item.children]
+            grid_search = self._row_of_grid_search(item, cells)
 
-            _add_files(grid_search, item)
+            if grid_search.children and not cells:
+                logger.warning(
+                    f"The grid search at {item.directory} has no cells, so it cannot be "
+                    f"told if it is the one in the database with its unique_tag. It is not "
+                    f"added"
+                )
+                continue
 
-            for search in item.children:
-                fit = self._retrieve_model_fit(search)
-                grid_search.children.append(fit)
+            if grid_search.is_complete and not item.is_complete:
+                logger.warning(
+                    f"The grid search at {item.directory} is not finished, so the finished "
+                    f"one in the database is kept"
+                )
+            else:
+                grid_search.is_complete = item.is_complete
+                _add_files(grid_search, item)
+
+            for cell in cells:
+                if cell not in grid_search.children:
+                    grid_search.children.append(cell)
             yield grid_search
+
+    def _row_of_grid_search(self, item: GridSearch, cells: List[m.Fit]) -> m.Fit:
+        """
+        The row of a grid search or sensitivity mapping, which is a new one if it was not
+        added before.
+
+        The identifier of its output is its ``unique_tag``, which other grid searches can
+        have too, or which is empty. So it is found by its cells, which have rows of their
+        own.
+
+        Parameters
+        ----------
+        item
+            The output of the grid search.
+        cells
+            The rows of its cells.
+        """
+        for cell in cells:
+            row = self._fit_with_id(cell.parent_id)
+            if row is not None and row.is_grid_search:
+                return row
+
+        row_id = item.id
+        row = self._fit_with_id(row_id)
+        if row is not None:
+            if row.is_grid_search and not (cells and row.children):
+                return row
+            # Of something else. The cells are only those of this grid search.
+            values = [item.id, *sorted(cell.id for cell in cells)]
+            row_id = md5(json.dumps(values).encode()).hexdigest()
+
+        return m.Fit(id=row_id, unique_tag=item.unique_tag, is_grid_search=True)
+
+    def _fit_with_id(self, row_id: Optional[str]) -> Optional[m.Fit]:
+        """
+        The row with an identifier, or ``None``. A query, unlike ``Session.get``, also finds
+        a row which was added now and is not written yet.
+        """
+        return self.session.query(m.Fit).filter(m.Fit.id == row_id).one_or_none()
 
     def _retrieve_model_fit(self, item) -> m.Fit:
         """

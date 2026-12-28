@@ -400,10 +400,8 @@ class Aggregator(AbstractAggregator):
         Any pickles found in the pickles file are implicitly added
         to the fit object.
 
-        Warnings
-        --------
-        If a directory is added twice then that will result in
-        duplicate entries in the database.
+        A directory can be added again, e.g. for new results in it. Those which
+        are in the database get the values of the output which is added last.
 
         Parameters
         ----------
