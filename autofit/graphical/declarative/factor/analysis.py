@@ -204,7 +204,7 @@ class AnalysisFactor(AbstractModelFactor):
         )
 
     def __getstate__(self):
-        return self.__dict__
+        return {k: v for k, v in self.__dict__.items() if k != "_hash"}
 
     def __setstate__(self, state):
         self.__dict__.update(state)

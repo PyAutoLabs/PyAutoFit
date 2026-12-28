@@ -503,6 +503,12 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
 
     __hash__ = Factor.__hash__
 
+    def __getstate__(self):
+        # The model's state comes first in the resolution order, not the factor's.
+        state = super().__getstate__()
+        state.pop("_hash", None)
+        return state
+
     @classmethod
     def from_dist(
         cls, dist: Union[Dict[Variable, AbstractMessage], "MeanField"]

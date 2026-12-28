@@ -120,9 +120,7 @@ class AbstractNode(ABC):
 
     @kwargs.setter
     def kwargs(self, kwargs):
-        del self.variables
-        del self.name_variable_dict
-        del self.variable_name_dict
+        self._clear_cached("variables", "name_variable_dict", "variable_name_dict")
         self._kwargs = kwargs
 
     @property
@@ -143,8 +141,15 @@ class AbstractNode(ABC):
 
     @factor_out.setter
     def factor_out(self, factor_out):
-        del self.deterministic_variables
+        self._clear_cached("deterministic_variables")
         self._factor_out = factor_out
+
+    def _clear_cached(self, *names: str):
+        """
+        Forget the named cached properties, where they were computed, and the hash.
+        """
+        for name in (*names, "_hash"):
+            self.__dict__.pop(name, None)
 
     @property
     def n_args(self) -> int:
@@ -259,7 +264,24 @@ class AbstractNode(ABC):
         )
 
     def __hash__(self):
-        return hash(self._unique_representation)
+        """
+        The hash of ``_unique_representation``, computed once: it is linear in the
+        number of variables and every factor-keyed dictionary asks for it. The
+        ``kwargs`` and ``factor_out`` setters and ``_set_factor`` forget it.
+        """
+        # `__dict__`, as some factors forward unknown attributes in `__getattr__`.
+        cached = self.__dict__.get("_hash")
+        if cached is None:
+            cached = self.__dict__["_hash"] = hash(self._unique_representation)
+        return cached
+
+    def __getstate__(self):
+        """
+        The state to pickle or copy, without the cached hash: string hashes (the
+        argument names) differ between processes, and a deep copy may wrap another
+        function.
+        """
+        return {k: v for k, v in self.__dict__.items() if k != "_hash"}
 
     def __eq__(self, other) -> bool:
         if isinstance(other, type(self)):
@@ -389,6 +411,7 @@ class AbstractFactor(AbstractNode, ABC):
         return len(self._deterministic_variables)
 
     def _set_factor(self, factor):
+        self._clear_cached()
         self._factor = factor
         self._has_exact_projection = getattr(factor, "has_exact_projection", None)
         self._calc_exact_projection = getattr(factor, "calc_exact_projection", None)

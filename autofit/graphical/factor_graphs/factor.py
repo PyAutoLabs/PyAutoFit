@@ -208,6 +208,8 @@ class Factor(AbstractFactor):
             if k == "_cache":
                 v = {}
             setattr(result, k, deepcopy(v, memodict))
+        # The copy may wrap another function, and may have been hashed half built.
+        result._clear_cached()
         return result
 
     @property
