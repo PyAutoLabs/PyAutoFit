@@ -257,13 +257,11 @@ class DynamicUpdater(SimplerUpdater):
         is shared by many more factors than another variable and so shrinks too
         quickly.
         """
-
-        variable_message_count = model_approx.variable_message_count
-        min_value = min(variable_message_count.values())
+        min_value = model_approx.min_message_count
         return MeanField(
             {
-                variable: self._delta * (min_value / message_count)
-                for variable, message_count in variable_message_count.items()
+                variable: self._delta * (min_value / model_approx.message_count(variable))
+                for variable in factor.all_variables
             }
         )
 
@@ -547,7 +545,7 @@ class EPOptimiser:
         try:
             factor_history = self.ep_history[factor]
             if factor_history.history:
-                log_evidence = factor_history.latest_update.log_evidence
+                log_evidence = factor_history.latest_update.tracked_log_evidence
                 divergence = factor_history.kl_divergence()
 
                 factor_logger.info(f"Log Evidence = {log_evidence}")

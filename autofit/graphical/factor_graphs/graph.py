@@ -1,5 +1,4 @@
 from collections import Counter, defaultdict
-from functools import reduce
 from itertools import count
 from typing import Tuple, Dict, Collection, List, Type
 
@@ -144,14 +143,12 @@ class FactorGraph(AbstractNode):
 
     @cached_property
     def all_variables(self):
-        return reduce(
-            frozenset.union, (factor.all_variables for factor in self.factors)
-        )
+        return frozenset().union(*(factor.all_variables for factor in self.factors))
 
     @cached_property
     def deterministic_variables(self):
-        return reduce(
-            frozenset.union, (factor.deterministic_variables for factor in self.factors)
+        return frozenset().union(
+            *(factor.deterministic_variables for factor in self.factors)
         )
 
     @cached_property
