@@ -341,11 +341,12 @@ def test__database__parent_used_again(session, output_directory):
 def test__database__parent_set_after_the_row_was_made(session, output_directory):
     first = af.Drawer(name="late_parent", total_draws=5, session=session)
     second = af.Drawer(name="late_child", total_draws=5, session=session)
-    for search in (first, second):
-        search.fit(model=_model(1.0), analysis=Analysis())
+    for search, normalization in ((first, 1.0), (second, 2.0)):
+        search.fit(model=_model(normalization), analysis=Analysis())
 
     second.paths.parent = first.paths
 
+    assert second.paths.fit is not first.paths.fit
     assert second.paths.fit.parent is first.paths.fit
 
 

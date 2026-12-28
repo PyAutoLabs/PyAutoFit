@@ -152,6 +152,45 @@ class DatabasePaths(AbstractPaths):
         except KeyError:
             return NOT_RECORDED
 
+    def check_name(self):
+        """
+        Raise ``FitNameMismatch`` if the row of the current identifier was made by a fit
+        with another name or path prefix.
+
+        Neither is part of the identifier. Two searches with the same settings, model and
+        unique tag would share the row, and the second be given the result of the first.
+        This is so even if the row has no samples yet, as both would then write to it.
+
+        ``None`` is not recorded: the scraper of an output folder does not write the path
+        prefix, nor the name of a grid search.
+        """
+        fit = self._existing_fit()
+        if fit is None:
+            return
+
+        for description, recorded, current in (
+            ("name", fit.name, self.name),
+            (
+                "path_prefix",
+                None if fit.path_prefix is None else Path(fit.path_prefix).as_posix(),
+                Path(self.path_prefix).as_posix(),
+            ),
+        ):
+            if recorded is None or recorded == current:
+                continue
+
+            from autofit import exc
+
+            raise exc.FitNameMismatch(
+                f"The database already has a fit with the settings, model and unique_tag "
+                f"of this search, but its {description} is {recorded!r} and that of this "
+                f"search is {current!r}. The database does not tell fits apart by their "
+                f"{description}, so this search would load the result of the other fit. "
+                f"Nothing was written. If it is another fit (e.g. of other data), give "
+                f"it a different unique_tag. If it is the same fit, use the {description} "
+                f"{recorded!r}."
+            )
+
     def holds_prior_fit(self) -> bool:
         """
         Whether the database row of the current identifier holds a fit (it is

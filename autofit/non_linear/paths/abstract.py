@@ -289,6 +289,13 @@ class AbstractPaths(ABC):
         """
         return Path(self._zip_path).exists()
 
+    def check_name(self):
+        """
+        Raise ``FitNameMismatch`` if the stored output of this identifier is that of a fit
+        with another name. An output folder has the name in its path, so only paths which
+        find their output by the identifier alone (``DatabasePaths``) have to check.
+        """
+
     def check_analysis_tag(
         self, analysis_tag: Optional[str] = NOT_RECORDED, archive: bool = False
     ):

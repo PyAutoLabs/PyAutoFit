@@ -199,6 +199,7 @@ class GridSearch:
         # output is checked here, before any job or metadata is created, so a grid
         # sharing a folder with a grid of another tag is refused untouched.
         self.paths.analysis_tag = identifier_tag_of(analysis)
+        self.paths.check_name()
         self.paths.check_analysis_tag()
 
         self.logger.info("Running grid search...")
