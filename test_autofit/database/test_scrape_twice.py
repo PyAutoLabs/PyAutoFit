@@ -3,6 +3,7 @@ An output folder can be added to a database again, e.g. for the new fits in it. 
 searches and child analyses which are there keep their rows.
 """
 
+import json
 import shutil
 
 import pytest
@@ -65,7 +66,7 @@ def _all(session):
             len(row.children),
             row.max_log_likelihood,
             row.is_complete,
-            sorted(json.name for json in row.jsons),
+            sorted(file.name for file in row.jsons),
         )
         for row in session.query(af.db.Fit)
     )
@@ -184,7 +185,7 @@ def test__grid_search_whose_cells_were_deleted(session, output_directory):
     _add(session, output_directory)
     before = _all(session)
     (grid,) = _grids(session)
-    results = [json.dict for json in grid.jsons]
+    results = [file.dict for file in grid.jsons]
     assert results
 
     shutil.rmtree(output_directory / "lens_0")
@@ -192,7 +193,7 @@ def test__grid_search_whose_cells_were_deleted(session, output_directory):
     _delete_cells(output_directory)
     _add(session, output_directory)
     assert _all(session) == before
-    assert [json.dict for json in _grids(session)[0].jsons] == results
+    assert [file.dict for file in _grids(session)[0].jsons] == results
 
 
 @pytest.mark.parametrize("is_added_before", [True, False])
@@ -247,12 +248,13 @@ def test__finished_grid_search_is_being_made_again(session, output_directory):
 
 @pytest.mark.parametrize("is_complete", [True, False])
 def test__another_without_cells_is_there(session, output_directory, is_complete):
-    """A finished one keeps its row. One which only began has nothing to keep."""
+    """One with a result keeps its row. One which only began has nothing to keep."""
     _grid("lens_0")
     _delete_cells(output_directory)
     if not is_complete:
-        for completed in output_directory.rglob(".completed"):
-            completed.unlink()
+        for name in (".completed", "result.json"):
+            for path in output_directory.rglob(name):
+                path.unlink()
     _add(session, output_directory)
     before = _all(session)
     assert len(before) == 1
@@ -263,6 +265,42 @@ def test__another_without_cells_is_there(session, output_directory, is_complete)
     grids = _grids(session)
     assert sorted(len(grid.children) for grid in grids) == [0, 2][not is_complete :]
     assert all(row in _all(session) for row in before) is is_complete
+
+
+def test__mapping_without_cells_keeps_its_result(session, output_directory):
+    """A mapping is never marked as finished."""
+    _map("lens_0")
+    _delete_cells(output_directory)
+    _add(session, output_directory)
+    before = _all(session)
+    assert len(before) == 1
+
+    _grid("lens_1")
+    _add(session, output_directory)
+    assert before[0] in _all(session)
+    assert len(_grids(session)) == 2
+
+
+def test__finished_and_unfinished_copy_in_one_folder(session, output_directory):
+    """The unfinished copy has no cells which are finished."""
+    _grid("lens")
+    _add(session, output_directory)
+    shutil.rmtree(output_directory / "lens")
+
+    _grid("lens", offset=110.0)
+    shutil.move(output_directory / "lens", output_directory / "1")
+    _grid("lens", offset=210.0)
+    for archive in (output_directory / "lens").rglob("*.zip"):
+        archive.unlink()
+    for completed in (output_directory / "lens").rglob(".completed"):
+        completed.unlink()
+    (result,) = (output_directory / "1").rglob("result.json")
+
+    _add(session, output_directory)
+    (grid,) = _grids(session)
+    assert grid.is_complete
+    assert grid.get_json("result") == json.loads(result.read_text())
+    assert all(20.0 < cell.max_log_likelihood < 120.0 for cell in grid.children)
 
 
 def test__two_without_cells(session, output_directory):

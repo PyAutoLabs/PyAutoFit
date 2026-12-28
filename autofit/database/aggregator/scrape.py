@@ -302,6 +302,8 @@ class Scraper:
                 continue
 
             is_changed = any(cell.id in self._changed for cell in cells)
+            # Another copy of this grid search in the directory did not change them again.
+            self._changed.difference_update(cell.id for cell in cells)
             if grid_search.is_complete and not item.is_complete and not is_changed:
                 logger.warning(
                     f"The grid search at {item.directory} is not finished, so the finished "
@@ -351,7 +353,7 @@ class Scraper:
         if row is not None:
             if not cells:
                 return None
-            if row.is_grid_search and not row.children and not row.is_complete:
+            if row.is_grid_search and not row.children and "result" not in row:
                 # Added when it only began, before it had cells.
                 return row
             # Of something else. The cells are only those of this grid search.
