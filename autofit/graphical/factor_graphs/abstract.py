@@ -281,8 +281,15 @@ class AbstractNode(ABC):
         The state to pickle or copy, without the cached hash: string hashes (the
         argument names) differ between processes, and a deep copy may wrap another
         function.
+
+        The cache of evaluations is emptied. After an EP run with a `LaplaceOptimiser` it
+        holds gradients that cannot be pickled, which a later search of the whole graph
+        does when it saves its state.
         """
-        return {k: v for k, v in self.__dict__.items() if k != "_hash"}
+        state = {k: v for k, v in self.__dict__.items() if k != "_hash"}
+        if "_cache" in state:
+            state["_cache"] = {}
+        return state
 
     def __eq__(self, other) -> bool:
         if isinstance(other, type(self)):

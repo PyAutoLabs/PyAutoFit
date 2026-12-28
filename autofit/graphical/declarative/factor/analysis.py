@@ -4,6 +4,7 @@ import numpy as np
 
 from autofit.mapper.prior_model.prior_model import Model
 from autofit.graphical.expectation_propagation import AbstractFactorOptimiser
+from autofit.graphical.factor_graphs.factor import FactorKW
 from autofit.mapper.model import ModelInstance
 from autofit.mapper.prior_model.prior_model import AbstractPriorModel
 from autofit.non_linear.analysis import Analysis
@@ -204,7 +205,7 @@ class AnalysisFactor(AbstractModelFactor):
         )
 
     def __getstate__(self):
-        return {k: v for k, v in self.__dict__.items() if k != "_hash"}
+        return FactorKW.__getstate__(self)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
