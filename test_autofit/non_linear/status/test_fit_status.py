@@ -21,6 +21,8 @@ from autofit.non_linear.status import MAX_BYTES, FitStatus, StatusWriter, record
 from autofit.non_linear.paths.directory import DirectoryPaths
 from autonerves import conf
 
+from test_autofit.results.tree import make_name_undecodable
+
 CONFIG = Path(__file__).parents[2] / "config"
 
 pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
@@ -67,6 +69,16 @@ def test_completed_fit_writes_a_small_record_beside_its_output():
 
     events = [entry["event"] for entry in writer.history()]
     assert events == ["start", "completed"]
+
+
+def test_a_damaged_zip_is_recorded_as_not_complete():
+    search = _fit(name="status_damaged")
+    status = FitStatus(search)
+    status.writer = _writer(search)
+    assert status._outputs()["zip_complete"] is True
+
+    make_name_undecodable(search.paths._zip_path)
+    assert status._outputs()["zip_complete"] is False
 
 
 def test_rerun_of_a_completed_fit_is_skipped_not_a_new_attempt():

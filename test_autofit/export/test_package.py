@@ -7,6 +7,8 @@ import pytest
 from autofit.export import PackageException, package, verify
 from autofit.export.__main__ import main
 
+from test_autofit.results.tree import make_name_undecodable
+
 
 def _library(root: Path, n: int = 9) -> Path:
     library = root / "library"
@@ -329,3 +331,12 @@ def test_verify_reports_corruption_instead_of_crashing(dist):
     assert not report.ok
     assert any("SHA256SUMS line" in p for p in report.problems)
     assert main(["verify", str(dist)]) == 1
+
+
+def test_verify_reports_a_zip_whose_names_do_not_decode(library, tmp_path):
+    dist = tmp_path / "dist"
+    package(library, dist, n_parts=3)
+    make_name_undecodable(dist / "tables.zip")
+
+    report = verify(dist)
+    assert any("tables.zip: unreadable zip: UnicodeDecodeError" in p for p in report.problems)

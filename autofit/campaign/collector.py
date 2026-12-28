@@ -36,6 +36,7 @@ from autofit.campaign.scheduler.sacct import latest_per_task
 from autofit.campaign.spec import PUBLISH
 from autofit.campaign.submit import ledger_indices, read_ledger
 from autofit.non_linear.status.states import Product, RunState
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +173,7 @@ def check_success(campaign, stage, index: int) -> Tuple[Optional[bool], Optional
     try:
         with zipfile.ZipFile(zip_path) as f:
             names = set(f.namelist())
-    except (OSError, zipfile.BadZipFile):
+    except (OSError, *DAMAGED_ZIP_ERRORS):
         return False, f"{zip_path} unreadable"
     for member in [str(Product.COMPLETED), *success.members]:
         if member not in names:

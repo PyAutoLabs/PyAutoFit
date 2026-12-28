@@ -38,6 +38,7 @@ from autofit.non_linear.status.states import (
     failure_class_of,
 )
 from autofit.non_linear.status.writer import SCHEMA, StatusWriter
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +360,7 @@ class FitStatus:
             try:
                 with zipfile.ZipFile(zip_path) as f:
                     outputs["zip_complete"] = str(Product.COMPLETED) in f.namelist()
-            except (OSError, zipfile.BadZipFile):
+            except (OSError, *DAMAGED_ZIP_ERRORS):
                 outputs["zip_complete"] = False
         for candidate in (
             output_path / "files" / str(Product.DATASET_IDENTITY),
