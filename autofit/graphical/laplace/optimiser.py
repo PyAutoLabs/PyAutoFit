@@ -18,6 +18,10 @@ FactorApprox = Union[EPMeanField, FactorApproximation, Factor]
 logger = logging.getLogger(__name__)
 
 
+#: How often the steps of the mode Hessian are divided by four
+MAX_STEP_REDUCTIONS = 20
+
+
 def make_posdef_hessian(mean_field, variables):
     return MeanField.precision(mean_field, variables)
 
@@ -259,6 +263,16 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             }
         )
 
+    @staticmethod
+    def _narrowed_steps(step: np.ndarray, curvature: np.ndarray):
+        """
+        A quarter of each ``step`` that is wider than the width ``curvature`` gives, or
+        ``None`` if there is no such step.
+        """
+        with np.errstate(all="ignore"):
+            too_wide = np.isfinite(curvature) & (step**2 * -curvature > 1)
+        return np.where(too_wide, step / 4, step) if np.any(too_wide) else None
+
     def make_mode_hessian(
         self, state: newton.OptimisationState, mean_field: MeanField
     ) -> Tuple[Optional[VariableFullOperator], str]:
@@ -269,9 +283,16 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         Returns ``(operator, "")`` or ``(None, reason)`` when the Hessian is not
         finite or not negative definite.
         """
-        H, shapes = newton.finite_difference_hessian(
-            state, self.fd_steps(state, mean_field)
-        )
+        step = self.fd_steps(state, mean_field)
+        H, shapes = newton.finite_difference_hessian(state, step)
+        # A step wider than the posterior, as below a very wide cavity, reads the
+        # curvature of the tails and gives a width far too small.
+        for _ in range(MAX_STEP_REDUCTIONS):
+            narrowed = self._narrowed_steps(shapes.flatten(step), np.diag(H))
+            if narrowed is None:
+                break
+            step = shapes.unflatten(narrowed)
+            H, shapes = newton.finite_difference_hessian(state, step)
         if not np.all(np.isfinite(H)):
             return None, "non-finite Hessian at mode (mode on a limit / outside support)"
         try:
@@ -317,6 +338,9 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         shapes = hessian.param_shapes
         x = shapes.flatten(state.parameters)
         step = shapes.flatten(self.fd_steps(state, mean_field))
+        curvature = -shapes.flatten(hessian.diagonal())
+        while (narrowed := self._narrowed_steps(step, curvature)) is not None:
+            step = narrowed
 
         jacobian = np.empty((det_shapes.splits[-1], x.size))
         for i in range(x.size):

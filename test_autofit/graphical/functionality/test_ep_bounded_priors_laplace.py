@@ -10,6 +10,7 @@ import pytest
 import autofit as af
 from autofit import graphical as g
 from autofit.graphical.laplace import line_search
+from autofit.messages.normal import NormalMessage
 
 
 class Model:
@@ -81,3 +82,19 @@ def test_undefined_beyond_an_edge(bad):
 
     assert status.success
     assert projection[x].mean == pytest.approx(6.5, abs=0.02)
+
+
+@pytest.mark.parametrize("mean", [0.0, 5.0])
+@pytest.mark.parametrize("sigma", [100.0, 300.0, 3000.0])
+def test__width_of_a_posterior_much_narrower_than_the_prior(mean, sigma):
+    # The step of the finite differences is a hundredth of the prior's sigma. It gave
+    # widths of 0.53, 0.32 and 0.
+    x = g.Variable("x")
+    factor = g.Factor(lambda x: 3.0 * x - np.exp(x), x)
+    dist = g.MeanField({x: NormalMessage(mean, sigma)})
+    result, status = af.LaplaceOptimiser().optimise(
+        g.FactorApproximation(factor, dist, dist, dist)
+    )
+    assert status.success
+    assert result[x].mean == pytest.approx(np.log(3.0), abs=1e-3)
+    assert result[x].sigma == pytest.approx(3.0**-0.5, rel=2e-2)
