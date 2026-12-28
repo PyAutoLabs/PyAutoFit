@@ -46,7 +46,13 @@ The approximation is fully factorised over both factors and variables
 - `MeanField` (`mean_field.py`) is one factor's `{Variable → message}`
   dictionary, i.e. one `qₐ`.
 - `EPMeanField` (`expectation_propagation/ep_mean_field.py`) is the full
-  `{Factor → MeanField}` map, i.e. `q(x)`.
+  `{Factor → MeanField}` map, i.e. `q(x)`. Every update makes a new one; it
+  shares the messages of all other factors, and the index from each variable
+  to the factors with a message on it, with the one before
+  (`FactorMessages`, `expectation_propagation/factor_messages.py`). Factors
+  are looked up by equality, never by identity: the declarative `graph`
+  rebuilds its `PriorFactor`s. No version is modified by an update, as
+  `EPHistory` holds them all.
 
 Because messages are exponential-family, products and quotients are
 sums and differences of natural parameters
@@ -77,8 +83,9 @@ Everything except factor `a`:
 
     q^{\a}(x) = ∏_{b ≠ a} q_b(x)          η_cav,i = Σ_{b≠a} η_{bi}   (5)
 
-The code builds this as `MeanField({v: 1.0}).prod(*other_factor_fields)`
-and packages `(factor, cavity_dist, factor_dist, model_dist)` into a
+The code multiplies, for each variable of `a`, the messages of the other
+factors that have one on it, in factor order, so it costs the degree of
+those variables and not the size of the graph. It packages `(factor, cavity_dist, factor_dist, model_dist)` into a
 `FactorApproximation` (`mean_field.py`), where
 `model_dist = factor_dist × cavity_dist` is the current full
 approximation restricted to factor `a`'s variables.
@@ -444,7 +451,13 @@ check for this section:
 
 ## 4. Convergence — `EPHistory` (`expectation_propagation/history.py`)
 
-After each factor update the history records the new `EPMeanField`.
+After each factor update the history records the new `EPMeanField`. The
+marginals, the evidence and the KL divergences of the history and of
+`EPDiagnostics` are brought up to date from the variables the update touched
+(`FactorMessages`, `MeanFieldKL`), and are equal to the last bit to those of
+the whole graph. A variable shared by `n` factors still costs `n` message
+products per update of any of them.
+
 Termination when either:
 
     KL( q_t ‖ q_{t−1} ) = Σᵢ KL( q_t(xᵢ) ‖ q_{t−1}(xᵢ) ) < kl_tol     (12)

@@ -1,0 +1,519 @@
+"""
+``EPMeanField`` looks up the messages on a variable in an index, and an EP run
+brings its marginals, evidence and KL divergence up to date from what an update
+changed (PyAutoFit#1823). Neither may change a result: every comparison here is
+exact, against products and sums over the whole graph.
+"""
+import copy
+import csv
+import pickle
+
+import numpy as np
+import pytest
+
+import autofit as af
+from autofit import graphical as graph
+from autofit.graphical.expectation_propagation.factor_messages import PersistentVector
+from autofit.graphical.expectation_propagation.factor_optimiser import (
+    AbstractFactorOptimiser,
+)
+from autofit.graphical.expectation_propagation.history import EPHistory
+from autofit.messages.abstract import AbstractMessage
+from autofit.messages.fixed import FixedMessage
+from autofit.messages.normal import NormalMessage
+
+
+def difference(t, m):
+    return -0.5 * (t - m) ** 2
+
+
+def total(x, y, z):
+    return -0.5 * (x + y - z - 1.0) ** 2
+
+
+def double(x):
+    return 2 * x
+
+
+class LinkOptimiser(AbstractFactorOptimiser):
+    """
+    The exact update of a ``difference`` factor, and of a factor that is a message.
+    """
+
+    def optimise(self, factor_approx, status=graph.Status()):
+        if len(factor_approx.factor.args) == 1:
+            return self.exact_fit(factor_approx, status)
+        a, b = factor_approx.factor.args
+        cavity_a, cavity_b = factor_approx.cavity_dist[a], factor_approx.cavity_dist[b]
+        va, vb = cavity_a.sigma ** 2, cavity_b.sigma ** 2
+        s = va + vb + 1.0
+        shift = cavity_b.mean - cavity_a.mean
+        return (
+            graph.MeanField(
+                {
+                    a: NormalMessage(
+                        cavity_a.mean + va * shift / s, np.sqrt(va - va ** 2 / s)
+                    ),
+                    b: NormalMessage(
+                        cavity_b.mean - vb * shift / s, np.sqrt(vb - vb ** 2 / s)
+                    ),
+                },
+                log_norm=-0.5 * (np.log(2 * np.pi * s) + shift ** 2 / s),
+            ),
+            status,
+        )
+
+
+def make_star(n=6):
+    """``n`` leaves, each with a likelihood, tied to one population variable."""
+    rng = np.random.default_rng(1)
+    mu = graph.Variable("mu")
+    thetas = [graph.Variable(f"theta_{i}") for i in range(n)]
+    factors = [
+        NormalMessage(rng.normal(3.0, 1.4), 1.0).as_factor(t, name=f"like_{t.name}")
+        for t in thetas
+    ]
+    factors += [graph.Factor(difference, t, mu, name=f"pop_{t.name}") for t in thetas]
+    factors.append(NormalMessage(0.0, 10.0).as_factor(mu, name="prior_mu"))
+    return graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph(factors),
+        {v: NormalMessage(0.1, 10.0) for v in (mu, *thetas)},
+    )
+
+
+def make_chain():
+    a, b, c, d = graph.variables("a, b, c, d")
+    factors = [graph.Factor(difference, *pair) for pair in ((a, b), (b, c), (c, d))]
+    factors.append(NormalMessage(1.0, 2.0).as_factor(a, name="start"))
+    return graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph(factors),
+        {v: NormalMessage(0.3 * i, 1.0 + i) for i, v in enumerate((a, b, c, d))},
+    )
+
+
+def make_deterministic_and_fixed():
+    plate = graph.Plate(name="obs")
+    x, y, z = (graph.Variable(name, plate) for name in "xyz")
+    data = graph.Variable("data", plate)
+    factors = [
+        graph.Factor(double, x, factor_out=y, name="double"),
+        graph.Factor(total, y, z, data, name="total"),
+        NormalMessage(np.zeros(3), np.ones(3)).as_factor(x, name="prior_x"),
+        NormalMessage(np.zeros(3), np.ones(3)).as_factor(z, name="prior_z"),
+    ]
+    dists = {
+        v: NormalMessage(np.arange(3.0) + i, np.full(3, 1.7))
+        for i, v in enumerate((x, y, z))
+    }
+    dists[data] = FixedMessage(np.arange(3.0))
+    return graph.EPMeanField.from_approx_dists(graph.FactorGraph(factors), dists)
+
+
+class Analysis(af.Analysis):
+    def __init__(self, value):
+        super().__init__(use_jax=False)
+        self.value = value
+
+    def log_likelihood_function(self, instance):
+        return -0.5 * (instance.centre - self.value) ** 2
+
+
+def make_hierarchical_model():
+    centres = [af.GaussianPrior(mean=2.0, sigma=5.0) for _ in range(3)]
+    hierarchical = graph.HierarchicalFactor(
+        af.GaussianPrior,
+        mean=af.GaussianPrior(mean=1.0, sigma=5.0),
+        sigma=af.TruncatedGaussianPrior(
+            mean=2.0, sigma=1.0, lower_limit=0.0, upper_limit=np.inf
+        ),
+    )
+    factors = []
+    for i, centre in enumerate(centres):
+        model = af.Model(af.ex.Gaussian, centre=centre, normalization=1.0, sigma=1.0)
+        factors.append(graph.AnalysisFactor(model, analysis=Analysis(float(i))))
+        hierarchical.add_drawn_variable(centre)
+    return graph.FactorGraphModel(*factors, hierarchical, include_prior_factors=True)
+
+
+def make_declarative():
+    return make_hierarchical_model().mean_field_approximation()
+
+
+GRAPHS = [make_star, make_chain, make_deterministic_and_fixed, make_declarative]
+
+
+def assert_same_message(a, b):
+    assert type(a) is type(b)
+    assert np.array_equal(a.natural_parameters(), b.natural_parameters())
+    assert np.array_equal(a.log_norm, b.log_norm)
+    assert a.id == b.id
+
+
+def assert_same_mean_field(a, b):
+    assert list(a.keys()) == list(b.keys())
+    for variable in a.keys():
+        assert_same_message(a[variable], b[variable])
+
+
+def reference_cavity(approx, factor):
+    """The cavity as it was computed: a product with every other factor."""
+    others = approx.factor_mean_field
+    factor_dist = others.pop(factor)
+    return graph.MeanField({v: 1.0 for v in factor_dist.all_variables}).prod(
+        *others.values()
+    )
+
+
+def reference_mean_field(approx):
+    return graph.MeanField({v: 1.0 for v in approx.all_variables}).prod(
+        *approx.factor_mean_field.values()
+    )
+
+
+def reference_log_evidence(approx):
+    return sum(np.sum(m.log_norm) for m in approx.factor_mean_field.values()) + sum(
+        np.sum(AbstractMessage.log_normalisation(*messages))
+        for messages in approx.variable_messages.values()
+    )
+
+
+@pytest.mark.parametrize("make", GRAPHS)
+def test_cavities_and_mean_field_match_products_over_the_graph(make):
+    approx = make()
+    for factor in approx.factor_graph.factors:
+        factor_approx = approx.factor_approximation(factor)
+        cavity = reference_cavity(approx, factor)
+
+        assert_same_mean_field(factor_approx.cavity_dist, cavity)
+        assert_same_mean_field(
+            factor_approx.model_dist,
+            approx.factor_mean_field[factor].prod(cavity, default=factor),
+        )
+    assert_same_mean_field(approx.mean_field, reference_mean_field(approx))
+    assert approx.log_evidence == reference_log_evidence(approx)
+    assert approx.tracked_log_evidence == approx.log_evidence
+
+
+def test_variable_with_a_single_factor_has_no_cavity():
+    x, y, z = graph.variables("x, y, z")
+    factor = graph.Factor(total, x, y, z)
+    approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph([factor, NormalMessage(0.0, 1.0).as_factor(x)]),
+        {v: NormalMessage(0.0, 2.0) for v in (x, y, z)},
+    )
+    cavity = approx.factor_approximation(factor).cavity_dist
+    assert set(cavity.keys()) == {x}
+
+
+def test_messages_are_found_by_equality_of_the_factor():
+    """
+    Each ``.graph`` builds new ``PriorFactor`` objects, so an index keyed by
+    ``id()`` would not find their messages.
+    """
+    model = make_hierarchical_model()
+    approx = model.mean_field_approximation()
+    rebuilt = model.graph
+    assert any(
+        a is not b for a, b in zip(rebuilt.factors, approx.factor_graph.factors)
+    )
+    for factor in rebuilt.factors:
+        assert_same_mean_field(
+            approx.factor_approximation(factor).cavity_dist,
+            reference_cavity(approx, factor),
+        )
+
+
+def updated(approx, factor, mean=0.7):
+    """The approximation after an update of one factor's messages."""
+    new_dist = graph.MeanField(
+        {
+            v: NormalMessage(mean, 0.9) if np.shape(m) == () else m
+            for v, m in approx.factor_mean_field[factor].items()
+        }
+    )
+    factor_approx = approx.factor_approximation(factor)
+    projection = graph.FactorApproximation(
+        factor, factor_approx.cavity_dist, new_dist, factor_approx.model_dist
+    )
+    return approx.project_factor_approx(projection)[0]
+
+
+def test_an_update_leaves_earlier_versions_alone():
+    approx = make_star()
+    before = {f: dict(m) for f, m in approx.factor_mean_field.items()}
+    evidence = approx.tracked_log_evidence
+
+    versions = [approx]
+    for factor in approx.factor_graph.factors:
+        versions.append(updated(versions[-1], factor))
+
+    assert approx.tracked_log_evidence == evidence == reference_log_evidence(approx)
+    assert {f: dict(m) for f, m in approx.factor_mean_field.items()} == before
+    # Out of order, so each is brought up to date from a version it is not next to.
+    for version in versions[::3] + versions[::-2]:
+        assert version.tracked_log_evidence == reference_log_evidence(version)
+        assert_same_mean_field(version.mean_field, reference_mean_field(version))
+
+
+def test_update_factor_mean_field_in_place():
+    approx = make_star()
+    factor = approx.factor_graph.factors[0]
+    evidence = approx.tracked_log_evidence
+    child = updated(approx, approx.factor_graph.factors[1])
+
+    (variable,) = approx.factor_mean_field[factor].keys()
+    approx.update_factor_mean_field(
+        factor, graph.MeanField({variable: NormalMessage(5.0, 0.1)}, log_norm=0.5)
+    )
+
+    assert approx.factor_mean_field[factor][variable].mean == 5.0
+    assert approx.tracked_log_evidence == reference_log_evidence(approx) != evidence
+    assert_same_mean_field(approx.mean_field, reference_mean_field(approx))
+    assert child.factor_mean_field[factor][variable].mean != 5.0
+
+
+def test_update_factor_mean_field_at_an_index():
+    approx = make_deterministic_and_fixed()
+    prior_x = approx.factor_graph.factors[2]
+    total_factor = approx.factor_graph.factors[1]
+    (x,) = prior_x.variables
+    (data,) = [v for v in total_factor.variables if v.name == "data"]
+    (plate,) = x.plates
+    evidence = approx.tracked_log_evidence
+    assert list(approx.fixed_values[data]) == [0.0, 1.0, 2.0]
+
+    approx.update_factor_mean_field(
+        prior_x,
+        graph.MeanField({x: NormalMessage(np.array([9.0]), np.array([0.1]))}),
+        {plate: [1]},
+    )
+    assert list(approx.factor_mean_field[prior_x][x].mean) == [0.0, 9.0, 2.0]
+    assert approx.tracked_log_evidence == reference_log_evidence(approx) != evidence
+
+    approx.update_factor_mean_field(
+        total_factor,
+        graph.MeanField({data: FixedMessage(np.array([7.0]))}),
+        {plate: [0]},
+    )
+    assert list(approx.fixed_values[data]) == [7.0, 1.0, 2.0]
+
+
+def test_a_mean_field_with_other_variables_rebuilds_the_index():
+    approx = make_star()
+    factor = next(f for f in approx.factor_graph.factors if f.name == "pop_theta_0")
+    approx.tracked_log_evidence
+    theta = next(v for v in factor.variables if v.name == "theta_0")
+
+    new = approx.project_factor_approx(
+        graph.FactorApproximation(
+            factor,
+            graph.MeanField({}),
+            graph.MeanField({theta: NormalMessage(0.0, 1.0)}),
+            graph.MeanField({}),
+        )
+    )[0]
+    assert list(new.factor_mean_field) == list(approx.factor_mean_field)
+    assert_same_mean_field(new.mean_field, reference_mean_field(new))
+    assert new.tracked_log_evidence == reference_log_evidence(new)
+
+
+def test_subset_and_merge():
+    approx = make_deterministic_and_fixed()
+    prior_x = approx.factor_graph.factors[2]
+    (x,) = prior_x.variables
+    (plate,) = x.plates
+    index = {plate: [0, 2]}
+    subset = approx[index]
+    subset_factor = subset.factor_subset_factor[prior_x]
+
+    factor_approx = subset.factor_approximation(prior_x)
+    assert_same_mean_field(
+        factor_approx.cavity_dist, reference_cavity(subset, subset_factor)
+    )
+    new_subset, _ = subset.project_mean_field(factor_approx.model_dist, factor_approx)
+    merged = approx.merge(index, new_subset)
+    assert list(merged.factor_mean_field[prior_x][x].mean) == pytest.approx(
+        [0.0, 1.0, 2.0]
+    )
+    assert merged.tracked_log_evidence == reference_log_evidence(merged)
+
+
+UPDATERS = {
+    "undamped": None,
+    "damped": lambda: af.SimplerUpdater(delta=0.5),
+    "dynamic": lambda: af.graphical.expectation_propagation.optimiser.DynamicUpdater(),
+}
+
+
+def run(approx, updater=None, max_steps=5, optimiser=None, **kwargs):
+    optimiser = graph.EPOptimiser(
+        approx.factor_graph,
+        default_optimiser=optimiser or LinkOptimiser(),
+        updater=updater,
+        paths=False,
+        ep_history=EPHistory(kl_tol=None),
+        **kwargs,
+    )
+    return optimiser, optimiser.run(approx, max_steps=max_steps)
+
+
+@pytest.mark.parametrize("updater", UPDATERS)
+@pytest.mark.parametrize("make", [make_star, make_declarative])
+def test_history_and_diagnostics_of_a_run(make, updater, tmp_path):
+    """
+    What a run records equals what the versions of the approximation give when
+    each is evaluated on its own, over the whole graph.
+    """
+    approx = make()
+    if make is make_declarative:
+        np.random.seed(0)
+        optimiser = graph.LaplaceOptimiser()
+    else:
+        optimiser = LinkOptimiser()
+    make_updater = UPDATERS[updater]
+    opt, _ = run(
+        approx, updater=make_updater and make_updater(), max_steps=3, optimiser=optimiser
+    )
+    history, diagnostics = opt.ep_history, opt.diagnostics
+
+    full = history.full_history()
+    assert len(full) == 3 * len(approx.factor_graph.factors)
+    mean_fields = [reference_mean_field(version) for _, version, _ in full]
+    evidences = [reference_log_evidence(version) for _, version, _ in full]
+    n = len(history.history)
+
+    rows = diagnostics.factor_rows
+    assert [row["log_evidence"] for row in rows] == evidences == history.evidences()
+    assert [row["kl_divergence"] for row in rows[1:]] == [
+        float(b.kl(a)) for a, b in zip(mean_fields, mean_fields[1:])
+    ]
+    between_sweeps = [b.kl(a) for a, b in zip(mean_fields, mean_fields[n:])]
+    assert history.kl_divergences() == between_sweeps
+    # An update in place would alias the versions and give zero from sweep 2 on.
+    assert max(between_sweeps[:n]) > 0
+    assert len(set(map(float, evidences))) > n
+
+    for _, factor_history in history.items():
+        updates = [reference_mean_field(version) for version in factor_history.updates]
+        expected = updates[-1].kl(updates[-2]) if len(updates) > 1 else float("inf")
+        assert factor_history.kl_divergence() == expected
+
+    expected_rows = [
+        {
+            "step": step,
+            "factor": factor.name,
+            "variable": variable.name,
+            "mean": float(message.mean),
+            "std": float(np.sqrt(message.variance)),
+        }
+        for step, ((factor, _, _), mean_field) in enumerate(zip(full, mean_fields))
+        for variable, message in mean_field.items()
+    ]
+    assert diagnostics.variable_rows == expected_rows
+    diagnostics.write(tmp_path)
+    with open(tmp_path / "mean_field_history.csv", newline="") as f:
+        assert list(csv.DictReader(f)) == [
+            {k: str(v) for k, v in row.items()} for row in expected_rows
+        ]
+
+
+def test_a_run_does_not_change_the_approximation_it_starts_from():
+    approx = make_star()
+    before = reference_mean_field(approx)
+    run(approx, max_steps=2)
+    assert_same_mean_field(reference_mean_field(approx), before)
+
+
+def test_collapse_check_reads_changes_as_it_read_rows():
+    opt, _ = run(make_star(), max_steps=4)
+    diagnostics = opt.diagnostics
+    n_all = sum(map(len, diagnostics.variable_history.values()))
+    n_changes = sum(map(len, diagnostics.variable_updates.values()))
+    assert n_changes < n_all / 3
+
+    kwargs = dict(std_floor=0.3, monotone_steps=2, shrink_factor=0.9)
+    from_changes = graph.check_sigma_collapse(diagnostics, **kwargs)
+    diagnostics.variable_rows = diagnostics.variable_rows
+    assert from_changes == graph.check_sigma_collapse(diagnostics, **kwargs)
+    assert from_changes
+
+
+def test_versions_survive_pickle_and_copy():
+    opt, result = run(make_star(), max_steps=2)
+    for other in (pickle.loads(pickle.dumps(result)), result.copy(), copy.copy(result)):
+        assert other.log_evidence == result.log_evidence
+        assert other.tracked_log_evidence == result.log_evidence
+    history = pickle.loads(pickle.dumps(opt.ep_history))
+    assert history.kl_divergences() == opt.ep_history.kl_divergences()
+
+
+@pytest.mark.parametrize("make_n", [50, 200])
+def test_an_update_multiplies_only_the_messages_it_touches(make_n, monkeypatch):
+    """
+    One sweep over the likelihood of every leaf costs the same per update at any
+    number of leaves. Counted, not timed.
+    """
+    approx = make_star(make_n)
+    leaves = approx.factor_graph.factors[:make_n]
+    counts = {"product": 0}
+    multiply = AbstractMessage.__mul__
+
+    def counting(self, other):
+        counts["product"] += 1
+        return multiply(self, other)
+
+    monkeypatch.setattr(AbstractMessage, "__mul__", counting)
+    diagnostics, history = graph.EPDiagnostics(), EPHistory()
+    diagnostics.snapshot(leaves[0], approx, graph.Status())
+    counts["product"] = 0
+    for sweep in range(2):
+        for factor in leaves:
+            approx = updated(approx, factor, mean=sweep)
+            diagnostics.snapshot(factor, approx, graph.Status())
+            history(factor, approx, graph.Status())
+    assert counts["product"] / (2 * make_n) < 10
+
+
+@pytest.mark.parametrize("n", [1, 31, 32, 33, 1024, 1025, 40000])
+def test_persistent_vector(n):
+    vector = PersistentVector(range(n))
+    assert len(vector) == n and list(vector) == list(range(n))
+    indices = sorted({0, n // 2, n - 1})
+    new = vector
+    for i in indices:
+        new = new.set(i, -1)
+    assert [new[i] for i in indices] == [-1] * len(indices)
+    assert [vector[i] for i in indices] == indices
+    assert list(new.diff(vector)) == indices
+    assert list(vector.diff(vector)) == []
+
+
+def test_versions_share_their_messages():
+    """
+    A history keeps every version, so what one holds of its own may not grow with
+    the graph. A copy of the dictionary alone is 100 kB for 2001 factors.
+    """
+    import tracemalloc
+
+    x = [graph.Variable(f"x_{i}") for i in range(2000)]
+    factors = [NormalMessage(0.0, 1.0).as_factor(v, name=v.name) for v in x]
+    approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph(factors), {v: NormalMessage(0.0, 2.0) for v in x}
+    )
+    approx.tracked_log_evidence
+    new_dists = [graph.MeanField({v: NormalMessage(1.0, 1.0)}) for v in x[:100]]
+    history = EPHistory(kl_tol=None)
+    projections = [
+        graph.FactorApproximation(f, graph.MeanField({}), new, graph.MeanField({}))
+        for f, new in zip(factors, new_dists)
+    ]
+    tracemalloc.start()
+    try:
+        for projection in projections:
+            approx, _ = approx.project_factor_approx(projection)
+            approx.tracked_log_evidence
+            history(projection.factor, approx, graph.Status())
+        size, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert size / len(projections) < 10_000
