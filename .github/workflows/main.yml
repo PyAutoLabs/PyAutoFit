@@ -17,7 +17,7 @@ concurrency:
 # gating: the `unittest` job is the required status check on this repo.
 jobs:
   unittest:
-    uses: PyAutoLabs/PyAutoHeart/.github/workflows/lib-tests.yml@main
+    uses: PyAutoLabs/PyAutoHeart/.github/workflows/lib-tests.yml@claude/charming-brahmagupta-sqfv8o
     with:
       package: autofit
     secrets: inherit
