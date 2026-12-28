@@ -22,8 +22,8 @@ tilted density, such as the elements of an array, with a lattice for each.
 `LatticeProjection` does so for up to ``MAX_SIZE`` others, with one over them all. If that
 takes too many points, `ScaleLattice` has another lattice for the other parameters at each
 value of one Gamma or Beta variable. The others are then resolved where that variable is a
-scale and their widths go to zero with it (a funnel). For any other factor the projection has the mode and curvature (`UnconstrainedMessage.matched`),
-and a warning is logged.
+scale and their widths go to zero with it (a funnel). For any other factor the projection
+has the mode and curvature (`UnconstrainedMessage.matched`), and a warning is logged.
 """
 import itertools
 import math
@@ -67,6 +67,8 @@ LAST_TOL = (0.05, 0.1, 0.05)
 #: for the other variables at each point of a `ScaleLattice`.
 N_SEEDS = 32
 N_INNER_SEEDS = 8
+#: The most peaks of one lattice that are looked for at the next value of the scale.
+MAX_PEAKS = 8
 #: A lattice shows the density at a seed if that at a corner of the cell around it is at
 #: most this much lower (nats).
 SEED_TOL = 1.0
@@ -74,7 +76,8 @@ SEED_TOL = 1.0
 #: Parameters are independent when their correlations given the others are below the
 #: first, and the density away from the mode is the product of the changes along each axis
 #: to within the second (nats), at this many points at each of these distances (std), and
-#: at points over the cavity: N_SEEDS, times their number up to MAX_SIZE of them.
+#: at points over the cavity: N_SEEDS, times their number up to MAX_SIZE of them. A change
+#: of more than DROP nats, and one more for each parameter, is negligible.
 MAX_CORRELATION = 0.02
 SEPARATE_TOL = 0.02
 SEPARATE_POINTS = 24
@@ -271,6 +274,23 @@ class Lattice:
                 if np.all(np.less(difference, TOL)) and self._shows_seeds():
                     return moments
 
+    def peaks(self) -> np.ndarray:
+        """
+        The highest points of the lattice that are higher than all their neighbours.
+        """
+        floor = self._floor
+        peaks = [
+            key
+            for key, value in self.values.items()
+            if value > floor
+            and all(
+                value >= self.values.get(tuple(map(sum, zip(key, n))), -math.inf)
+                for n in self._neighbours
+            )
+        ]
+        peaks = sorted(peaks, key=self.values.get, reverse=True)[:MAX_PEAKS]
+        return self._nodes(peaks)
+
     def _moments_or_none(self) -> Optional[_Moments]:
         try:
             return self._moments()
@@ -301,7 +321,9 @@ class ScaleLattice(Lattice):
     A lattice over one parameter, with a lattice over the others at each of its points.
 
     The axes of the inner lattices follow the density: they are those of its curvature in
-    the other parameters at that point.
+    the other parameters at that point. A peak of one inner lattice is looked for at the
+    outer points next to it too, since a peak that is easy to find where the density is
+    wide can be missed where it is narrow.
     """
 
     # The values at its seeds are those of a Gaussian, not of a lattice
@@ -336,7 +358,9 @@ class ScaleLattice(Lattice):
                 np.linalg.cholesky(np.linalg.inv(precision)),
             )
         ]
+        # At each outer value: the nodes and weights of the lattice, and its peaks
         self._inner: Dict[float, Tuple[np.ndarray, np.ndarray]] = {}
+        self._peaks: Dict[float, np.ndarray] = {}
         self._n_inner = 0
         super().__init__(
             self._log_marginal,
@@ -347,6 +371,9 @@ class ScaleLattice(Lattice):
 
     def _inner_density(self, outer: float):
         def log_density(points):
+            self._n_inner += len(points)
+            if self._n_inner > MAX_POINTS:
+                raise _Unreliable(f"a lattice takes more than {MAX_POINTS} points")
             return self.full_log_density(
                 np.insert(points, self.index, outer, axis=1)
             )
@@ -407,29 +434,79 @@ class ScaleLattice(Lattice):
         )
 
     def _log_marginal(self, points: np.ndarray) -> np.ndarray:
-        values = []
-        for (outer,) in points:
-            log_density = self._inner_density(outer)
-            mode, chol = self._nearest_mode(outer)
-            # In whitened coordinates, as the covariance can be singular to rounding
-            lattice = Lattice(
-                lambda z: log_density(mode + z @ chol.T),
-                np.zeros(len(mode)),
-                np.eye(len(mode)),
-                np.linalg.solve(chol, (self.inner_seeds - mode).T).T,
-                max_points=MAX_POINTS - self._n_inner,
-                drop=INNER_DROP,
+        return np.array([self._sum_others(outer) for (outer,) in points])
+
+    def _sum_others(self, outer: float, peaks=()) -> float:
+        """
+        The log of the density at ``outer`` summed over the other parameters, on a lattice
+        that also starts from ``peaks``.
+        """
+        log_density = self._inner_density(outer)
+        mode, chol = self._nearest_mode(outer)
+        # In whitened coordinates, as the covariance can be singular to rounding
+        lattice = Lattice(
+            lambda z: log_density(mode + z @ chol.T),
+            np.zeros(len(mode)),
+            np.eye(len(mode)),
+            np.linalg.solve(chol, (np.array([*self.inner_seeds, *peaks]) - mode).T).T,
+            max_points=MAX_POINTS,
+            drop=INNER_DROP,
+        )
+        moments = lattice.moments(lambda nodes: nodes)
+        log_volume = np.sum(np.log(np.diag(chol)))
+        self._modes.append((outer, mode, chol))
+        self._inner[outer] = (
+            mode + moments.nodes @ chol.T,
+            moments.log_weights + log_volume,
+        )
+        self._peaks[outer] = mode + lattice.peaks() @ chol.T
+        return moments.log_norm + log_volume
+
+    def _missed_peaks(self, outer: float, beside: float) -> list:
+        """
+        The peaks at the outer value ``beside`` that the lattice at ``outer`` has not found.
+        """
+        _, _, chol = min(self._modes, key=lambda m: abs(m[0] - outer))
+        _, _, chol_beside = min(self._modes, key=lambda m: abs(m[0] - beside))
+        log_density = self._inner_density(outer)
+        known, missed = list(self._peaks[outer]), []
+
+        def is_known(peak):
+            return any(
+                np.max(np.abs(np.linalg.solve(chol, peak - other))) < 3 for other in known
             )
-            moments = lattice.moments(lambda nodes: nodes)
-            log_volume = np.sum(np.log(np.diag(chol)))
-            self._n_inner += len(lattice.values)
-            self._modes.append((outer, mode, chol))
-            self._inner[outer] = (
-                mode + moments.nodes @ chol.T,
-                moments.log_weights + log_volume,
-            )
-            values.append(moments.log_norm + log_volume)
-        return np.array(values)
+
+        for peak in self._peaks[beside]:
+            if is_known(peak):
+                continue
+            peak, _ = self._inner_mode(log_density, peak, chol_beside)
+            if is_known(peak):
+                continue
+            (value, *others) = log_density(np.array([peak, *self._peaks[outer]]))
+            if value > max(others) - INNER_DROP:
+                known.append(peak)
+                missed.append(peak)
+        return missed
+
+    def _grow(self, starts):
+        """
+        Then look for the peaks of each point at the next one, upwards and downwards, until
+        none is missed.
+        """
+        super()._grow(starts)
+        while True:
+            found = False
+            keys = sorted(self.values)
+            for order in (keys, keys[::-1]):
+                outers = self._nodes(order)[:, 0]
+                for key, outer, beside in zip(order[1:], outers[1:], outers):
+                    missed = self._missed_peaks(outer, beside)
+                    if missed:
+                        found = True
+                        self.values[key] = self._sum_others(outer, missed)
+            if not found:
+                return
+            super()._grow(self.values)
 
     def _moments(self) -> _Moments:
         log_step = math.log(self.chol[0, 0] * self.step)
@@ -493,7 +570,7 @@ class LatticeProjection(GaussHermiteProjection):
                 self._log_tilted, self.mode, chol, seeds, max_points=FIRST_POINTS
             )
             return lattice.moments(self._to_physical)
-        except _Unreliable:
+        except (_Unreliable, np.linalg.LinAlgError):
             if len(self.mode) == 1:
                 raise
 
@@ -510,7 +587,7 @@ class LatticeProjection(GaussHermiteProjection):
                     scale_seeds,
                     self._cavity_scale()[1][index],
                 ).moments(self._to_physical)
-            except _Unreliable as e:
+            except (_Unreliable, np.linalg.LinAlgError) as e:
                 reason = e
 
         if lattice is None:
@@ -540,6 +617,8 @@ class SeparateProjection(LatticeProjection):
             raise _Unreliable(f"its parameters are correlated ({largest:.2g})")
 
         signs = np.random.default_rng(0).choice([-1.0, 1.0], size=(SEPARATE_POINTS, d))
+        # All in one direction, which shows a dependence on their sum best
+        signs = np.concatenate([np.ones((1, d)), -np.ones((1, d)), signs])
         for distance in SEPARATE_DISTANCES:
             alone = {
                 sign: self._log_tilted(self.mode + sign * distance * np.diag(std)) - peak
@@ -547,19 +626,23 @@ class SeparateProjection(LatticeProjection):
             }
             together = self._log_tilted(self.mode + distance * signs * std) - peak
             expected = np.where(signs > 0, alone[1.0], alone[-1.0]).sum(axis=1)
-            self._check_same(together, expected)
+            self._check_same(together, expected, d)
 
         self._check_same(
-            self._log_tilted(self.seeds) - peak, (self.seed_values - peak).sum(axis=1)
+            self._log_tilted(self.seeds) - peak,
+            (self.seed_values - peak).sum(axis=1),
+            d,
         )
         return peak
 
     @staticmethod
-    def _check_same(change, expected):
+    def _check_same(change, expected, d):
         """
         Raise if two changes from the peak differ, other than where both are negligible.
+        ``d`` parameters that are all a std from the mode lower the log density by some
+        d / 2, and that is where most of the distribution is.
         """
-        matters = np.maximum(change, expected) > -DROP
+        matters = np.maximum(change, expected) > -DROP - d
         if not np.all(np.abs(change - expected)[matters] < SEPARATE_TOL):
             raise _Unreliable("its parameters are not independent")
 

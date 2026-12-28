@@ -219,9 +219,10 @@ tilted distribution is then *fitted* by the factor's optimiser:
   - up to 3 others: one lattice over them all, or, if that takes too many
     points, one over a Gamma or Beta variable with another over the rest at each
     of its values. This resolves a scale whose fit has mass towards zero, where
-    the widths of the others go to zero with it. It takes about 500 to 5000
-    calls for two parameters and 4000 to 20000 for three, and at most some
-    45000.
+    the widths of the others go to zero with it, also if they have several
+    peaks. It takes about 500 to 10000 calls for two parameters and 4000 to
+    20000 for three. A sum that does not converge can take some 25000, and
+    20000 more for each Gamma or Beta variable, before the update falls back.
 
   For any other factor, or if the sum does not converge, the projection is the
   message whose own density of u has the mode and curvature of p̂: `α = 1/s²`,

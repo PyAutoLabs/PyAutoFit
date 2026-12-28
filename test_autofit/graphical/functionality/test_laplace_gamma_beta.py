@@ -248,6 +248,54 @@ def test__scale_of_two_other_variables():
     assert projection.log_norm == pytest.approx(log_norm, abs=0.01)
 
 
+@pytest.mark.parametrize("width", [0.05, 0.3])
+def test__scale_of_a_variable_with_two_peaks(width):
+    """
+    The sign of ``m`` is not determined. The second peak is easy to find where the scale is
+    wide, and has to be followed to where it is narrow.
+    """
+    projection, status = project(
+        lambda s, m: stats.norm.logpdf(1.0, m**2, width * s + 1e-3),
+        {x: GammaMessage(1.0, 1.0), y: NormalMessage(0.0, 1.0)},
+    )
+    u, m = np.linspace(-14.0, 4.0, 1201)[:, None], np.linspace(0.0, 6.0, 40001)
+    s = np.exp(u)
+    # Half of the plane, as the density is even in `m`
+    weights = 2 * np.exp(
+        stats.norm.logpdf(1.0, m**2, width * s + 1e-3) + stats.norm.logpdf(m) - s + u
+    )
+    total = weights.sum()
+    mean = (weights * s).sum() / total
+    variance = (weights * (s - mean) ** 2).sum() / total
+
+    assert "kept" not in status.messages[-1]
+    assert projection[x].mean == pytest.approx(mean, rel=1e-3)
+    assert projection[x].variance == pytest.approx(variance, rel=1e-3)
+    assert projection[y].mean == pytest.approx(0.0, abs=1e-3)
+    assert projection[y].variance == pytest.approx(
+        (weights * m**2).sum() / total, rel=1e-3
+    )
+
+
+@pytest.mark.parametrize("n", [40, 65])
+@pytest.mark.parametrize(
+    "function",
+    [
+        lambda z: -0.5 * np.sum((np.diff(np.log(z)) / 0.05) ** 2),
+        lambda z: stats.norm.logpdf(4.05, np.mean(z), 0.03),
+    ],
+)
+def test__a_large_array_that_is_not_independent(n, function):
+    """
+    With this many elements a std in each of them takes the density far below its peak.
+    """
+    z = g.Variable("z", g.Plate())
+    _, status = project(
+        function, {z: GammaMessage(np.full(n, 400.0), np.full(n, 100.0))}
+    )
+    assert "Laplace projection kept" in status.messages[-1]
+
+
 def test__more_elements_than_the_hessian_takes():
     n = 70
     dist = MeanField({x: GammaMessage(np.full(n, 2.0), np.full(n, 0.5))})
