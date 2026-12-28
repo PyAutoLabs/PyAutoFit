@@ -183,18 +183,38 @@ def test__two_parameters(cavity, function):
     assert_moments(projection, cavity, exact(function, cavity, 1501), tol=5e-3)
 
 
-@pytest.mark.parametrize("sigma", [0.1, 0.5])
-def test__skewed_and_coupled(sigma):
-    """
-    Too skewed and curved for the Gauss-Hermite rule: a nested quadrature is taken.
-    """
-    cavity = {x: GammaMessage(1.0, 1.0), y: NormalMessage(1.0, 1.0)}
-
-    def function(x, y):
-        return stats.norm.logpdf(3.0, x + y, sigma)
-
+@pytest.mark.parametrize(
+    "cavity, function",
+    [
+        # Along a curve, as x + y is known well
+        (
+            {x: GammaMessage(1.0, 1.0), y: NormalMessage(1.0, 1.0)},
+            lambda x, y: stats.norm.logpdf(3.0, x + y, 0.1),
+        ),
+        # A Poisson count of zero, whose y is far from a Gaussian given x
+        (
+            {x: GammaMessage(1.0, 1.0), y: NormalMessage(0.0, 2.0)},
+            lambda x, y: -x * np.exp(y),
+        ),
+        # Zero density at some points, which has no part in the curvature at the mode
+        (
+            {x: GammaMessage(2.0, 0.3), y: GammaMessage(2.0, 1.0)},
+            lambda x, y: np.where(x > y, 0.0, -np.inf),
+        ),
+        # Two peaks
+        (
+            {x: GammaMessage(3.0, 1.0), y: GammaMessage(3.0, 1.0)},
+            lambda x, y: np.logaddexp(
+                -50 * ((x - 2) ** 2 + (y - 4) ** 2), -50 * ((x - 4) ** 2 + (y - 2) ** 2)
+            ),
+        ),
+    ],
+    ids=["curved", "count of zero", "order", "two peaks"],
+)
+def test__two_parameters_far_from_a_gaussian(cavity, function):
     projection, status = project(function, cavity)
-    assert_moments(projection, cavity, exact(function, cavity, 3001), tol=0.02)
+    assert status.success
+    assert_moments(projection, cavity, exact(function, cavity, 4001), tol=0.02)
 
 
 @pytest.mark.parametrize(
@@ -462,6 +482,5 @@ def test__from_mode_takes_a_mean_and_a_variance(message):
 
 def test__number_of_nodes():
     assert af.LaplaceOptimiser(n_gauss_hermite=0).n_gauss_hermite == 0
-    assert af.LaplaceOptimiser(gauss_hermite_max_size=2).gauss_hermite_max_size == 2
     with pytest.raises(ValueError, match="0 or at least 6"):
         af.LaplaceOptimiser(n_gauss_hermite=3)

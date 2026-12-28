@@ -7,7 +7,13 @@ import numpy as np
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.optimiser import AbstractFactorOptimiser
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.graphical.laplace import gauss_hermite, moments, newton, unconstrained
+from autofit.graphical.laplace import (
+    gauss_hermite,
+    lattice,
+    moments,
+    newton,
+    unconstrained,
+)
 from autofit.graphical.laplace.gradient_check import lost_gradient_variable
 from autofit.graphical.mean_field import MeanField, FactorApproximation
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
@@ -79,20 +85,18 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
     A factor on variables with a `GammaMessage` or `BetaMessage` is fitted in their
     log or logit (`laplace.unconstrained`), and the projection has the mean and variance
-    of the tilted distribution. These need a quadrature, so one is on for such a factor
-    unless ``n_gauss_hermite=0`` (`laplace.gauss_hermite` has the choices, in order): a
-    fine grid for each parameter if there is one or they are independent, the Gauss–Hermite
-    rule with 11 nodes for two or three, or a nested quadrature over one or two of these
-    variables. Where none applies, the projection is the message with the mode and
-    curvature of the tilted density in that coordinate, and a warning is logged once for
-    each factor.
+    of the tilted distribution, summed over a lattice (`laplace.lattice`) unless
+    ``n_gauss_hermite=0``. That applies to a factor of up to three free parameters, or of
+    any number (up to ``hessian_max_size``) that are independent. For any other, the
+    projection is the message with the mode and curvature of the tilted density in that
+    coordinate, and a warning is logged once for each factor.
     """
 
     # Gauss-Hermite refinement of the mode path (`laplace.gauss_hermite`): nodes per
-    # free parameter, 0 for the plain Laplace projection, or None for the default: plain,
-    # except for a factor on Gamma or Beta variables. Set on an instance only when it is
-    # given: an `Identifier` reads the instance's settings, and the output folders of
-    # existing fits must keep their names.
+    # free parameter, or None or 0 for the plain Laplace projection. With 0 a factor on
+    # Gamma or Beta variables has it too. Set on an instance only when it is given: an
+    # `Identifier` reads the instance's settings, and the output folders of existing fits
+    # must keep their names.
     n_gauss_hermite: Optional[int] = None
     gauss_hermite_max_size: int = 3
 
@@ -186,7 +190,6 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
         if n_gauss_hermite is not None:
             self.n_gauss_hermite = n_gauss_hermite
-        if n_gauss_hermite is not None or gauss_hermite_max_size != 3:
             self.gauss_hermite_max_size = gauss_hermite_max_size
 
         # What has been warned about already (`warn_once`)
@@ -474,39 +477,29 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             )
 
         projection = mean_field.from_opt_state(next_state)
-        n_nodes = self._gauss_hermite_nodes(factor_approx, n_params)
-        if n_nodes:
-            full_hessian = (
-                next_state.hessian
-                if isinstance(next_state.hessian, VariableFullOperator)
-                else None
-            )
+        if isinstance(factor_approx, unconstrained.UnconstrainedApproximation):
+            if self.n_gauss_hermite != 0 and isinstance(
+                next_state.hessian, VariableFullOperator
+            ):
+                return lattice.integrate_projection(
+                    self,
+                    factor_approx,
+                    mean_field,
+                    projection,
+                    next_state.parameters,
+                    next_state.hessian,
+                    status,
+                )
+        elif self.n_gauss_hermite:
             return gauss_hermite.refine_projection(
                 self,
                 factor_approx,
                 mean_field,
                 projection,
                 next_state.parameters,
-                full_hessian,
                 status,
-                n_nodes,
             )
         return projection, status
-
-    def _gauss_hermite_nodes(
-        self, factor_approx: FactorApprox, n_params: int
-    ) -> int:
-        """
-        The nodes per parameter for the Gauss-Hermite refinement of a factor, or 0 when it
-        is not to be refined.
-        """
-        if self.n_gauss_hermite is not None:
-            return self.n_gauss_hermite
-        if self.hessian != "fd" or not isinstance(
-            factor_approx, unconstrained.UnconstrainedApproximation
-        ):
-            return 0
-        return 15 if n_params == 1 else 11
 
     def warn_once(self, subject: str, factor, message: str):
         """

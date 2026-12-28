@@ -203,29 +203,27 @@ tilted distribution is then *fitted* by the factor's optimiser:
   `u = logit x`, as the density `p̂(x(u)) |dx/du|`. In x the density can have its
   mode on a limit, and elsewhere its mode and curvature are not its mean and
   variance. The projection is the message with the mean and variance of x under
-  p̂ (`from_mode`, which takes these two). They come from a quadrature in u,
-  which such a factor uses without `n_gauss_hermite` being set. The first of
-  these that passes its checks is taken (`laplace/gauss_hermite.py`):
+  p̂ (`from_mode`, which takes these two), summed over a lattice in u
+  (`laplace/lattice.py`). Its axes are those of the Laplace fit, it grows from
+  the mode to where p̂ is `e⁻¹⁶` of its peak, and its step is halved until the
+  moments agree with those of twice the step (0.01 std, 2 %). It also starts
+  from 32 points per parameter over the cavity, so it finds other peaks unless
+  they are far narrower than the cavity. It is used without `n_gauss_hermite`
+  being set, and turned off by `n_gauss_hermite=0`, for
 
-  1. One parameter: the fine grid of the line check above, summed in place of
-     the rule. 200 to 500 factor calls per update.
-  2. Parameters that are independent under p̂, such as the elements of an
-     array: such a grid for each, however many there are. 150 to 200 calls per
-     parameter.
-  3. Up to `gauss_hermite_max_size` (3) parameters: the Gauss–Hermite rule with
-     11 nodes. 700 to 1000 calls for two parameters, about 4000 for three.
-  4. One or two scalar Gamma or Beta variables coupled to each other or to
-     other variables, up to `moment_max_size` (4) parameters: the nested
-     quadrature of Eq. (6a) over the Gamma and Beta variables, with a Laplace
-     fit of the others at each node. 3000 calls or more.
+  - any number of parameters, up to `hessian_max_size`, that are independent
+    under p̂, such as the elements of an array: a lattice for each, with about 40
+    to 250 factor calls per parameter, more for shapes well below 0.5;
+  - up to 3 others: one lattice over them all, with about 400 to 4000 calls for
+    two and 4000 for three. An edge or a very narrow ridge can take up to 20000.
 
-  If none does, or with `n_gauss_hermite=0`, the projection is the message
-  whose own density of u has the mode and curvature of p̂: `α = 1/s²`,
+  For any other factor, or if the sum does not converge, the projection is the
+  message whose own density of u has the mode and curvature of p̂: `α = 1/s²`,
   `β = α e^{−m}` for a mode `m` and inverse curvature `s²` in `log x`. That is
   exact if p̂ is itself a Gamma (Beta) density, and otherwise can be off by a
   sizeable part of a std: a warning is logged once per factor. On 45
-  one-parameter test densities with shapes from 0.5 to 20 the grid is within
-  0.001 std of the mean and 0.1 % of the variance; the mode and curvature in u
+  one-parameter test densities with shapes from 0.5 to 20 the lattice is within
+  1e-5 std of the mean and 1e-5 of the variance; the mode and curvature in u
   are off by up to 0.56 std and 84 %, 0.08 std and 2 % in the median. If the
   search in u fails, it is repeated once from the best point of a scan along each
   parameter. Matching the mean and variance is not quite Eq. (8), which for

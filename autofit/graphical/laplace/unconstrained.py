@@ -12,14 +12,13 @@ closer to a Gaussian.
 the messages. `LaplaceOptimiser` fits the two as it fits any other factor. The projection
 that comes out is a `GammaMessage` or `BetaMessage` again, in one of two ways:
 
-- **Weighted nodes** (`laplace.gauss_hermite`, `laplace.moments`): the message with the
-  mean and variance of x under the nodes. By default the Laplace fit of such a factor is
-  refined by the quadratures of `laplace.gauss_hermite`, unlike that of a factor of Normal
-  variables.
-- **A mode and curvature in u**, where the refinement does not apply or is not reliable:
+- **Weighted nodes** (`laplace.lattice`, or `laplace.moments`): the message with the mean
+  and variance of x under the nodes.
+- **A mode and curvature in u**, where the sum over the nodes does not apply or converge:
   the message whose own density of u has that mode and curvature. This is exact when the
   tilted density is a Gamma or Beta density itself, whatever its skewness.
 """
+import logging
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -34,6 +33,7 @@ from autofit.messages.beta import BetaMessage
 from autofit.messages.gamma import GammaMessage
 from autofit.messages.normal import NormalMessage
 
+logger = logging.getLogger(__name__)
 
 #: `_scanned_start` looks at this many points on each side of the start, over this many
 #: widths of the message, and goes through the parameters at most this often.
@@ -65,6 +65,13 @@ class UnconstrainedMessage(NormalMessage):
     @staticmethod
     def log_det(u) -> Tuple[np.ndarray, np.ndarray]:
         """``log |dx/du|`` and its derivative with respect to u."""
+
+    @staticmethod
+    def log_density(u, message) -> np.ndarray:
+        """
+        The log density of u under a message of ``family``. Unlike that of x, it keeps
+        its digits where x rounds to a limit.
+        """
 
     @staticmethod
     def mode_and_variance(message) -> Tuple[np.ndarray, np.ndarray]:
@@ -140,6 +147,10 @@ class LogMessage(UnconstrainedMessage):
         return u, np.ones_like(u)
 
     @staticmethod
+    def log_density(u, message):
+        return message.alpha * u - message.beta * np.exp(u) - message.log_partition()
+
+    @staticmethod
     def mode_and_variance(message):
         # Arrays, as Python floats raise on a division by zero
         alpha, beta = np.asarray(message.alpha), np.asarray(message.beta)
@@ -177,6 +188,14 @@ class LogitMessage(UnconstrainedMessage):
     @staticmethod
     def log_det(u):
         return -np.logaddexp(0.0, -u) - np.logaddexp(0.0, u), -np.tanh(u / 2)
+
+    @staticmethod
+    def log_density(u, message):
+        return (
+            -message.alpha * np.logaddexp(0.0, -u)
+            - message.beta * np.logaddexp(0.0, u)
+            - message.log_partition()
+        )
 
     @staticmethod
     def mode_and_variance(message):
@@ -248,7 +267,21 @@ class UnconstrainedApproximation:
         return total, gradient
 
     def __call__(self, values: Dict[Variable, np.ndarray]):
-        return self.physical(self.to_physical(values)) + self._log_det(values)[0]
+        physical = self.physical
+        physical_values = {**self.fixed_values, **self.to_physical(values)}
+        factor_value = self.factor(physical_values)
+        total = np.sum(factor_value)
+        physical_values.update(factor_value.deterministic_values)
+        for v, message in physical.cavity_dist.items():
+            coordinate = self.messages.get(v)
+            if coordinate is not None and isinstance(message, coordinate.family):
+                total = total + np.sum(coordinate.log_density(values[v], message))
+            else:
+                total = total + np.sum(message.logpdf(physical_values[v]))
+        for v, coordinate in self.messages.items():
+            if not isinstance(physical.cavity_dist.get(v), coordinate.family):
+                total = total + np.sum(coordinate.log_det(values[v])[0])
+        return total
 
     def func_gradient(self, values: Dict[Variable, np.ndarray]):
         """
@@ -356,9 +389,13 @@ def optimise_approx(
         start = _scanned_start(approx, unconstrained)
         if start is not None:
             rescaled, params = start
-            projection, retried = optimiser.optimise_unconstrained(
-                approx, rescaled, params, **kwargs
-            )
+            try:
+                projection, retried = optimiser.optimise_unconstrained(
+                    approx, rescaled, params, **kwargs
+                )
+            except Exception as e:
+                logger.debug("The second search failed: %s: %s", type(e).__name__, e)
+                return mean_field, status
             if projection is not rescaled:
                 return _matched(projection), retried
         # Not fitted. The caller recognises the mean field it passed as no update.
@@ -388,8 +425,12 @@ def _scanned_start(
     def value_at(v, index, value):
         shifted = x[v].copy()
         shifted[index] = value
-        with np.errstate(all="ignore"):
-            density = float(np.sum(approx({**approx.fixed_values, **x, v: shifted})))
+        try:
+            with np.errstate(all="ignore"):
+                density = float(np.sum(approx({**x, v: shifted})))
+        except Exception:
+            # The factor may not be defined so far out
+            return -np.inf
         return density if np.isfinite(density) else -np.inf
 
     best = -np.inf
