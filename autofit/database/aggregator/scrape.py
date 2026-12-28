@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path, PurePath
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 
 from .. import model as m
 from ..sqlalchemy_ import sa
@@ -48,11 +48,66 @@ class Scraper:
         """
         Recursively scrape fits from the directory and
         add them to the session
+
+        Raises
+        ------
+        AggregatorException
+            If an output would be added to the row of another fit. Nothing is added.
         """
+        self._check_identities()
         for fit in self._fits():
             self.session.add(fit)
         for grid_search in self._grid_searches():
             self.session.add(grid_search)
+
+    def _check_identities(self):
+        """
+        Raise an ``AggregatorException`` if an output would be added to the row of another
+        fit, which is in the database or in the same directory.
+
+        All outputs are checked before the first is added, so that the database is not left
+        with some of them.
+        """
+        child_ids = {
+            f"{item.id}_{i}"
+            for item in self.aggregator
+            for i, _ in enumerate(item.children)
+        }
+
+        rows = {}
+        for item in self.aggregator:
+            row = rows.get(item.id) or self._row_of(item)
+
+            if item.id in child_ids:
+                # Only a custom identifier can be that of a child analysis.
+                _check_custom_identity(_Row(), item)
+            if row is not None:
+                if item.custom_identifier is not None:
+                    _check_custom_identity(row, item)
+                else:
+                    _check_name(row, item)
+
+            # What is known is kept if the search of an output cannot be loaded.
+            if item.name is not None and (row is None or row.path_prefix is None):
+                row = _Row(
+                    name=item.name,
+                    unique_tag=item.unique_tag,
+                    path_prefix=_path_prefix_of(item),
+                    directory=item.directory,
+                )
+            rows[item.id] = row or _Row(directory=item.directory)
+
+    def _row_of(self, item: SearchOutput) -> Optional["_Row"]:
+        """
+        What the row of the database with the identifier of an output records of its fit,
+        or ``None`` if there is no row. The files of the row are not loaded.
+        """
+        columns = (
+            self.session.query(m.Fit.name, m.Fit.unique_tag, m.Fit.path_prefix)
+            .filter(m.Fit.id == item.id)
+            .one_or_none()
+        )
+        return None if columns is None else _Row(*columns)
 
     def _fits(self):
         """
@@ -74,11 +129,17 @@ class Scraper:
                 f"{item.id} "
             )
 
-            custom = item.custom_identifier is not None
             try:
                 fit = self._retrieve_model_fit(item)
-                if custom:
-                    _check_custom_identity(fit, item)
+                if (
+                    fit.path_prefix is None
+                    and fit.name is not None
+                    and item.name is not None
+                    and fit.max_log_likelihood == item.max_log_likelihood
+                ):
+                    # Added before the path prefix was recorded. The log likelihood is not
+                    # the same if it was the output of another fit.
+                    fit.path_prefix = _path_prefix_of(item)
                 logger.warning(f"Fit already existed with identifier {item.id}")
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
@@ -91,11 +152,9 @@ class Scraper:
                     info=item.info,
                     max_log_likelihood=item.max_log_likelihood,
                     parent_id=item.parent_identifier,
+                    # Tells apart another fit with this identifier (``_check_identities``).
+                    path_prefix=_path_prefix_of(item),
                 )
-                if custom:
-                    # Recorded so a later output reusing this custom identifier can be
-                    # told apart (``_check_custom_identity``).
-                    fit.path_prefix = _path_prefix_of(item)
 
             _add_files_fit(fit, item)
             for i, child_analysis in enumerate(item.children):
@@ -154,12 +213,81 @@ class Scraper:
         return self.session.query(m.Fit).filter(m.Fit.id == item.id).one()
 
 
+class _Row(NamedTuple):
+    """
+    What the row of a fit records of it. ``None`` is not recorded, and the ``directory`` is
+    only known for an output which is added now.
+    """
+
+    name: Optional[str] = None
+    unique_tag: Optional[str] = None
+    path_prefix: Optional[str] = None
+    directory: Optional[Path] = None
+
+
 def _path_prefix_of(item: SearchOutput) -> str:
     prefix = item.path_prefix or ""
     return prefix.as_posix() if isinstance(prefix, PurePath) else str(prefix)
 
 
-def _check_custom_identity(fit: m.Fit, item: SearchOutput):
+def _check_name(row: _Row, item: SearchOutput):
+    """
+    Raise an ``AggregatorException`` if ``row``, which has the identifier of ``item``, is of
+    a fit with another name or path prefix.
+
+    Neither is part of the identifier, so two fits with the same settings, model and unique
+    tag have the same one, also if their data is not the same. The row would have values of
+    both.
+
+    The outputs of the fits of sensitivity mapping and of expectation propagation record an
+    empty name and path prefix, so they are not told apart from each other.
+
+    Parameters
+    ----------
+    row
+        The row, of the database or of an output which is added now.
+    item
+        The output of a search.
+    """
+    if row.name is None or item.name is None:
+        return
+
+    if row.path_prefix is None:
+        recorded, current = Path(row.name), Path(item.name)
+        accepted = (current,)
+    else:
+        prefix = Path(_path_prefix_of(item))
+        recorded, current = Path(row.path_prefix) / row.name, prefix / item.name
+        accepted = (current,)
+        if row.directory is None:
+            # Until 2024 the unique tag was added to the path prefix, so either can have it.
+            tag = item.unique_tag or ""
+            if current == Path(row.path_prefix) / tag / row.name:
+                return
+            accepted += (prefix / tag / item.name,)
+
+    if recorded in accepted:
+        return
+
+    from autofit import exc
+
+    def describe(path):
+        if path == Path():
+            return "no name (e.g. a fit of sensitivity mapping)"
+        return f"the name '{path.as_posix()}'"
+
+    where = "in the database" if row.directory is None else f"at {row.directory}"
+
+    raise exc.AggregatorException(
+        f"The output at {item.directory}, with {describe(current)}, has the settings, model "
+        f"and unique_tag of the fit {where}, with {describe(recorded)}. The database does "
+        f"not tell fits apart by their name or path_prefix, so they would be mixed. Nothing "
+        f"was added. Add them to different databases, or fit one again with a different "
+        f"unique_tag and move its old output out of the folder."
+    )
+
+
+def _check_custom_identity(fit: _Row, item: SearchOutput):
     """
     Raise an ``AggregatorException`` when ``item``, an output with a custom
     ``identifier=`` string, would reuse the row ``fit`` stored under that identifier

@@ -161,8 +161,8 @@ class DatabasePaths(AbstractPaths):
         unique tag would share the row, and the second be given the result of the first.
         This is so even if the row has no samples yet, as both would then write to it.
 
-        ``None`` is not recorded: the scraper of an output folder does not write the path
-        prefix, nor the name of a grid search.
+        ``None`` is not recorded: the scraper of an output folder does not write the name of
+        a grid search, and did not write the path prefix of a fit in earlier versions.
 
         Parameters
         ----------
