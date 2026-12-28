@@ -25,7 +25,7 @@ from autofit.graphical.expectation_propagation.factor_optimiser import (
     ExactFactorFit,
 )
 from autofit.graphical.expectation_propagation.history import EPHistory
-from autofit.graphical.laplace import LaplaceOptimiser
+from autofit.graphical.laplace import LaplaceOptimiser, newton
 from autofit.graphical.utils import StatusFlag
 from autofit.mapper.variable import Variable
 from autofit.messages.normal import NormalMessage
@@ -853,3 +853,84 @@ def test_nonfinite_projection_does_not_abort_the_ep_run():
         if row["factor"] == prior.name
     ]
     assert StatusFlag.EXCEPTION.name in flags
+
+
+def test_matrixabs_is_not_implemented_by_an_operator_without_it():
+    """
+    ``matrixabs`` on an operator that does not define it raised
+    ``NotADirectoryError``, an ``OSError`` that no EP except clause covers.
+    """
+    from autofit.mapper.operator import IdentityOperator
+
+    with pytest.raises(NotImplementedError):
+        IdentityOperator().matrixabs()
+
+
+def make_curved_approx():
+    """
+    A two-variable factor with its own prior factors, whose optimum is several
+    quasi-Newton steps from the start.
+    """
+    a, b = Variable("a"), Variable("b")
+
+    def curved(a, b):
+        return -0.5 * ((a + b - 3.0) ** 2 / 0.25 + (a - b) ** 4)
+
+    likelihood = graph.Factor(curved, a, b, name="curved")
+    priors = [
+        NormalMessage(0.0, 5.0).as_factor(v, name=f"prior_{v.name}") for v in (a, b)
+    ]
+    return graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph([likelihood, *priors]),
+        {a: NormalMessage(0.0, 5.0), b: NormalMessage(1.0, 5.0)},
+    )
+
+
+@pytest.mark.parametrize("update", [newton.bfgs_update, newton.sr1_update])
+def test_factor_raising_in_matrixabs_does_not_abort_the_fit(update):
+    """
+    BFGS and SR1 updates build low-rank operators, which have no ``matrixabs``,
+    so the default ``newton_abs_direction`` raises on the second step. That is
+    a failed update of one factor: it is recorded and the sweep continues
+    (PyAutoFit#1823).
+    """
+    model_approx = make_curved_approx()
+    optimiser = graph.EPOptimiser(
+        model_approx.factor_graph,
+        default_optimiser=LaplaceOptimiser(quasi_newton_update=update),
+        ep_history=EPHistory(kl_tol=None),
+        paths=False,
+    )
+    result = optimiser.run(model_approx, max_steps=2)
+
+    flags = {
+        row["factor"]: row["flag"] for row in optimiser.diagnostics.factor_rows
+    }
+    assert flags["curved"] == StatusFlag.EXCEPTION.name
+    assert flags["prior_a"] != StatusFlag.EXCEPTION.name
+    assert all(np.isfinite(message.mean) for message in result.mean_field.values())
+
+
+def test_stochastic_factor_step_survives_a_raising_optimiser():
+    """
+    ``StochasticEPOptimiser.factor_step`` read ``status.messages`` in its except
+    clause, where ``status`` is unbound if the optimiser itself raised.
+    """
+    plate = graph.Plate(name="obs")
+    x = Variable("x", plate)
+    factor = NormalMessage(np.zeros(4), np.ones(4)).as_factor(x, name="like")
+    model_approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph([factor]), {x: NormalMessage(np.ones(4), np.ones(4))}
+    )
+    failing = InitializerFailingOptimiser(n_failures=1)
+    optimiser = graph.StochasticEPOptimiser(
+        model_approx.factor_graph, factor_optimisers={factor: failing}, paths=False
+    )
+    subset = model_approx[{plate: [0, 1]}]
+
+    new_subset, status = optimiser.factor_step(factor, subset, failing)
+
+    assert new_subset is subset
+    assert status.flag is StatusFlag.EXCEPTION
+    assert not status.success and not status.updated
+    assert "experienced error" in status.messages[0]
