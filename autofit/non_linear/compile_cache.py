@@ -14,12 +14,11 @@ has baked in decides whether it can be reused:
   parameter vector to an instance and calls the analysis. It reads the id of each prior, for
   the order of the vector, and nothing else of it. It is reused.
 - An objective that returns the **log posterior** (Emcee, Zeus) has the parameters of the
-  priors baked in as constants, so it is compiled at every step. With
-  ``PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=1`` it is made of the reused log likelihood and a small
-  function with the priors, and only that is compiled at every step
-  (``Fitness._with_priors``). This is off by default since the last digit of some log
-  posteriors then differs. Gradients, which only the minimizers use, are not in the cache:
-  EP does not take them.
+  priors baked in as constants. It is made of the reused log likelihood and a small function
+  with the priors, and only that is compiled at every step (``Fitness._with_priors``). The
+  last digit of some log posteriors differs from that of one compiled function, which
+  ``PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=0`` brings back. Gradients, which only the minimizers
+  use, are not in the cache: EP does not take them.
 - The function of the **latent variables** (``analysis.latent``) is given a model, and could
   read the parameters of its priors. It is traced at every step, and compiled only if its
   trace is not the same as before (``CompiledObjectives.of_same_trace``).
@@ -54,7 +53,7 @@ import numpy as np
 #: Set to ``0`` to compile the likelihood again at every EP factor step.
 EP_COMPILE_CACHE_ENV = "PYAUTO_JAX_EP_COMPILE_CACHE"
 
-#: Set to ``1`` to reuse the compiled likelihood for a log posterior too.
+#: Set to ``0`` to compile a log posterior again at every EP factor step.
 EP_REUSE_LOG_POSTERIOR_ENV = "PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR"
 
 #: The most objectives one factor keeps, and the most functions of latent variables. A search
@@ -581,9 +580,10 @@ def reuses_log_posterior() -> bool:
     In one compiled function the compiler can combine the last operations of the log
     likelihood with the priors and round once, or work out an ``(x - mean) ** 2`` of both
     once. In two it cannot, so a log posterior can differ from that without reuse, by a few
-    1e-16 of the log likelihood.
+    1e-16 of the log likelihood. ``PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=0`` compiles it as one
+    function at every step.
     """
-    return os.environ.get(EP_REUSE_LOG_POSTERIOR_ENV, "0") == "1"
+    return os.environ.get(EP_REUSE_LOG_POSTERIOR_ENV, "1") != "0"
 
 
 def compiled_latents(

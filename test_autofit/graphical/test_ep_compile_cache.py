@@ -126,14 +126,9 @@ def ep_run(search, n_factors=2, max_steps=3, factor_cls=g.AnalysisFactor):
     )
 
 
-@pytest.fixture
-def reuse_log_posterior(monkeypatch):
-    monkeypatch.setenv(EP_REUSE_LOG_POSTERIOR_ENV, "1")
-
-
 @pytest.mark.parametrize("make_search", searches())
 def test__one_compile_per_factor_and_the_same_result(
-    make_search, monkeypatch, reuse_log_posterior
+    make_search, monkeypatch
 ):
     reused, factors, result = ep_run(make_search())
     n_reused = len(traces)
@@ -169,7 +164,7 @@ def test__log_likelihood_does_not_depend_on_the_cavity():
 @pytest.mark.parametrize("kind", ["scalar", "batched"])
 @pytest.mark.parametrize("convert_to_chi_squared", [False, True])
 def test__log_posterior_uses_the_cavity_of_its_own_step(
-    convert_to_chi_squared, kind, reuse_log_posterior
+    convert_to_chi_squared, kind
 ):
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
     model.add_assertion(model.centre > model.sigma)
@@ -225,7 +220,7 @@ class RadiusAnalysis(af.Analysis):
 
 
 @pytest.mark.parametrize("kind", ["scalar", "batched"])
-def test__a_log_posterior_is_not_reused_by_default(kind, monkeypatch):
+def test__the_reuse_of_a_log_posterior_can_be_turned_off(kind, monkeypatch):
     """
     XLA works out the square of `x` once for a prior centred on 0 and this likelihood, if they
     are in one function. The last digit of some log posteriors is another one in two.
@@ -248,17 +243,18 @@ def test__a_log_posterior_is_not_reused_by_default(kind, monkeypatch):
         return np.array([float(value) for value in values])
 
     expected = evaluate()
-    np.testing.assert_array_equal(evaluate(compiled_objectives=cache), expected)
-    assert len(cache) == 0
-
-    monkeypatch.setenv(EP_REUSE_LOG_POSTERIOR_ENV, "1")
     reused = evaluate(compiled_objectives=cache)
     assert len(cache) > 0
     np.testing.assert_allclose(reused, expected, rtol=1e-14)
 
+    cache = CompiledObjectives()
+    monkeypatch.setenv(EP_REUSE_LOG_POSTERIOR_ENV, "0")
+    np.testing.assert_array_equal(evaluate(compiled_objectives=cache), expected)
+    assert len(cache) == 0
+
 
 @pytest.mark.parametrize("kind", ["value_and_grad", "batched_value_and_grad"])
-def test__the_gradient_of_a_log_posterior_is_never_reused(kind, reuse_log_posterior):
+def test__the_gradient_of_a_log_posterior_is_never_reused(kind):
     # Its last bit could differ from that of one compiled function
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
 
@@ -268,7 +264,7 @@ def test__the_gradient_of_a_log_posterior_is_never_reused(kind, reuse_log_poster
     assert len(cache) == 1
 
 
-def test__a_log_posterior_inside_another_trace_is_that_of_one_function(reuse_log_posterior):
+def test__a_log_posterior_inside_another_trace_is_that_of_one_function():
     # NUTS differentiates it in a loop of its own
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
     kwargs = dict(fom_is_log_likelihood=False)
@@ -284,7 +280,7 @@ def test__a_log_posterior_inside_another_trace_is_that_of_one_function(reuse_log
     np.testing.assert_array_equal(*gradients)
 
 
-def test__log_posterior_and_log_likelihood_share_a_compilation(reuse_log_posterior):
+def test__log_posterior_and_log_likelihood_share_a_compilation():
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
 
     log_likelihood = fitness_from(model, analysis, cache)(VECTOR)
@@ -416,7 +412,7 @@ def test__latent_variables_are_compiled_once(latent, n_compiled, batch_mode):
     assert len(compiled) == n_compiled
 
 
-def test__a_list_of_parameters(reuse_log_posterior):
+def test__a_list_of_parameters():
     model, analysis = make_model(), make_analysis()
     kwargs = dict(fom_is_log_likelihood=False)
     objective = fitness_from(model, analysis, CompiledObjectives(), **kwargs).objective
@@ -894,7 +890,7 @@ def test__numpy_and_hierarchical_factors_have_no_cache():
 
 @pytest.mark.parametrize("make_search", searches()[1:])
 def test__no_fitness_or_sampler_is_kept(
-    make_search, monkeypatch, reuse_log_posterior
+    make_search, monkeypatch
 ):
     references = []
     original_init = Fitness.__init__
