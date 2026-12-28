@@ -1,8 +1,10 @@
+import copy
 import logging
 import numpy as np
 import os
 import time
 import warnings
+from types import SimpleNamespace
 
 from timeout_decorator import timeout
 from typing import Optional
@@ -17,6 +19,7 @@ from autofit.text import text_util
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.jax.gradient import validate_gradient_mode
+from autofit.non_linear.compile_cache import CompiledObjectives
 from autofit.non_linear.jax_compile import log_on_first_compile
 from autofit.non_linear.objective import (
     BATCHED,
@@ -223,6 +226,7 @@ class Fitness:
         gradient_mode: Optional[str] = None,
         batched: bool = False,
         compile: bool = True,
+        compiled_objectives: Optional[CompiledObjectives] = None,
     ):
         """
         Interfaces with any non-linear search to fit the model to the data and return a log likelihood via
@@ -292,6 +296,10 @@ class Fitness:
         compile
             On a JAX analysis the objectives are lazily jitted (compiled on their first call). `False` is the
             debugging escape hatch: every objective then runs eagerly, op by op. Ignored on numpy.
+        compiled_objectives
+            Compiled objectives kept from earlier fits of the same analysis, given to the factor searches of
+            an EP run (`autofit.non_linear.compile_cache`). Only an objective that returns the log likelihood
+            is taken from it. `None` (default) compiles this `Fitness`'s own.
         lh_batch_size
             The likelihood batch width: how many model evaluations the search sends the batched objective at
             once, which is what drives VRAM use. Nautilus sets it to `n_batch`; `Analysis.print_vram_use`
@@ -359,6 +367,7 @@ class Fitness:
             enable_pytrees()
             register_model(self.model)
 
+        self._compiled_objectives = compiled_objectives
         self._objectives = {}
         self._call = self.objective(BATCHED if self.batched else SCALAR)
 
@@ -971,8 +980,6 @@ class Fitness:
             return None
 
         if self.__dict__.get("_fallback_fitness") is None:
-            import copy
-
             fallback = copy.copy(self)
             fallback.analysis = fallback_analysis
             fallback.__dict__.pop("_grad", None)
@@ -1352,7 +1359,15 @@ class Fitness:
         # functions tied to C++ XLA state that can't roundtrip through pickle.
         # The objective cache and `_grad` are rebuilt lazily on first use after unpickle,
         # so nothing is compiled any more (`_compiled_width`).
-        for attr in ("_call", "_objectives", "_jit", "_vmap", "_grad", "_compiled_width"):
+        for attr in (
+            "_call",
+            "_objectives",
+            "_compiled_objectives",
+            "_jit",
+            "_vmap",
+            "_grad",
+            "_compiled_width",
+        ):
             state.pop(attr, None)
         # The fallback `Fitness` holds compiled objectives too, and the fallback analysis is
         # asked for again after unpickling (in each worker, or after a resume).
@@ -1469,13 +1484,66 @@ class Fitness:
         objectives = self.__dict__.setdefault("_objectives", {})
 
         if kind not in objectives:
-            objectives[kind] = jax_objective(
+            objectives[kind] = self._reused_objective(kind) or jax_objective(
                 self.call,
                 kind,
                 gradient_mode=self._resolved_gradient_mode(kind),
             )
 
         return objectives[kind]
+
+    def _reused_objective(self, kind: str):
+        """
+        The compiled objective of `kind` from the `CompiledObjectives` an EP factor search was
+        given, or `None` if there is none it may use.
+
+        Only for a log likelihood: `call` bakes the parameters of the priors into a log
+        posterior, and EP changes them at every step. The objective is built on what `call`
+        reads, not on this `Fitness`, so keeping it keeps neither this object nor its sampler.
+        """
+        compiled_objectives = self.__dict__.get("_compiled_objectives")
+
+        if (
+            compiled_objectives is None
+            or not self.fom_is_log_likelihood
+            or type(self) is not Fitness
+        ):
+            return None
+
+        gradient_mode = self._resolved_gradient_mode(kind)
+
+        settings = dict(
+            fom_is_log_likelihood=True,
+            convert_to_chi_squared=self.convert_to_chi_squared,
+            resample_figure_of_merit=self.resample_figure_of_merit,
+            log_likelihood_ceiling=self.log_likelihood_ceiling,
+            _apply_assertions_traced=self._apply_assertions_traced,
+        )
+
+        def build(trace):
+            # A copy, so that a later change to this step's model cannot reach it.
+            model = copy.deepcopy(self.model)
+            source = SimpleNamespace(
+                model=model,
+                analysis=self.analysis,
+                _xp=self._xp,
+                _is_jax=True,
+                _traced_assertions=model.gathered_assertions(),
+                **settings,
+            )
+
+            def call(parameters):
+                with trace():
+                    return Fitness.call(source, parameters)
+
+            return jax_objective(call, kind, gradient_mode=gradient_mode)
+
+        return compiled_objectives.objective(
+            key=(kind, gradient_mode, self._is_fallback, *settings.values()),
+            model=self.model,
+            analysis=self.analysis,
+            build=build,
+        )
 
     def _resolved_gradient_mode(self, kind: str) -> str:
         """

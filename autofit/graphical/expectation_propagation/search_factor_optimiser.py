@@ -75,6 +75,7 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         from autofit.graphical.declarative.factor.hierarchical import (
             _HierarchicalFactor,
         )
+        from autofit.non_linear.compile_cache import compiled_objectives_for
         from autofit.non_linear.parallel import check_factor_search_cores
         from autofit.non_linear.paths.sub_directory_paths import SubDirectoryPaths
 
@@ -152,6 +153,10 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
             "_likelihood_checked", False
         )
 
+        # The JAX likelihood an earlier step of this factor compiled, reused by the
+        # `Fitness` of this one if nothing compiled into it has changed.
+        search._compiled_objectives = compiled_objectives_for(factor)
+
         try:
             result = search.fit(model=model, analysis=analysis)
             factor.__dict__["_likelihood_checked"] = True
@@ -160,6 +165,7 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
             search._visualize_before_fit = True
             search._ep_factor_search = False
             search._check_completed_likelihood = False
+            search._compiled_objectives = None
 
         # Record the sampler's log-evidence of this tilted-distribution fit on
         # the projected mean field — the per-factor Ẑₐ that README §5 documents

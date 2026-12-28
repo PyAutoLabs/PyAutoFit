@@ -292,6 +292,18 @@ and the EP run hangs to the wall clock rather than failing (RAL job 342351_0,
 parallelism comes from a vectorised JAX likelihood — `Analysis(use_jax=True)`,
 which puts Nautilus on `fit_x1_cpu` with `vectorized=True` and no pool at all.
 
+**One compile per factor, not per sweep.** The JAX likelihood of an
+`AnalysisFactor` is compiled in the factor's first search and reused by its
+later ones (`autofit/non_linear/compile_cache.py`). The cavity distribution is
+not part of a log likelihood, so this holds for searches whose objective is
+one (the nested samplers). A log posterior has the cavity compiled into it, so
+MCMC searches and minimizers compile at every step, as do factors that are
+handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
+the factor's analysis, or the constants, classes or assertions of its model,
+have changed. A change that pickling them does not show (a module global, a
+class attribute) is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to compile at
+every step. The compiled code of every factor stays in memory with the factor.
+
 ### 3.3 Projection (moment matching) — `AbstractMessage.project`
 
 Find the family member closest to the tilted distribution in inclusive
