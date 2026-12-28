@@ -9,7 +9,12 @@ from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.history import EPHistory
 from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.factor_graphs.graph import FactorGraph
-from autofit.graphical.mean_field import Status, MeanField, FactorApproximation
+from autofit.graphical.mean_field import (
+    INVALID_PROJECTION_MODES,
+    Status,
+    MeanField,
+    FactorApproximation,
+)
 from autofit.graphical.utils import StatusFlag, LogWarnings
 from autofit.non_linear.paths import DirectoryPaths
 from autofit.non_linear.paths.abstract import AbstractPaths
@@ -32,7 +37,14 @@ class ApproxUpdater(ABC):
     """
     Handles updating of the EPMeanField using new model distributions from
     individual factors
+
+    ``invalid_projection`` is what becomes of a variable whose new factor message is
+    invalid, e.g. of negative precision (`MeanField.update_factor_mean_field`):
+    ``"revert"`` keeps the previous message, ``"flat"`` takes a message that carries
+    no information, and ``"damp"`` halves delta for it until the message is valid.
     """
+
+    invalid_projection: str = "revert"
 
     @abstractmethod
     def delta(self, factor: Factor, model_approx: EPMeanField):
@@ -47,7 +59,17 @@ class ApproxUpdater(ABC):
         The settings of this updater that change the result of an EP run, as strings for
         the identifier of its output folder. An updater with settings overrides this.
         """
-        return [type(self).__name__]
+        return [type(self).__name__, *self._invalid_projection_identity]
+
+    @property
+    def _invalid_projection_identity(self) -> List[str]:
+        """
+        ``invalid_projection`` for `identity_from`. The default adds nothing, so that
+        it leaves the names of existing output folders as they are.
+        """
+        if self.invalid_projection == "revert":
+            return []
+        return [f"invalid_projection_{self.invalid_projection}"]
 
     def update_model_approx(
         self,
@@ -59,12 +81,16 @@ class ApproxUpdater(ABC):
         delta = self.delta(factor=factor_approx.factor, model_approx=model_approx,)
 
         return model_approx.project_mean_field(
-            new_model_dist, factor_approx, delta=delta, status=status,
+            new_model_dist,
+            factor_approx,
+            delta=delta,
+            status=status,
+            invalid_projection=self.invalid_projection,
         )
 
 
 class SimplerUpdater(ApproxUpdater):
-    def __init__(self, delta: float = 1.0):
+    def __init__(self, delta: float = 1.0, invalid_projection: str = "revert"):
         """
         Simply set delta to a fixed value
 
@@ -72,18 +98,36 @@ class SimplerUpdater(ApproxUpdater):
         ----------
         delta
             A fixed rate at which all factors update
+        invalid_projection
+            What becomes of a variable whose new factor message is invalid:
+            ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
         """
+        if invalid_projection not in INVALID_PROJECTION_MODES:
+            raise ValueError(
+                f"invalid_projection must be one of {INVALID_PROJECTION_MODES}, "
+                f"got {invalid_projection!r}"
+            )
         self._delta = delta
+        self.invalid_projection = invalid_projection
 
     def delta(self, factor, model_approx):
         return self._delta
 
     def identity_from(self, factors):
-        return [type(self).__name__, str(self._delta)]
+        return [
+            type(self).__name__,
+            str(self._delta),
+            *self._invalid_projection_identity,
+        ]
 
 
 class FactorUpdater(SimplerUpdater):
-    def __init__(self, factor_deltas: Dict[Factor, float], default=1.0):
+    def __init__(
+        self,
+        factor_deltas: Dict[Factor, float],
+        default=1.0,
+        invalid_projection: str = "revert",
+    ):
         """
         Determine how fast factors update on a factor by factor basis.
 
@@ -93,8 +137,11 @@ class FactorUpdater(SimplerUpdater):
             A dictionary dictating how fast each factor should update the mean field.
         default
             A default value for when no value is provided.
+        invalid_projection
+            What becomes of a variable whose new factor message is invalid:
+            ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
         """
-        super().__init__(delta=default)
+        super().__init__(delta=default, invalid_projection=invalid_projection)
         self.factor_deltas = factor_deltas
 
     def delta(self, factor, model_approx):
@@ -102,7 +149,11 @@ class FactorUpdater(SimplerUpdater):
 
     def identity_from(self, factors):
         deltas = [self.factor_deltas.get(factor, self._delta) for factor in factors]
-        return [type(self).__name__, *map(str, deltas)]
+        return [
+            type(self).__name__,
+            *map(str, deltas),
+            *self._invalid_projection_identity,
+        ]
 
 
 class DynamicUpdater(SimplerUpdater):

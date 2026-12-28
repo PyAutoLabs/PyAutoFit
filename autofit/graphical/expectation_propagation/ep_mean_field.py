@@ -285,6 +285,7 @@ class EPMeanField(FactorGraph):
         factor_approx: FactorApproximation,
         delta: float = 1.0,
         status: Status = Status(),
+        invalid_projection: str = "revert",
     ) -> Tuple["EPMeanField", Status]:
 
         new_factor_dist, status = new_dist.update_factor_mean_field(
@@ -292,6 +293,7 @@ class EPMeanField(FactorGraph):
             factor_approx.factor_dist,
             delta=delta,
             status=status,
+            invalid_projection=invalid_projection,
         )
         new_approx = type(self)(
             factor_graph=self._factor_graph,
@@ -624,6 +626,7 @@ class EPMeanFieldSubset(EPMeanField):
         factor_approx: FactorApproximation,
         delta: float = 1.0,
         status: Status = Status(),
+        invalid_projection: str = "revert",
     ) -> Tuple["EPMeanField", Status]:
 
         factor_mean_field = self.factor_mean_field
@@ -647,6 +650,7 @@ class EPMeanFieldSubset(EPMeanField):
                 factor_approx.factor_dist * subset_cavity_dist,
                 delta=delta,
                 status=status,
+                invalid_projection=invalid_projection,
             )
         else:
             new_factor_dist, status = new_model_dist.update_factor_mean_field(
@@ -654,6 +658,7 @@ class EPMeanFieldSubset(EPMeanField):
                 factor_approx.factor_dist,
                 delta=delta,
                 status=status,
+                invalid_projection=invalid_projection,
             )
             factor_mean_field[factor_approx.factor] = new_factor_dist  * subset_cavity_dist
             

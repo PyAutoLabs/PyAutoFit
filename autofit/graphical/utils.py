@@ -311,7 +311,10 @@ class Status:
             message moved numerically. A valid projection accepts every
             variable (a message that reproduces itself is at a fixed point,
             not rejected); an invalid one accepts the variables that passed
-            ``check_valid`` and rejects those ``update_invalid`` reverts.
+            ``check_valid`` and rejects those ``update_invalid`` reverts. An
+            invalid message that an updater's ``invalid_projection`` replaced by
+            a flat or further damped one was not reverted, so it counts as
+            accepted; the flag is ``BAD_PROJECTION`` all the same.
             ``updated`` remains the factor-level "did anything move";
             this is the per-variable resolution the (factor, variable)
             staleness warning needs, so that a variable reverted on every

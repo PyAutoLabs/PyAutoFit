@@ -40,6 +40,18 @@ _log_projection_warnings = logger.debug
 
 Delta = Union[float, "MeanField"]
 
+#: What `MeanField.update_factor_mean_field` does with a variable whose new factor
+#: message is invalid (e.g. of negative precision).
+INVALID_PROJECTION_MODES = ("revert", "flat", "damp")
+
+#: The precision of a flat message as a fraction of the cavity's. It is not exactly
+#: zero because a Normal message of zero precision has no finite normalisation, which
+#: would make the evidence NaN, and the product of two of them has no mean.
+FLAT_PRECISION = 1e-12
+
+#: How many times ``"damp"`` halves delta before it reverts to the previous message.
+MAX_DELTA_HALVINGS = 10
+
 
 def is_message(message):
     return isinstance(message, MessageInterface)
@@ -521,6 +533,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         last_dist: Optional["MeanField"] = None,
         delta: Delta = 1.0,
         status: Status = Status(),
+        invalid_projection: str = "revert",
     ) -> Tuple["MeanField", Status]:
         """
         The EP factor update: given ``self`` = the newly-fitted model
@@ -542,6 +555,9 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         produce e.g. a negative variance). If the result is invalid, the
         invalid parameters are reverted per-parameter to ``last_dist`` via
         ``update_invalid`` and the status is flagged ``BAD_PROJECTION``.
+        ``invalid_projection`` can replace them instead. The status is flagged
+        ``BAD_PROJECTION`` all the same, so such an update never counts as
+        converged.
 
         ``self.log_norm`` is ``log Ẑₐ``, the log evidence of the tilted distribution.
         The returned distribution's ``log_norm`` is instead the log scale of the
@@ -564,11 +580,22 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             Damping coefficient in (0, 1]; scalar or per-variable MeanField.
         status
             Status carried through from the factor optimisation.
+        invalid_projection
+            What to do with the invalid parameters of the new message. ``"revert"``
+            keeps those of ``last_dist``. ``"flat"`` takes a message that carries no
+            information: the cavity's, with ``FLAT_PRECISION`` of its precision.
+            ``"damp"`` halves ``delta`` for them until they are valid, at most
+            ``MAX_DELTA_HALVINGS`` times. Parameters still invalid revert.
 
         Returns
         -------
         The factor's new message distribution and the updated status.
         """
+        if invalid_projection not in INVALID_PROJECTION_MODES:
+            raise ValueError(
+                f"invalid_projection must be one of {INVALID_PROJECTION_MODES}, "
+                f"got {invalid_projection!r}"
+            )
         success, messages, _, flag = status
         updated = False
         # Per-variable mask of whether this update *accepted* each variable's
@@ -599,12 +626,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             with LogWarnings(
                 logger=_log_projection_warnings, action="always"
             ) as caught_warnings:
-                if isinstance(delta, MeanField) or delta < 1:
-                    factor_dist = (
-                        self ** delta * last_dist ** (1 - delta)
-                    ) / cavity_dist ** delta
-                else:
-                    factor_dist = self / cavity_dist
+                factor_dist = self._damped_quotient(cavity_dist, last_dist, delta)
 
             for m in caught_warnings.messages:
                 messages += (f"project_mean_field warning: {m}",)
@@ -617,10 +639,24 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                 # marginal wider than the cavity has negative factor precision).
                 valid = factor_dist.check_valid()
                 reverted = [v for v, v_valid in valid.items() if not np.all(v_valid)]
-                messages += self._reverted_variable_messages(reverted, cavity_dist)
+                outcomes = {}
+                if invalid_projection != "revert":
+                    factor_dist, outcomes = self._replace_invalid(
+                        factor_dist,
+                        reverted,
+                        cavity_dist,
+                        last_dist,
+                        delta,
+                        invalid_projection,
+                    )
+                    valid = factor_dist.check_valid()
+                messages += self._reverted_variable_messages(
+                    reverted, cavity_dist, outcomes
+                )
                 # The acceptance mask is the projection's validity, read
                 # *before* the revert: a variable is accepted only if every one
-                # of its parameters survived. `check_valid` after the revert is
+                # of its parameters survived, or was replaced by a flat or
+                # further damped one. `check_valid` after the revert is
                 # true by construction — the reverted parameters come from a
                 # valid message — so it cannot be the signal (PyAutoFit#1571).
                 changed = VariableData(
@@ -681,12 +717,98 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             ),
         )
 
-    def _reverted_variable_messages(self, variables, cavity_dist) -> Tuple[str, ...]:
+    def _damped_quotient(
+        self, cavity_dist: "MeanField", last_dist: "MeanField", delta: Delta
+    ) -> "MeanField":
+        """
+        This mean field divided by the cavity, damped by ``delta``.
+        """
+        if isinstance(delta, MeanField) or delta < 1:
+            return (
+                self ** delta * last_dist ** (1 - delta)
+            ) / cavity_dist ** delta
+        return self / cavity_dist
+
+    def _replace_invalid(
+        self,
+        factor_dist: "MeanField",
+        variables: Iterable[Variable],
+        cavity_dist: "MeanField",
+        last_dist: "MeanField",
+        delta: Delta,
+        mode: str,
+    ) -> Tuple["MeanField", Dict[Variable, str]]:
+        """
+        ``factor_dist`` with the invalid parameters of ``variables`` replaced as
+        ``mode`` (``"flat"`` or ``"damp"``) asks, and what became of each variable.
+
+        Only invalid parameters are replaced, so the valid elements of an array
+        message keep their update. Those that no replacement makes valid are left for
+        the caller to revert.
+        """
+        dists, outcomes = dict(factor_dist), {}
+        for v in variables:
+            outcomes[v] = (
+                "previous message kept, as this message cannot be made flat"
+                if mode == "flat"
+                else f"previous message kept after {MAX_DELTA_HALVINGS} halvings of delta"
+            )
+            tilted, cavity = MeanField({v: self[v]}), cavity_dist.get(v)
+            if not is_message(cavity):
+                continue
+            message = dists[v]
+            n_attempts = 1 if mode == "flat" else MAX_DELTA_HALVINGS
+            for n in range(1, n_attempts + 1):
+                try:
+                    with np.errstate(all="ignore"):
+                        if mode == "flat":
+                            new = cavity ** FLAT_PRECISION
+                            outcome = "replaced by a flat message"
+                        else:
+                            delta_v = delta[v] if isinstance(delta, MeanField) else delta
+                            delta_v = delta_v * 0.5 ** n
+                            new = tilted._damped_quotient(
+                                MeanField({v: cavity}),
+                                MeanField({v: last_dist[v]}),
+                                delta_v,
+                            )[v]
+                            outcome = f"damped to delta={delta_v:.3g}"
+                        message = message.update_invalid(new)
+                        is_valid = np.all(message.check_valid())
+                except (
+                    exc.MessageException,
+                    ArithmeticError,
+                    NotImplementedError,
+                    TypeError,
+                    ValueError,
+                ) as e:
+                    logger.debug("no %s message for %s: %s", mode, v.name, e)
+                    break
+                if is_valid:
+                    outcomes[v] = outcome
+                    break
+            dists[v] = message
+
+        return (
+            type(factor_dist)(
+                dists, plates=factor_dist.plates, log_norm=factor_dist.log_norm
+            ),
+            outcomes,
+        )
+
+    def _reverted_variable_messages(
+        self,
+        variables: Iterable[Variable],
+        cavity_dist: "MeanField",
+        outcomes: Optional[Dict[Variable, str]] = None,
+    ) -> Tuple[str, ...]:
         """
         One status message per variable whose projected factor message was
-        invalid and is reverted to its previous message, quoting the projected
-        and cavity precisions where both are messages with a variance.
+        invalid, quoting the projected and cavity precisions where both are
+        messages with a variance. ``outcomes`` says what became of a variable that
+        was not simply reverted to its previous message.
         """
+        outcomes = outcomes or {}
         out = []
         for v in variables:
             m, c = self.get(v), cavity_dist.get(v)
@@ -700,7 +822,8 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                 except (AttributeError, NotImplementedError, TypeError):
                     pass
             out.append(
-                f"model projection for {v.name} is invalid, previous message kept{detail}"
+                f"model projection for {v.name} is invalid, "
+                f"{outcomes.get(v, 'previous message kept')}{detail}"
             )
         return tuple(out)
 
@@ -841,10 +964,18 @@ class FactorApproximation(AbstractNode):
         return logl, grad
 
     def project_mean_field(
-        self, model_dist: MeanField, delta: Delta = 1.0, status: Status = Status(),
+        self,
+        model_dist: MeanField,
+        delta: Delta = 1.0,
+        status: Status = Status(),
+        invalid_projection: str = "revert",
     ) -> Tuple["FactorApproximation", Status]:
         factor_dist, status = model_dist.update_factor_mean_field(
-            self.cavity_dist, last_dist=self.factor_dist, delta=delta, status=status,
+            self.cavity_dist,
+            last_dist=self.factor_dist,
+            delta=delta,
+            status=status,
+            invalid_projection=invalid_projection,
         )
         new_approx = FactorApproximation(
             self.factor,

@@ -341,6 +341,28 @@ subtraction of natural parameters is not closed in the family),
 previous message per-parameter (`update_invalid`) and flags
 `StatusFlag.BAD_PROJECTION`.
 
+The updater's `invalid_projection` replaces the invalid parameters instead
+(PyAutoFit#1823), e.g. `af.SimplerUpdater(invalid_projection="flat")`:
+
+- `"revert"` (default): the previous message, as above.
+- `"flat"`: a message that carries no information, `(q^{\a})^ε` with
+  `ε = 1e-12` (`FLAT_PRECISION`). The factor then says nothing about the
+  variable, and its posterior is the cavity. `ε` is not zero because a Normal
+  message of zero precision has an infinite log-partition, which would make
+  the evidence NaN; with this one `log sₐ` and `Zᵢ` stay finite and their
+  large terms cancel. The flat message is not damped by `δ`. A family that
+  cannot represent it reverts, and the status says so.
+- `"damp"`: Eq. (10) with `δ` halved for those parameters until they are
+  valid, at most 10 times (`MAX_DELTA_HALVINGS`), after which they revert.
+
+Every mode flags the update `BAD_PROJECTION` with `success=False`, so a
+replaced projection cannot end the run as converged, and the status messages
+name each variable and what became of it. A replaced parameter counts as
+changed: it is not in `reverted_variables` or a **STALE FACTORS** line, as its
+message is not the one it started with. A factor that is flat in every sweep
+is therefore seen only in its `BAD_PROJECTION` flags. A mode other than the
+default is part of the output folder's identifier.
+
 **Failed factor update**: a factor's own optimiser may *raise* rather
 than return — most commonly `InitializerException`, when EP has driven
 the factor to a state where every drawn start point has the same figure
