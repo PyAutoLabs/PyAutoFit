@@ -7,30 +7,17 @@ is made (``Result.cache_files``), because a paths object is the search's own and
 another folder as soon as the search fits another model.
 """
 import logging
-import struct
 import zipfile
-import zlib
 from pathlib import Path
 from typing import Callable, Optional
 
 from autonerves import conf
 
-from autofit.tools.util import open_atomic, write_zip_member
+from autofit.tools.util import DAMAGED_ZIP_ERRORS, open_atomic, write_zip_member
 
 logger = logging.getLogger(__name__)
 
-UNREADABLE_ZIP_ERRORS = (
-    OSError,
-    EOFError,
-    zipfile.BadZipFile,
-    zlib.error,
-    struct.error,
-    # A damaged directory can name a compression method, a version or a flag that
-    # ``zipfile`` does not support, or an encrypted member, or hold undecodable names.
-    NotImplementedError,
-    RuntimeError,
-    ValueError,
-)
+UNREADABLE_ZIP_ERRORS = (OSError, ValueError, *DAMAGED_ZIP_ERRORS)
 """What reading a damaged zip, or one another process is replacing, can raise."""
 
 

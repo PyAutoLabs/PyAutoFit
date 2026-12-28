@@ -14,13 +14,15 @@ import pytest
 
 import autofit as af
 from autonerves import conf
+from autofit.aggregator import Aggregator
 from autofit.non_linear.checkpoint import (
     quarantine_search_internal,
     resume_state_usable,
 )
 from autofit.non_linear.paths import abstract as paths_abstract
-from autofit.non_linear.paths.abstract import zip_is_complete
+from autofit.non_linear.paths.abstract import NOT_RECORDED, zip_is_complete
 from autofit.non_linear.timer import Timer
+from autofit.results.classify import classify
 from autofit.tools.util import zip_directory
 
 CONFIG_PATH = Path(__file__).parents[2] / "config"
@@ -111,6 +113,46 @@ def test__zip_directory__killed_mid_zip_leaves_the_previous_zip_whole(tmp_path):
 
 
 # --- restore / is_complete / open_result -----------------------------------------------
+
+
+@pytest.mark.parametrize("damage", ["directory_only", "method", "encrypted", "content"])
+def test__damaged_member__is_an_unreadable_zip_for_every_reader(tmp_path, damage):
+    """
+    A few wrong bytes leave a zip whose directory still reads, and which fails when a member is read: with a
+    ``NotImplementedError``, a ``RuntimeError`` or a ``zlib.error`` instead of a ``BadZipFile``.
+    """
+    name = "files/model.json"
+    paths = af.DirectoryPaths(name="damaged_member", path_prefix=str(tmp_path))
+    zip_path = Path(paths._zip_path)
+    zip_path.parent.mkdir(parents=True)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr(name, '{"a": 1}' * 200)
+        f.writestr(".completed", "")
+
+    data = bytearray(zip_path.read_bytes())
+    entry = data.index(b"PK\x01\x02")
+    if damage == "directory_only":
+        data[entry + 10] = 99
+    elif damage == "method":
+        data[entry + 10] = data[8] = 99
+    elif damage == "encrypted":
+        data[entry + 8] |= 1
+        data[6] |= 1
+    else:
+        start = zipfile.sizeFileHeader + len(name)
+        data[start : start + 6] = b"\xff" * 6
+    zip_path.write_bytes(bytes(data))
+
+    assert classify(paths.output_path, root=tmp_path).state == "corrupt_zip"
+    assert paths.recorded_analysis_tag_in_archive() is NOT_RECORDED
+    assert paths.open_result() is None
+
+    aggregator = Aggregator.from_directory(tmp_path)
+    assert [Path(path) for path, _ in aggregator.errors] == [zip_path]
+
+    paths.restore()
+    assert not zip_path.exists()
+    assert len(list(zip_path.parent.glob(f"{zip_path.name}.corrupt_*"))) == 1
 
 
 def test__restore__corrupt_zip_is_quarantined_and_not_complete(tmp_path):

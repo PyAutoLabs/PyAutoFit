@@ -20,15 +20,15 @@ The order of evidence:
 import json
 import os
 import zipfile
-import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional
 
 from autofit.non_linear.status.states import Product, ResultState
 from autofit.results.record import ResultRecord
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
-ZIP_CONTENT_ERRORS = (zipfile.BadZipFile, EOFError, zlib.error)
+ZIP_CONTENT_ERRORS = DAMAGED_ZIP_ERRORS
 """
 What a damaged zip raises. An ``OSError`` is not among them: reading a healthy zip
 over a network or WSL filesystem can fail transiently (``ENOMEM``, ``EIO``), and such

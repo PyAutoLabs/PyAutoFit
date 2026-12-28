@@ -5,8 +5,10 @@ import os
 import re
 import shutil
 import stat
+import struct
 import sys
 import zipfile
+import zlib
 from contextlib import contextmanager, suppress
 from functools import wraps
 from pathlib import Path
@@ -17,6 +19,23 @@ import numpy as np
 from autonerves import conf
 
 logger = logging.getLogger(__name__)
+
+DAMAGED_ZIP_ERRORS = (
+    zipfile.BadZipFile,
+    EOFError,
+    zlib.error,
+    struct.error,
+    # Wrong bytes can name a compression method, a version or a flag that ``zipfile``
+    # does not support, mark a member as encrypted, or make its name undecodable. Python
+    # 3.14 raises ``BadZipFile`` for some of these.
+    NotImplementedError,
+    RuntimeError,
+    UnicodeDecodeError,
+)
+"""
+What reading a damaged zip can raise. An ``OSError`` is not among them: the zip may be
+missing, or healthy on a filesystem that failed for a moment.
+"""
 
 
 class NumpyEncoder(json.JSONEncoder):
