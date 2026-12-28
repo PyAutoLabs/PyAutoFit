@@ -6,6 +6,7 @@ from autofit.graphical import (
     LaplaceOptimiser,
     EPOptimiser,
     Factor,
+    LinearGaussianFactor,
 )
 from autofit.messages import FixedMessage, NormalMessage
 
@@ -180,3 +181,44 @@ def test_exact_updates(
     new_approx = opt.run(normal_model_approx)
     mean_field = new_approx.mean_field
     check_model_approx(mean_field, a_, b_, z_, x_, y_)
+
+
+def test_linear_gaussian_factor(a_, b_, x_, y_, z_):
+    """
+    The same regression with `LinearGaussianFactor`, whose posterior is exact because one
+    factor holds every observation.
+    """
+    prior_a = NormalMessage(np.zeros_like(a), np.full_like(a, prior_std)).as_factor(
+        a_, "prior_a"
+    )
+    prior_b = NormalMessage(np.zeros_like(b), np.full_like(b, prior_std)).as_factor(
+        b_, "prior_b"
+    )
+    likelihood = LinearGaussianFactor(
+        [a_, b_],
+        y=y,
+        sigma=error_std,
+        A=[np.einsum("ij,kl->ikjl", x, np.eye(n_dims)), np.ones((n_obs, n_dims, n_dims))],
+    )
+    model_approx = EPMeanField.from_approx_dists(
+        likelihood * prior_a * prior_b,
+        {
+            a_: NormalMessage.from_mode(np.zeros((n_features, n_dims)), 100),
+            b_: NormalMessage.from_mode(np.zeros(n_dims), 100),
+        },
+    )
+    mean_field = (
+        EPOptimiser.from_meanfield(model_approx, paths=False)
+        .run(model_approx)
+        .mean_field
+    )
+    check_model_approx(mean_field, a_, b_, z_, x_, y_)
+
+    X = np.c_[x, np.ones(n_obs)]
+    cov = np.linalg.inv(X.T @ X / error_std**2 + np.eye(3) / prior_std**2)
+    mean = cov @ X.T @ y / error_std**2
+    std = np.diagonal(cov)[:, None] ** 0.5
+    assert mean_field[a_].mean == pytest.approx(mean[:2])
+    assert mean_field[b_].mean == pytest.approx(mean[2])
+    assert mean_field[a_].sigma == pytest.approx(std[:2])
+    assert mean_field[b_].sigma == pytest.approx(std[2])

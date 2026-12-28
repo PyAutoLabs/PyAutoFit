@@ -210,6 +210,28 @@ message of zero precision (`zeros_like`), and counts as a flat density of 1 in
 `Ẑₐ`. `PriorFactor` and `ProbitModel`
 (`test_autofit/graphical/regression/test_exact.py`) are examples.
 
+**Factors with exact projections** (`graphical/factors/`, exported from
+`autofit.graphical`):
+
+- `LinearGaussianFactor(x, y, sigma, A, b)`: `y ~ N(A x + b, sigma²)`, with
+  `y` data or a variable and `x` one variable or several. Exact when every
+  cavity message is a `NormalMessage`. With `v = 0` for data, and `m`, `V` the
+  cavity's means and (diagonal) variances,
+
+      P    = V_x⁻¹ + Aᵀ diag(σ² + v_y)⁻¹ A
+      E[x] = m_x + P⁻¹ Aᵀ diag(σ² + v_y)⁻¹ (m_y − A m_x − b)
+      E[y] = g (A E[x] + b) + (1 − g) m_y,       g = v_y / (σ² + v_y)
+      Var[y] = g σ² + g² diag(A P⁻¹ Aᵀ)
+      log Ẑₐ = log N( m_y ; A m_x + b, diag(σ² + v_y) + A V_x Aᵀ )
+
+  `P⁻¹` is full, and `Var[y]` is taken over all of it; it is cut to its
+  diagonal only in the messages returned for `x`. Two factors that share two
+  or more elements of `x` therefore lose their correlation: the means EP
+  converges to are still exact, the variances are not. `log Ẑₐ` includes the
+  constant `−Σ log(σ √2π)` unless `normalised=False`. `sigma` cannot be a
+  variable: a scatter to be fitted is a `HierarchicalFactor`. With any other
+  cavity the factor has an analytic gradient and is fitted numerically.
+
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
 raises `SearchException`; human ruling 2026-09-09). A forked likelihood worker
@@ -505,7 +527,7 @@ re-verify (see the seam tests in
 | `optimise(..., updater=...)` | `EPOptimiser(updater=...)` | the supplied update policy survives lowering unchanged; omitting it preserves the undamped `delta=1.0` default |
 | compound prior (`prior_a * x + prior_b`, `mapper/prior/arithmetic/`) | **no graph variable** — the arithmetic is evaluated at instance-creation inside every factor that references it; only its component priors are variables | the relation is enforced *exactly* inside each tilted fit (no extra approximation — cf. §6); consequently the compound quantity has no message, no marginal, no evidence contribution of its own. (A `model.<property>` sugar for building these was deliberately reverted in `be6411755`.) |
 | `HierarchicalFactor` | one `Factor` per drawn variable (plus the distribution's parameter variables) | deliberate dimensionality choice |
-| — (no declarative expression) | a `Factor` with an exact projection (§3.2) | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
+| — (no declarative expression) | a `Factor` with an exact projection (§3.2), such as a `LinearGaussianFactor` | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
 | — (no declarative expression) | `Factor(..., factor_out=v)` graph-level deterministic variables (§6.1) | **not reachable** from the declarative layer, by design as of the 2026-07 review (Phase 5, #1336): it trades the exact in-factor relation for a factorised q(v) with messages |
 
 Contract for contributors: a new statistical capability lands in the
