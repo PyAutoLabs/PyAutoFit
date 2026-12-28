@@ -150,15 +150,18 @@ def test__expectation_propagation(session, output_directory):
 
 
 def test__adding_the_same_run_again(session, output_directory, tmp_path, monkeypatch):
-    """Also from inside of the run, and a copy of it."""
+    """Also from inside of the run, and a copy or link with another name."""
     _ep("lens")
     _add(session, output_directory)
 
     (run,) = (output_directory / "lens" / "ep").iterdir()
-    shutil.copytree(output_directory / "lens", tmp_path / "copy")
+    shutil.copytree(run, tmp_path / "copy" / "other")
+    (tmp_path / "link").symlink_to(run)
+    shutil.copytree(run / "factor_2", tmp_path / "part" / "factor_2")
     _add(session, output_directory)
     _add(session, run / "factor_1")
-    _add(session, tmp_path / "copy")
+    for folder in ("copy", "link", "part"):
+        _add(session, tmp_path / folder)
     monkeypatch.chdir(run)
     _add(session, ".")
 
@@ -184,18 +187,42 @@ def test__runs_with_the_same_identifier_are_refused(
     assert len(_fits(session)) == before
 
 
-@pytest.mark.parametrize(
-    "first, second",
-    [
-        (dict(unique_tag="lens_0"), dict(unique_tag="lens_1")),
-        (dict(name="ep_0"), dict(name="ep_1")),
-    ],
-)
-def test__runs_which_are_told_apart(session, output_directory, first, second):
-    _ep("lens_0", **first)
-    _ep("lens_1", normalization=1.5, **second)
+def test__runs_with_unique_tags(session, output_directory):
+    for i, normalization in enumerate((3.0, 1.5)):
+        _ep(f"lens_{i}", normalization=normalization, unique_tag=f"lens_{i}")
 
     _add(session, output_directory)
+    _assert_rows(session, output_directory)
+
+
+def test__runs_without_a_samples_file(session, output_directory, monkeypatch):
+    """The maximum log likelihood is that of the summary."""
+    monkeypatch.setitem(conf.instance["output"], "samples", False)
+    _ep("lens_0")
+    assert not list(output_directory.rglob("samples.csv"))
+    _add(session, output_directory)
+    assert None not in [row.max_log_likelihood for row in _fits(session)]
+    _add(session, output_directory)
+
+    _ep("lens_1", normalization=1.5)
+    with pytest.raises(exc.AggregatorException, match="unique_tag"):
+        _add(session, output_directory)
+
+
+@pytest.mark.parametrize("fit_first", [True, False])
+def test__ordinary_fit_without_a_name(session, output_directory, fit_first):
+    """It also records an empty name, but is not a fit of an earlier version."""
+    _map("lens")
+    if not fit_first:
+        _add(session, output_directory / "lens")
+    search = af.Drawer(name=None, path_prefix="main", total_draws=3)
+    search.fit(
+        model=af.Collection(gaussian=_model()), analysis=Analysis(_gaussian()(x))
+    )
+    _add(session, output_directory / "main")
+    if fit_first:
+        _add(session, output_directory / "lens")
+
     _assert_rows(session, output_directory)
 
 
@@ -208,7 +235,7 @@ def test__mappings_with_unique_tags(session, output_directory):
 
 
 def test__run_which_was_not_finished(session, output_directory):
-    """It can be added again when it is."""
+    """Its rows get the values of the finished fits."""
     _ep("lens")
     _add(session, output_directory)
     for row in _fits(session):
@@ -217,7 +244,8 @@ def test__run_which_was_not_finished(session, output_directory):
     session.commit()
 
     _add(session, output_directory)
-    assert len(_fits(session)) == len(_values(output_directory))
+    _assert_rows(session, output_directory)
+    assert all(row.is_complete for row in _fits(session))
 
 
 def test__ordinary_fit_with_the_model_of_a_base_fit(session, output_directory):
@@ -236,19 +264,9 @@ def test__database_of_an_earlier_version(session, output_directory):
     """All fits were in one row, which is not to be left beside the new ones."""
     _ep("lens")
     output = next(iter(Aggregator.from_directory(output_directory)))
-    session.add(af.db.Fit(id=output.id, name="", path_prefix=""))
+    session.add(af.db.Fit(id=output.id, name="", parent_id=output.parent_identifier))
     session.commit()
 
     with pytest.raises(exc.AggregatorException, match="build it again"):
         _add(session, output_directory)
-    assert len(_fits(session)) == 1
-
-
-def test__folder_of_the_run_is_not_known(session, output_directory):
-    """Without it the fits share a row, as they did."""
-    _ep("lens")
-    for file in output_directory.rglob(".parent_identifier"):
-        file.unlink()
-
-    _add(session, output_directory)
     assert len(_fits(session)) == 1

@@ -80,7 +80,7 @@ class Scraper:
         rows = {}
         sub_fits = {}
         for item in self.aggregator:
-            if _run_folder_of(item) is not None:
+            if _is_sub_fit(item):
                 row_id = _row_id_of(item)
                 self._check_sub_fit(item, sub_fits.get(row_id))
                 sub_fits.setdefault(row_id, item)
@@ -126,10 +126,17 @@ class Scraper:
         """
         from autofit import exc
 
-        def rows(row_id, *columns):
-            return self.session.query(*columns).filter(m.Fit.id == row_id)
+        columns = (m.Fit.is_complete, m.Fit.max_log_likelihood)
+        query = self.session.query(*columns)
 
-        if rows(item.id, m.Fit.name).filter(m.Fit.name == "").first() is not None:
+        # Only a fit with a parent, as an ordinary one can have an empty name too.
+        earlier_version = query.filter(
+            m.Fit.id == item.id,
+            m.Fit.name == "",
+            sa.func.coalesce(m.Fit.path_prefix, "") == "",
+            m.Fit.parent_id.is_not(None),
+        )
+        if earlier_version.first() is not None:
             raise exc.AggregatorException(
                 f"The output at {item.directory} is a fit of sensitivity mapping or "
                 f"expectation propagation. The database was made by an earlier version, "
@@ -139,28 +146,29 @@ class Scraper:
 
         if other is not None:
             where = f"at {other.directory}"
-            is_same = other.max_log_likelihood == item.max_log_likelihood
+            recorded = _max_log_likelihood_of(other)
         else:
-            row = rows(
-                _row_id_of(item), m.Fit.is_complete, m.Fit.max_log_likelihood
-            ).one_or_none()
+            row = query.filter(m.Fit.id == _row_id_of(item)).one_or_none()
+            if row is None or not row.is_complete:
+                return
             where = "in the database"
-            is_same = (
-                row is None
-                or not row.is_complete
-                or row.max_log_likelihood == item.max_log_likelihood
-            )
+            recorded = row.max_log_likelihood
 
-        if not is_same:
-            raise exc.AggregatorException(
-                f"The output at {item.directory} is a fit of sensitivity mapping or "
-                f"expectation propagation, with the identifier of the fit {where}, but "
-                f"another maximum log likelihood. They are of two runs which the database "
-                f"does not tell apart, so they would be mixed. Nothing was added. Add the "
-                f"runs to different databases, or run one again with a different unique_tag "
-                f"(af.DirectoryPaths(unique_tag=...)) and move its old output out of the "
-                f"folder."
-            )
+        if recorded is None:
+            return
+        current = _max_log_likelihood_of(item)
+        if current is None or current == recorded:
+            return
+
+        raise exc.AggregatorException(
+            f"The output at {item.directory} is a fit of sensitivity mapping or expectation "
+            f"propagation, with the identifier of the fit {where}, but another maximum log "
+            f"likelihood. They are of two runs which the database does not tell apart (e.g. "
+            f"of other data, or one run made again), so they would be mixed. Nothing was "
+            f"added. Add the runs to different databases, or run one again with a different "
+            f"unique_tag (af.DirectoryPaths(unique_tag=...)) and move its old output out of "
+            f"the folder."
+        )
 
     def _row_of(self, item: SearchOutput) -> Optional["_Row"]:
         """
@@ -205,6 +213,11 @@ class Scraper:
                     # Added before the path prefix was recorded. The log likelihood is not
                     # the same if it was the output of another fit.
                     fit.path_prefix = _path_prefix_of(item)
+                if not fit.is_complete and item.max_log_likelihood is not None:
+                    # The fit was continued. Its samples and files are replaced below.
+                    fit.is_complete = item.is_complete
+                    fit.max_log_likelihood = item.max_log_likelihood
+                    fit.instance = item.instance
                 logger.warning(f"Fit already existed with identifier {fit.id}")
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
@@ -215,7 +228,11 @@ class Scraper:
                     instance=item.instance,
                     is_complete=item.is_complete,
                     info=item.info,
-                    max_log_likelihood=item.max_log_likelihood,
+                    max_log_likelihood=(
+                        _max_log_likelihood_of(item)
+                        if _is_sub_fit(item)
+                        else item.max_log_likelihood
+                    ),
                     parent_id=item.parent_identifier,
                     # Tells apart another fit with this identifier (``_check_identities``).
                     path_prefix=_path_prefix_of(item),
@@ -290,31 +307,17 @@ class _Row(NamedTuple):
     directory: Optional[Path] = None
 
 
-def _run_folder_of(item: SearchOutput) -> Optional[Path]:
+def _is_sub_fit(item: SearchOutput) -> bool:
     """
-    The folder of the sensitivity mapping or expectation propagation which made an output,
-    or ``None`` if it is the output of another fit.
-
-    The fits of these record an empty name and path prefix, and a parent identifier. This
-    is the name of the folder of the run, but not for a sensitivity mapping with a unique
-    tag, whose folder is marked as that of a grid search.
+    Whether an output is of a fit of sensitivity mapping or expectation propagation. These
+    record a parent, and an empty name and path prefix. A cell of a grid search has a name.
     """
-    if (
-        item.name != ""
-        or _path_prefix_of(item)
-        or item.custom_identifier is not None
-        or not item.parent_identifier
-    ):
-        return None
-
-    # Not resolved, as a link can have another name.
-    for folder in Path(os.path.abspath(item.directory)).parents:
-        if (
-            folder.name == item.parent_identifier
-            or (folder / ".is_grid_search").exists()
-        ):
-            return folder
-    return None
+    return (
+        item.name == ""
+        and not _path_prefix_of(item)
+        and item.custom_identifier is None
+        and bool(item.parent_identifier)
+    )
 
 
 def _row_id_of(item: SearchOutput) -> str:
@@ -322,17 +325,38 @@ def _row_id_of(item: SearchOutput) -> str:
     The identifier of the row of an output, which is the identifier of its search.
 
     The searches of a sensitivity mapping or of expectation propagation often only differ by
-    their data, which is not in the identifier. The name of the run and the folder of the
-    fit in it (e.g. ``factor/optimization_1``) are added for these. They stay the same if
-    the output is moved or copied.
+    their data, which is not in the identifier. That of the run is added for these, and the
+    last two folders, which are the place of the fit in the run (``centre_5.0/[base]`` or
+    ``factor/optimization_1``). They stay the same if the run is moved, copied or renamed.
     """
-    run = _run_folder_of(item)
-    if run is None:
+    if not _is_sub_fit(item):
         return item.id
-    folder = Path(os.path.abspath(item.directory)).relative_to(run)
+
+    # Not resolved, as a link can have another name.
+    directory = Path(os.path.abspath(item.directory))
+    run = item.parent_identifier
+    for folder in directory.parents:
+        if (folder / ".is_grid_search").exists():
+            # A sensitivity mapping. The fits do not record its unique tag, but this does.
+            run = f"{run} {(folder / '.is_grid_search').read_text()}"
+            break
+
     # Not an ``Identifier``, which depends on the config: a row must be found again.
-    values = [item.id, run.parent.name, run.name, folder.as_posix()]
+    values = [item.id, run, *directory.parts[-2:]]
     return md5(json.dumps(values).encode()).hexdigest()
+
+
+def _max_log_likelihood_of(item: SearchOutput) -> Optional[float]:
+    """
+    The maximum log likelihood of an output, from its summary if it has no samples.
+    """
+    value = item.max_log_likelihood
+    if value is None:
+        try:
+            value = item.samples_summary.max_log_likelihood_sample.log_likelihood
+        except AttributeError:
+            pass
+    return value
 
 
 def _path_prefix_of(item: SearchOutput) -> str:
