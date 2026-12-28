@@ -231,21 +231,6 @@ def test__grid_search(session, output_directory):
     assert session.query(af.db.Fit).filter(af.db.Fit.name.like("grid%")).count() == 2
 
 
-def test__folders_which_do_not_record_a_name(session, output_directory):
-    """
-    The fits of sensitivity mapping and of expectation propagation do not, and the user
-    cannot give them a unique tag. They are not refused, but share a row, as they did.
-    """
-    for i in range(2):
-        paths = af.DirectoryPaths(name="mapping").for_sub_analysis(f"cell_{i}")
-        search = af.Drawer(paths=paths, total_draws=3)
-        search.fit(model=_model(), analysis=Analysis(10.0 + 100.0 * i))
-    _add(session, output_directory)
-
-    (row,) = session.query(af.db.Fit).all()
-    assert (row.name, row.path_prefix) == ("", "")
-
-
 def test__custom_identifiers(session, output_directory):
     """Nothing is added if one is refused."""
     for i in range(2):

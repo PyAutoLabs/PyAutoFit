@@ -423,9 +423,8 @@ class Aggregator(AbstractAggregator):
         ------
         AggregatorException
             If two fits with the same settings, model and unique tag, but another name or
-            path prefix, would be added to one row. Nothing is added. The fits of
-            sensitivity mapping and of expectation propagation record no name, so those with
-            the same settings and model are still added to one row, with a warning.
+            path prefix, would be added to one row, or the fits of two runs of sensitivity
+            mapping or expectation propagation with the same identifier. Nothing is added.
         """
         scraper = Scraper(
             directory,

@@ -1,0 +1,254 @@
+"""
+The fits of sensitivity mapping and of expectation propagation (EP) are often the same but for
+their data, and so is their identifier. Each must have a row of its own in a database.
+"""
+
+import shutil
+
+import numpy as np
+import pytest
+
+from autonerves import conf
+
+import autofit as af
+from autofit import exc
+from autofit.aggregator import Aggregator
+from autofit.non_linear.grid.sensitivity import Sensitivity
+
+x = np.arange(20.0)
+
+
+@pytest.fixture(autouse=True)
+def write_everything(monkeypatch):
+    monkeypatch.setenv("PYAUTO_SKIP_VISUALIZATION", "1")
+    monkeypatch.setitem(conf.instance["general"]["output"], "samples_to_csv", True)
+    monkeypatch.setitem(conf.instance["general"]["output"], "remove_files", False)
+
+
+def _gaussian(normalization=3.0):
+    return af.ex.Gaussian(centre=10.0, normalization=normalization, sigma=2.0)
+
+
+def _model(centre=None):
+    return af.Model(
+        af.ex.Gaussian,
+        centre=centre or af.UniformPrior(lower_limit=5.0, upper_limit=15.0),
+        normalization=3.0,
+        sigma=2.0,
+    )
+
+
+class Analysis(af.Analysis):
+    def __init__(self, data):
+        super().__init__(use_jax=False)
+        self.data = data
+
+    def log_likelihood_function(self, instance):
+        model = instance.gaussian(x)
+        if hasattr(instance, "perturb"):
+            model = model + instance.perturb(x)
+        return -0.5 * np.sum((self.data - model) ** 2)
+
+
+class EPAnalysis(Analysis):
+    def log_likelihood_function(self, instance):
+        return -0.5 * np.sum((self.data - instance(x)) ** 2)
+
+
+def _simulate(instance, simulate_path):
+    return instance.gaussian(x) + instance.perturb(x)
+
+
+def _fit(dataset, model, paths, instance=None):
+    search = af.Drawer(paths=paths, total_draws=3)
+    return search.fit(model=model, analysis=Analysis(dataset))
+
+
+def _map(path_prefix, name="mapping", **kwargs):
+    """Two cells, whose base fits only differ by their data."""
+    instance = af.ModelInstance()
+    instance.gaussian = _gaussian()
+    Sensitivity(
+        paths=af.DirectoryPaths(name=name, path_prefix=path_prefix, **kwargs),
+        simulation_instance=instance,
+        base_model=af.Collection(gaussian=_model()),
+        perturb_model=af.Model(
+            af.ex.Gaussian,
+            centre=af.UniformPrior(lower_limit=0.0, upper_limit=20.0),
+            normalization=1.0,
+            sigma=1.0,
+        ),
+        simulate_cls=_simulate,
+        base_fit_cls=_fit,
+        perturb_fit_cls=_fit,
+        number_of_steps=2,
+        number_of_cores=1,
+    ).run()
+
+
+def _ep(path_prefix, name="ep", normalization=3.0, **kwargs):
+    """
+    Two factors, whose fits only differ by their data and step. There are up to two steps,
+    as it stops if it has converged.
+    """
+    centre = af.UniformPrior(lower_limit=5.0, upper_limit=15.0)
+    factors = [
+        af.AnalysisFactor(
+            prior_model=_model(centre),
+            analysis=EPAnalysis(_gaussian(i * normalization)(x)),
+            name=f"factor_{i}",
+        )
+        for i in (1, 2)
+    ]
+    af.FactorGraphModel(*factors).optimise(
+        af.DynestyStatic(name="ep", nlive=20, maxcall=60),
+        paths=af.DirectoryPaths(name=name, path_prefix=path_prefix, **kwargs),
+        max_steps=2,
+    )
+
+
+def _add(session, folder):
+    af.Aggregator(session).add_directory(str(folder))
+
+
+def _fits(session):
+    return session.query(af.db.Fit).filter(af.db.Fit.is_grid_search.is_not(True)).all()
+
+
+def _values(folder):
+    """The best log likelihood of every output in a folder."""
+    return sorted(item.max_log_likelihood for item in Aggregator.from_directory(folder))
+
+
+def _assert_rows(session, folder):
+    """There is a row for each output, and none has values of two."""
+    rows = _fits(session)
+    for row in rows:
+        assert max(row.samples.log_likelihood_list) == row.max_log_likelihood
+    assert sorted(row.max_log_likelihood for row in rows) == _values(folder)
+
+
+def test__sensitivity_mapping(session, output_directory):
+    _map("lens")
+    outputs = list(Aggregator.from_directory(output_directory))
+    assert len(outputs) == 4 and len({output.id for output in outputs}) < 4
+
+    _add(session, output_directory)
+
+    _assert_rows(session, output_directory)
+    (mapping,) = session.query(af.db.Fit).filter(af.db.Fit.is_grid_search).all()
+    assert len(set(mapping.children)) == 4
+
+
+def test__expectation_propagation(session, output_directory):
+    _ep("lens")
+    outputs = list(Aggregator.from_directory(output_directory))
+    assert len(outputs) > 2 and len({output.id for output in outputs}) == 1
+
+    _add(session, output_directory)
+    _assert_rows(session, output_directory)
+
+
+def test__adding_the_same_run_again(session, output_directory, tmp_path, monkeypatch):
+    """Also from inside of the run, and a copy of it."""
+    _ep("lens")
+    _add(session, output_directory)
+
+    (run,) = (output_directory / "lens" / "ep").iterdir()
+    shutil.copytree(output_directory / "lens", tmp_path / "copy")
+    _add(session, output_directory)
+    _add(session, run / "factor_1")
+    _add(session, tmp_path / "copy")
+    monkeypatch.chdir(run)
+    _add(session, ".")
+
+    _assert_rows(session, output_directory)
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test__runs_with_the_same_identifier_are_refused(
+    session, output_directory, together
+):
+    _ep("lens_0")
+    if not together:
+        _add(session, output_directory)
+    before = len(_fits(session))
+    _ep("lens_1", normalization=1.5)
+
+    with pytest.raises(exc.AggregatorException, match="unique_tag") as error:
+        _add(session, output_directory if together else output_directory / "lens_1")
+
+    assert "lens_1" in str(error.value)
+    assert ("lens_0" if together else "in the database") in str(error.value)
+    assert not (session.new or session.dirty)
+    assert len(_fits(session)) == before
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (dict(unique_tag="lens_0"), dict(unique_tag="lens_1")),
+        (dict(name="ep_0"), dict(name="ep_1")),
+    ],
+)
+def test__runs_which_are_told_apart(session, output_directory, first, second):
+    _ep("lens_0", **first)
+    _ep("lens_1", normalization=1.5, **second)
+
+    _add(session, output_directory)
+    _assert_rows(session, output_directory)
+
+
+def test__mappings_with_unique_tags(session, output_directory):
+    for i in range(2):
+        _map(f"lens_{i}", unique_tag=f"lens_{i}")
+
+    _add(session, output_directory)
+    _assert_rows(session, output_directory)
+
+
+def test__run_which_was_not_finished(session, output_directory):
+    """It can be added again when it is."""
+    _ep("lens")
+    _add(session, output_directory)
+    for row in _fits(session):
+        row.is_complete = False
+        row.max_log_likelihood -= 1.0
+    session.commit()
+
+    _add(session, output_directory)
+    assert len(_fits(session)) == len(_values(output_directory))
+
+
+def test__ordinary_fit_with_the_model_of_a_base_fit(session, output_directory):
+    """It was refused, as it had the identifier of the base fits."""
+    _map("lens")
+    search = af.Drawer(name="main", total_draws=3)
+    search.fit(
+        model=af.Collection(gaussian=_model()), analysis=Analysis(_gaussian()(x))
+    )
+
+    _add(session, output_directory)
+    _assert_rows(session, output_directory)
+
+
+def test__database_of_an_earlier_version(session, output_directory):
+    """All fits were in one row, which is not to be left beside the new ones."""
+    _ep("lens")
+    output = next(iter(Aggregator.from_directory(output_directory)))
+    session.add(af.db.Fit(id=output.id, name="", path_prefix=""))
+    session.commit()
+
+    with pytest.raises(exc.AggregatorException, match="build it again"):
+        _add(session, output_directory)
+    assert len(_fits(session)) == 1
+
+
+def test__folder_of_the_run_is_not_known(session, output_directory):
+    """Without it the fits share a row, as they did."""
+    _ep("lens")
+    for file in output_directory.rglob(".parent_identifier"):
+        file.unlink()
+
+    _add(session, output_directory)
+    assert len(_fits(session)) == 1

@@ -1,4 +1,7 @@
+import json
 import logging
+import os
+from hashlib import md5
 from pathlib import Path, PurePath
 from typing import NamedTuple, Optional, Union
 
@@ -69,13 +72,20 @@ class Scraper:
         with some of them.
         """
         child_ids = {
-            f"{item.id}_{i}"
+            f"{_row_id_of(item)}_{i}"
             for item in self.aggregator
             for i, _ in enumerate(item.children)
         }
 
         rows = {}
+        sub_fits = {}
         for item in self.aggregator:
+            if _run_folder_of(item) is not None:
+                row_id = _row_id_of(item)
+                self._check_sub_fit(item, sub_fits.get(row_id))
+                sub_fits.setdefault(row_id, item)
+                continue
+
             row = rows.get(item.id) or self._row_of(item)
 
             if item.id in child_ids:
@@ -96,6 +106,61 @@ class Scraper:
                     directory=item.directory,
                 )
             rows[item.id] = row or _Row(directory=item.directory)
+
+    def _check_sub_fit(self, item: SearchOutput, other: Optional[SearchOutput]):
+        """
+        Raise an ``AggregatorException`` if the row of a fit of sensitivity mapping or
+        expectation propagation is of another fit.
+
+        Two runs with the same identifier (e.g. of other data, in folders with another path
+        prefix) have the same rows. The outputs do not record the path prefix, so the runs
+        are told apart by the maximum log likelihood of the fit. That in the database can be
+        another if the fit was not finished when it was added.
+
+        Parameters
+        ----------
+        item
+            The output of the fit.
+        other
+            An output with the same row which is added now, if there is one.
+        """
+        from autofit import exc
+
+        def rows(row_id, *columns):
+            return self.session.query(*columns).filter(m.Fit.id == row_id)
+
+        if rows(item.id, m.Fit.name).filter(m.Fit.name == "").first() is not None:
+            raise exc.AggregatorException(
+                f"The output at {item.directory} is a fit of sensitivity mapping or "
+                f"expectation propagation. The database was made by an earlier version, "
+                f"which mixed such fits in one row. Nothing was added. Delete the database "
+                f"and build it again from the output folders."
+            )
+
+        if other is not None:
+            where = f"at {other.directory}"
+            is_same = other.max_log_likelihood == item.max_log_likelihood
+        else:
+            row = rows(
+                _row_id_of(item), m.Fit.is_complete, m.Fit.max_log_likelihood
+            ).one_or_none()
+            where = "in the database"
+            is_same = (
+                row is None
+                or not row.is_complete
+                or row.max_log_likelihood == item.max_log_likelihood
+            )
+
+        if not is_same:
+            raise exc.AggregatorException(
+                f"The output at {item.directory} is a fit of sensitivity mapping or "
+                f"expectation propagation, with the identifier of the fit {where}, but "
+                f"another maximum log likelihood. They are of two runs which the database "
+                f"does not tell apart, so they would be mixed. Nothing was added. Add the "
+                f"runs to different databases, or run one again with a different unique_tag "
+                f"(af.DirectoryPaths(unique_tag=...)) and move its old output out of the "
+                f"folder."
+            )
 
     def _row_of(self, item: SearchOutput) -> Optional["_Row"]:
         """
@@ -140,10 +205,10 @@ class Scraper:
                     # Added before the path prefix was recorded. The log likelihood is not
                     # the same if it was the output of another fit.
                     fit.path_prefix = _path_prefix_of(item)
-                logger.warning(f"Fit already existed with identifier {item.id}")
+                logger.warning(f"Fit already existed with identifier {fit.id}")
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
-                    id=item.id,
+                    id=_row_id_of(item),
                     name=item.name,
                     unique_tag=item.unique_tag,
                     model=item.model,
@@ -159,7 +224,7 @@ class Scraper:
             _add_files_fit(fit, item)
             for i, child_analysis in enumerate(item.children):
                 child_fit = m.Fit(
-                    id=f"{item.id}_{i}",
+                    id=f"{fit.id}_{i}",
                 )
                 _add_files_fit(child_fit, child_analysis, is_child=True)
                 fit.children.append(child_fit)
@@ -210,7 +275,7 @@ class Scraper:
         NoResultFound
             If no fit is found with the identifier
         """
-        return self.session.query(m.Fit).filter(m.Fit.id == item.id).one()
+        return self.session.query(m.Fit).filter(m.Fit.id == _row_id_of(item)).one()
 
 
 class _Row(NamedTuple):
@@ -223,6 +288,51 @@ class _Row(NamedTuple):
     unique_tag: Optional[str] = None
     path_prefix: Optional[str] = None
     directory: Optional[Path] = None
+
+
+def _run_folder_of(item: SearchOutput) -> Optional[Path]:
+    """
+    The folder of the sensitivity mapping or expectation propagation which made an output,
+    or ``None`` if it is the output of another fit.
+
+    The fits of these record an empty name and path prefix, and a parent identifier. This
+    is the name of the folder of the run, but not for a sensitivity mapping with a unique
+    tag, whose folder is marked as that of a grid search.
+    """
+    if (
+        item.name != ""
+        or _path_prefix_of(item)
+        or item.custom_identifier is not None
+        or not item.parent_identifier
+    ):
+        return None
+
+    # Not resolved, as a link can have another name.
+    for folder in Path(os.path.abspath(item.directory)).parents:
+        if (
+            folder.name == item.parent_identifier
+            or (folder / ".is_grid_search").exists()
+        ):
+            return folder
+    return None
+
+
+def _row_id_of(item: SearchOutput) -> str:
+    """
+    The identifier of the row of an output, which is the identifier of its search.
+
+    The searches of a sensitivity mapping or of expectation propagation often only differ by
+    their data, which is not in the identifier. The name of the run and the folder of the
+    fit in it (e.g. ``factor/optimization_1``) are added for these. They stay the same if
+    the output is moved or copied.
+    """
+    run = _run_folder_of(item)
+    if run is None:
+        return item.id
+    folder = Path(os.path.abspath(item.directory)).relative_to(run)
+    # Not an ``Identifier``, which depends on the config: a row must be found again.
+    values = [item.id, run.parent.name, run.name, folder.as_posix()]
+    return md5(json.dumps(values).encode()).hexdigest()
 
 
 def _path_prefix_of(item: SearchOutput) -> str:
@@ -239,8 +349,8 @@ def _check_name(row: _Row, item: SearchOutput):
     tag have the same one, also if their data is not the same. The row would have values of
     both.
 
-    The outputs of the fits of sensitivity mapping and of expectation propagation record an
-    empty name and path prefix, so they are not told apart from each other.
+    The fits of sensitivity mapping and of expectation propagation record an empty name and
+    path prefix. They have other identifiers in the database (``_row_id_of``).
 
     Parameters
     ----------
@@ -273,7 +383,7 @@ def _check_name(row: _Row, item: SearchOutput):
 
     def describe(path):
         if path == Path():
-            return "no name (e.g. a fit of sensitivity mapping)"
+            return "no name"
         return f"the name '{path.as_posix()}'"
 
     where = "in the database" if row.directory is None else f"at {row.directory}"
