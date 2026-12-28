@@ -7,7 +7,7 @@ from autofit.mapper.variable import Variable
 from autofit.messages.beta import BetaMessage
 from autofit.messages.gamma import GammaMessage
 
-from .utils import fixed_array
+from .utils import check_variables, fixed_array
 
 
 def _count_array(name: str, value) -> np.ndarray:
@@ -114,6 +114,7 @@ class PoissonCountFactor(Factor):
         name
             The name of the factor.
         """
+        check_variables("rate", [rate], "express a multiple with exposure")
         counts = _count_array("counts", counts)
         exposure = np.broadcast_to(
             fixed_array("exposure", exposure, "it must be known"), counts.shape
@@ -221,6 +222,7 @@ class BinomialFactor(Factor):
         name
             The name of the factor.
         """
+        check_variables("probability", [probability], "it has no other form")
         successes = _count_array("successes", successes)
         trials = np.broadcast_to(_count_array("trials", trials), successes.shape)
         if (successes > trials).any():

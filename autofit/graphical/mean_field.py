@@ -585,7 +585,8 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             The factor's previous message distribution ``q_a_old`` (required
             when ``delta < 1`` and as the fallback for invalid projections).
         delta
-            Damping coefficient in (0, 1]; scalar or per-variable MeanField.
+            Damping coefficient in [0, 1]; scalar or per-variable MeanField. With 0
+            the message stays as it is.
         status
             Status carried through from the factor optimisation.
         invalid_projection
@@ -736,21 +737,20 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         """
         This mean field divided by the cavity, damped by ``delta``.
         """
+        # A message to the power zero has no finite mean, so a delta of exactly one or
+        # zero must not multiply by one.
         if isinstance(delta, MeanField):
-            damped = (
-                self ** delta * last_dist ** (1 - delta)
-            ) / cavity_dist ** delta
-            # A message to the power zero has no finite mean, so an undamped
-            # variable must not multiply by one.
-            undamped = {v for v in self if np.all(delta[v] == 1)}
-            if undamped:
-                quotient = self / cavity_dist
-                damped = type(self)(
-                    {v: (quotient if v in undamped else damped)[v] for v in self},
-                    log_norm=damped.log_norm,
+            dists = {}
+            for v in self:
+                tilted, cavity, last = (
+                    MeanField({v: dist[v]} if v in dist.keys() else {})
+                    for dist in (self, cavity_dist, last_dist)
                 )
-            return damped
-        if delta < 1:
+                dists[v] = tilted._damped_quotient(cavity, last, delta[v])[v]
+            return type(self)(dists)
+        if np.all(delta == 0):
+            return type(self)({v: last_dist[v] for v in self})
+        if np.any(delta < 1):
             return (
                 self ** delta * last_dist ** (1 - delta)
             ) / cavity_dist ** delta

@@ -62,3 +62,22 @@ def test_not_used_by_a_fit_that_stays_in_the_support(monkeypatch):
 
     assert not calls
     assert message.mean == pytest.approx(3.0, abs=0.02)
+
+
+@pytest.mark.parametrize("bad", [np.nan, -np.inf])
+def test_undefined_beyond_an_edge(bad):
+    # The Wolfe search returns a step at which the function is NaN
+    x = g.Variable("x")
+
+    def likelihood(x):
+        return bad if x > 7.0 else -0.5 * ((x - 6.5) / 0.05) ** 2
+
+    message = af.UniformPrior(lower_limit=0.0, upper_limit=10.0).message
+    dist = g.MeanField({x: message})
+    factor_approx = g.FactorApproximation(
+        g.Factor(likelihood, x), dist, dist, dist
+    )
+    projection, status = af.LaplaceOptimiser().optimise(factor_approx)
+
+    assert status.success
+    assert projection[x].mean == pytest.approx(6.5, abs=0.02)

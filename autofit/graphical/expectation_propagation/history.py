@@ -7,7 +7,7 @@ from typing import Tuple, Callable, List, Union, Optional
 import numpy as np
 
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.graphical.utils import Status
+from autofit.graphical.utils import Status, StatusFlag
 from autofit.non_linear.result import Result
 from .ep_mean_field import EPMeanField
 from .factor_messages import MeanFieldKL
@@ -201,6 +201,23 @@ class FactorHistory:
         return divergences
 
 
+def _divergence(message, other) -> float:
+    """
+    The largest KL(message || other) of the elements of a message, or infinity where it
+    cannot be trusted: an undefined or negative value is no evidence of convergence.
+
+    `TruncatedNormalMessage.kl` can be wrong, and even minus infinity, far outside the
+    limits, so `exact_kl` is taken of a message that has it.
+    """
+    message = getattr(message, "base_message", message)
+    other = getattr(other, "base_message", other)
+    kl = np.asarray(getattr(message, "exact_kl", message.kl)(other), dtype=float)
+    # Rounding can leave the divergence of two equal messages just below zero
+    if not np.all(kl > -1e-8):
+        return float("inf")
+    return float(np.max(kl))
+
+
 class SweepResidual:
     def __init__(self):
         """
@@ -242,8 +259,15 @@ class SweepResidual:
             The status of the update after its projection.
         """
         name = factor_approx.factor.name
+        # An invalid projection made flat or damped further is accepted, but it is not
+        # the update that the residual is about.
+        replaced = (
+            status.flag is StatusFlag.BAD_PROJECTION
+            and status.changed is not None
+            and all(status.changed.values())
+        )
         for variable, message in factor_approx.model_dist.items():
-            if status.changed is None:
+            if status.changed is None or replaced:
                 accepted = status.success
             else:
                 accepted = status.changed.get(variable, True)
@@ -252,10 +276,7 @@ class SweepResidual:
                 continue
             if variable not in new_model_dist.keys():
                 continue
-            residual = float(np.max(new_model_dist[variable].kl(message)))
-            # An undefined divergence is no evidence of convergence.
-            if np.isnan(residual):
-                residual = float("inf")
+            residual = _divergence(new_model_dist[variable], message)
             if self.factor is None or residual > self.value:
                 self.value = residual
                 self.factor, self.variable = name, variable.name
@@ -409,7 +430,8 @@ class EPHistory:
         two consecutive, successful optimisations is below the specified
         tolerance.
         """
-        return self[factor].kl_divergence() < self.kl_tol
+        # The KL of two truncated messages can come out as minus infinity
+        return -np.inf < self[factor].kl_divergence() < self.kl_tol
 
     def is_kl_evidence_converged(self, factor: Factor) -> bool:
         """

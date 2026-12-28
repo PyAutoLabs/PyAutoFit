@@ -65,6 +65,7 @@ class StochasticEPOptimiser(EPOptimiser):
         visualise_interval: int = 100,
         output_interval: int = 10,
         inplace=False,
+        max_consecutive_failures: int = 3,
     ) -> EPMeanField:
         """
         Run the optimisation on an approximation of the model.
@@ -86,6 +87,9 @@ class StochasticEPOptimiser(EPOptimiser):
             How steps should we wait before outputting information?
             This includes the model.results file which describes the current mean values
             of each message.
+        max_consecutive_failures
+            How many batches in a row the optimiser of one factor may raise on before
+            the run stops, as in `EPOptimiser.run`. Set to 0 to never stop.
 
         Returns
         -------
@@ -101,6 +105,8 @@ class StochasticEPOptimiser(EPOptimiser):
         should_visualise = IntervalCounter(visualise_interval)
         should_output = IntervalCounter(output_interval)
 
+        self._reset_failures()
+
         for sweep, batch in enumerate(batches):
             self.updater.start_sweep(sweep)
             subset_approx = model_approx[batch]
@@ -109,6 +115,13 @@ class StochasticEPOptimiser(EPOptimiser):
                 subset_approx, status = self.factor_step(
                     factor, subset_approx, optimiser
                 )
+                if self._check_consecutive_failures(
+                    factor,
+                    status,
+                    max_consecutive_failures,
+                    raised=status.flag is StatusFlag.EXCEPTION,
+                ):
+                    break
 
                 if status and should_log():
                     self._log_factor(factor)
@@ -138,5 +151,6 @@ class StochasticEPOptimiser(EPOptimiser):
         if self.visualiser:
             self.visualiser()
         self._output_results(model_approx)
+        self._warn_stale_factors()
 
         return model_approx

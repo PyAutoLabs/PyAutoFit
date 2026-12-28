@@ -229,3 +229,15 @@ def test_data_that_does_not_fit(x):
         g.PoissonCountFactor(x, counts=[1, 2]).calc_exact_projection(
             MeanField({x: GammaMessage(np.ones(3), np.ones(3))})
         )
+
+
+@pytest.mark.parametrize(
+    "make_factor",
+    [
+        lambda x: g.PoissonCountFactor(x, 3),
+        lambda x: g.BinomialFactor(x, 1),
+    ],
+)
+def test_arithmetic_on_a_prior_is_refused(make_factor):
+    with pytest.raises(TypeError, match="must be a variable"):
+        make_factor(af.UniformPrior(lower_limit=0.0, upper_limit=1.0) * 2)

@@ -8,8 +8,14 @@ import numpy as np
 import pytest
 
 from autofit import graphical as graph
-from autofit.graphical.expectation_propagation.history import EPHistory
+from autofit.graphical.expectation_propagation.factor_optimiser import ExactFactorFit
+from autofit.graphical.expectation_propagation.history import (
+    EPHistory,
+    FactorHistory,
+    _divergence,
+)
 from autofit.messages.normal import NormalMessage
+from autofit.messages.truncated_normal import TruncatedNormalMessage
 
 from .test_ep_scaling import LinkOptimiser, make_star
 
@@ -167,3 +173,81 @@ def test_stochastic_optimiser_refuses_it():
     )
     with pytest.raises(ValueError, match="residual_tol"):
         optimiser.run(approx, [])
+
+
+def _truncated_run(**history):
+    """
+    Two truncated factors at zero, from a start far below the lower limit, where
+    `TruncatedNormalMessage.kl` can return minus infinity. Each sweep moves little.
+    """
+    x = graph.Variable("x")
+    limits = dict(lower_limit=0.0, upper_limit=np.inf)
+    factors = [
+        TruncatedNormalMessage(0.0, 1.0, **limits).as_factor(x, name=name)
+        for name in ("a", "b")
+    ]
+    start = TruncatedNormalMessage(-9.0, 1.0, **limits)
+    approx = graph.EPMeanField.from_approx_dists(graph.FactorGraph(factors), {x: start})
+    optimiser = graph.EPOptimiser(
+        approx.factor_graph,
+        default_optimiser=ExactFactorFit(),
+        updater=graph.SimplerUpdater(delta=0.1),
+        ep_history=EPHistory(**history),
+        paths=False,
+    )
+    result = optimiser.run(approx, max_steps=200)
+    return optimiser, result.mean_field[x]
+
+
+def test_truncated_messages_outside_their_limits():
+    optimiser, message = _truncated_run(kl_tol=None, residual_tol=1e-8)
+    assert message.mean == pytest.approx(0.0, abs=1e-3)
+    values = [residual.value for residual in optimiser.ep_history.sweep_residuals]
+    assert min(values) >= -1e-8
+
+
+class _FixedDivergence(NormalMessage):
+    def kl(self, dist):
+        return self.divergence
+
+
+@pytest.mark.parametrize("divergence", [np.nan, -np.inf, -0.05])
+def test_an_untrustworthy_divergence_is_not_small(divergence):
+    message = _FixedDivergence(0.0, 1.0)
+    message.divergence = np.array([0.0, divergence])
+    assert _divergence(message, NormalMessage(0.0, 1.0)) == np.inf
+    message.divergence = np.array([0.0, 2.0])
+    assert _divergence(message, NormalMessage(0.0, 1.0)) == 2.0
+
+
+def test_minus_infinity_does_not_meet_kl_tol(monkeypatch):
+    history = EPHistory()
+    monkeypatch.setattr(FactorHistory, "kl_divergence", lambda self: -np.inf)
+    assert not history.is_kl_converged(make_star(2).factor_graph.factors[0])
+
+
+@pytest.mark.parametrize("mode", ["revert", "flat", "damp"])
+def test_a_replaced_projection_is_not_converged(mode):
+    """
+    One fit is always a little wider than its cavity, by less than the tolerance.
+    """
+
+    class Wide(LinkOptimiser):
+        def optimise(self, factor_approx, status=graph.Status()):
+            dist, status = super().optimise(factor_approx, status)
+            if factor_approx.factor.name == "pop_theta_0":
+                theta = factor_approx.factor.args[0]
+                cavity = factor_approx.cavity_dist[theta]
+                dist[theta] = NormalMessage(cavity.mean, 1.0001 * cavity.sigma)
+            return dist, status
+
+    approx = make_star(3)
+    optimiser = graph.EPOptimiser(
+        approx.factor_graph,
+        default_optimiser=Wide(),
+        updater=graph.SimplerUpdater(invalid_projection=mode),
+        ep_history=EPHistory(kl_tol=None, residual_tol=1e-4),
+        paths=False,
+    )
+    optimiser.run(approx, max_steps=8)
+    assert n_sweeps(optimiser) == 8

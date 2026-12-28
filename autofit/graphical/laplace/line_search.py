@@ -419,7 +419,7 @@ def line_search(
             warnings.simplefilter("ignore", linesearch.LineSearchWarning)
             stepsize, next_state = line_search_wolfe2(state, old_state, **kwargs)
 
-    if stepsize is None:
+    if stepsize is None or not np.isfinite(next_state.value):
         stepsize, next_state = backtrack_from_invalid(state)
 
     return stepsize, next_state

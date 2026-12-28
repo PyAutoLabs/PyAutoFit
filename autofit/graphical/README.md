@@ -569,7 +569,10 @@ after a sweep in which an update failed or was rejected.
 `EPHistory.sweep_residuals` lists the residual of each sweep, which factor and
 variable it is from, and the updates that were not made. A stochastic factor
 search has a residual of the order of its noise, which the tolerance has to
-allow for.
+allow for. The residual is the size of one step, not the distance to the fixed
+point: on a loopy graph with strong links, where each sweep moves the messages
+little, `1e-4` can stop a run many posterior widths away. Check that a much
+smaller tolerance gives the same result.
 
 **KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`, for every
 message family. `TruncatedNormalMessage.kl` is the KL of the truncated
@@ -577,7 +580,7 @@ densities, not of the Gaussians they are cut from. (Findings F2 and F6 of
 issue #1332, both fixed.) It subtracts normal CDFs, so with the message's
 `mean` more than about 6 `sigma` below the lower limit (or 35 above the upper
 one) it is wrong, and then NaN or infinite, with which Eq. (12) never stops a
-run.
+run. Eq. (12a) therefore takes `exact_kl` of truncated messages.
 `TruncatedNormalMessage.exact_kl` is right much further out, with an absolute
 error of about 1e-6 at 1e5 `sigma` that grows as the distance squared; it is not
 the default metric, as that would change when existing runs stop.

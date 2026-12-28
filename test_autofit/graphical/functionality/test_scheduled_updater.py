@@ -234,3 +234,33 @@ def test_invalid_projection():
 
     with pytest.raises(ValueError, match="invalid_projection"):
         af.ScheduledUpdater([1.0], invalid_projection="zero")
+
+
+@pytest.mark.parametrize("mode", ["revert", "flat", "damp"])
+@pytest.mark.parametrize(
+    "make_updater",
+    [
+        lambda factors, mode: af.ScheduledUpdater([1.0, 1.0, 0.0], mode),
+        lambda factors, mode: af.FactorUpdater(
+            {f: 0.0 for f in factors}, invalid_projection=mode
+        ),
+    ],
+    ids=["scheduled", "factor"],
+)
+def test_a_delta_of_zero_keeps_every_message(make_updater, mode):
+    optimiser, approx = make_optimiser(None)
+    optimiser.updater = make_updater(approx.factor_graph.factors, mode)
+    result = optimiser.run(approx, max_steps=2)
+    held = optimiser.run(result, max_steps=5)
+
+    flags = {row["flag"] for row in optimiser.diagnostics.factor_rows}
+    assert "BAD_PROJECTION" not in flags
+    for before, after in zip(result.mean_field.values(), held.mean_field.values()):
+        assert after.mean == pytest.approx(before.mean, rel=1e-12)
+        assert after.sigma == pytest.approx(before.sigma, rel=1e-12)
+
+
+def test_integer_deltas_name_the_same_folder():
+    assert af.ScheduledUpdater([0, 1]).identity_from([]) == af.ScheduledUpdater(
+        [0.0, 1.0]
+    ).identity_from([])

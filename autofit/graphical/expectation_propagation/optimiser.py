@@ -162,7 +162,8 @@ class ScheduledUpdater(ApproxUpdater):
         schedule
             The delta of each sweep, in [0, 1]: either a function of the index of the
             sweep, which starts from 0 in every run, or a sequence whose last value
-            holds for all later sweeps.
+            holds for all later sweeps. A function must depend on the index alone: it
+            is also called to name the output folder.
         invalid_projection
             What becomes of a variable whose new factor message is invalid:
             ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
@@ -207,7 +208,7 @@ class ScheduledUpdater(ApproxUpdater):
         deltas = []
         for sweep in range(self.n_identity_sweeps):
             try:
-                deltas.append(str(self._delta_for(sweep)))
+                deltas.append(str(float(self._delta_for(sweep))))
             except Exception:
                 break
         return [type(self).__name__, *deltas, *self._invalid_projection_identity]
@@ -646,6 +647,18 @@ class EPOptimiser:
 
         return False
 
+    def _reset_failures(self):
+        """
+        Forget the failures of an earlier run.
+        """
+        self._consecutive_failures = {}
+        self._factors_raised = set()
+        self._factors_skipped = set()
+        self._factors_updated = set()
+        self._variables_seen = {}
+        self._variables_changed = {}
+        self._factor_sweeps = {}
+
     def _stale_factor_warnings(self) -> List[str]:
         """
         Warn about any factor whose message is still the one it started with.
@@ -786,13 +799,7 @@ class EPOptimiser:
         should_visualise = IntervalCounter(visualise_interval)
         should_output = IntervalCounter(output_interval)
 
-        self._consecutive_failures = {}
-        self._factors_raised = set()
-        self._factors_skipped = set()
-        self._factors_updated = set()
-        self._variables_seen = {}
-        self._variables_changed = {}
-        self._factor_sweeps = {}
+        self._reset_failures()
 
         for sweep in range(max_steps):
             self.updater.start_sweep(sweep)

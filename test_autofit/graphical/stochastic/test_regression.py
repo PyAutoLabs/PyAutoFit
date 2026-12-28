@@ -163,3 +163,31 @@ def test_stochastic_run_without_paths():
     result = ep_opt.run(model_approx, batches, visualise_interval=1)
 
     assert result.mean_field.is_valid
+
+
+class AlwaysRaises(graph.LaplaceOptimiser):
+    def optimise(self, *args, **kwargs):
+        raise ValueError("failed on purpose")
+
+
+def test_stochastic_reports_a_factor_that_never_updates(caplog):
+    model_approx = make_model_approx()
+    factors = model_approx.factor_graph.factors
+    ep_opt = graph.StochasticEPOptimiser(
+        model_approx.factor_graph,
+        default_optimiser=graph.LaplaceOptimiser(),
+        factor_optimisers={factors[0]: AlwaysRaises()},
+        paths=False,
+    )
+    subsets = graph.utils.gen_subsets(
+        25, n_obs, n_iters=6, rng=np.random.default_rng(1)
+    )
+    batches = graph.utils.gen_dict({obs: subsets})
+    with caplog.at_level("WARNING"):
+        ep_opt.run(model_approx, batches, max_consecutive_failures=2)
+
+    assert len(ep_opt.ep_history[factors[0]].history) <= 2
+    assert any(
+        "STALE FACTORS" in r.message and factors[0].name in r.message
+        for r in caplog.records
+    )
