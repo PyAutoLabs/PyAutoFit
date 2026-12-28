@@ -302,11 +302,15 @@ later ones (`autofit/non_linear/compile_cache.py`). The cavity distribution is
 not part of a log likelihood. A log posterior (Emcee, Zeus) is made of the reused
 log likelihood and a small function of the priors, which is compiled at every
 step, in some 0.05 s; its values are equal to the last bit to those of one
-compiled function. The function of the latent variables is reused too, unless it
-reads the distribution of a prior. (EP takes no minimizers, as they give no
-widths.) Still compiled at every step are the loops
-that NUTS, SMC and NSS compile around the likelihood, and factors that are
-handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
+compiled function. That would not be so if a Gaussian prior and the likelihood
+both held the same `(x − mean)²`, which one function works out once. So a step is
+compiled as one function if such a prior has a mean of 0, or a mean that is a
+number in the likelihood: parameters of one factor only, with a prior centred on
+0, have that at every step. The function of the latent variables is reused too,
+unless it reads the distribution of a prior; it is compiled once for each
+number of samples in a batch. (EP takes no minimizers, as they give no widths.)
+Still compiled at every step are the loops that NUTS, SMC and NSS compile around
+the likelihood, and factors that are handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
 the factor's analysis, or the constants, classes or assertions of its model,
 have changed, and at every step if the analysis holds something whose state
 cannot be read (a lock, an object of a compiled extension). A changed module

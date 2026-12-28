@@ -195,6 +195,76 @@ def test__log_posterior_uses_the_cavity_of_its_own_step(
     assert not np.array_equal(results[0], results[1])
 
 
+class Point:
+    def __init__(self, x=0.0, y=0.0, scale=1.0):
+        self.x = x
+        self.y = y
+        self.scale = scale
+
+
+class RadiusAnalysis(af.Analysis):
+    """The likelihood of a radius around a point on both axes."""
+
+    def __init__(self, origin):
+        super().__init__(use_jax=True)
+        self.origin = origin
+
+    def log_likelihood_function(self, instance):
+        traces.append(instance)
+        x, y = instance.x - self.origin, instance.y - self.origin
+        radius = self._xp.sqrt(x**2 + y**2)
+        return -0.5 * ((radius - 0.4) / 0.05) ** 2 - 0.5 * (instance.scale - 1.0) ** 2
+
+
+@pytest.mark.parametrize("kind", ["scalar", "batched"])
+@pytest.mark.parametrize(
+    "prior_cls", [af.GaussianPrior, af.TruncatedGaussianPrior, af.LogGaussianPrior]
+)
+@pytest.mark.parametrize("origin", [0.0, 1.3])
+def test__a_square_shared_by_a_prior_and_the_likelihood(origin, prior_cls, kind):
+    """
+    XLA works out `(x - origin) ** 2` once if it is in one function twice, which changes the
+    last bit of some log posteriors: 27 of 500 here. Such a step has one function.
+    """
+    limits = {}
+    if prior_cls is af.TruncatedGaussianPrior:
+        limits = dict(lower_limit=-9.0, upper_limit=9.0)
+    analysis, cache = RadiusAnalysis(origin), CompiledObjectives()
+    vectors = np.exp(0.7 * np.random.default_rng(5).normal(size=(500, 3)))
+
+    def evaluate(model, **kwargs):
+        traces.clear()
+        fitness = Fitness(
+            model=model, analysis=analysis, fom_is_log_likelihood=False, **kwargs
+        )
+        objective = fitness.objective(kind)
+        values = objective(vectors) if kind == "batched" else map(objective, vectors)
+        return np.array([float(value) for value in values])
+
+    model = af.Model(
+        Point,
+        x=prior_cls(mean=origin, sigma=1.0, **limits),
+        y=prior_cls(mean=origin, sigma=0.5, **limits),
+        scale=prior_cls(mean=1.1, sigma=0.5, **limits),
+    )
+    np.testing.assert_array_equal(
+        evaluate(model, compiled_objectives=cache), evaluate(model)
+    )
+
+    # Any other mean, as that of a message in EP
+    for n_traces, mean in enumerate((0.7123, 0.8431)):
+        step = af.Model(Point, **{
+            name: prior.with_message(
+                prior_cls(mean=mean, sigma=0.5, **limits).message
+            )
+            for name, prior in model.prior_tuples
+        })
+        reused = evaluate(step, compiled_objectives=cache)
+        if n_traces:
+            assert len(traces) == 0
+        np.testing.assert_array_equal(reused, evaluate(step))
+
+
 @pytest.mark.parametrize("kind", ["value_and_grad", "batched_value_and_grad"])
 def test__the_gradient_of_a_log_posterior_is_never_reused(kind):
     # Its last bit could differ from that of one compiled function
@@ -263,8 +333,42 @@ class PriorLatent(af.Latent):
         return (parameters[0] - model.priors_ordered_by_id[0].message.mean,)
 
 
+class TolerantLatent(PriorLatent):
+    """Goes on without the mean if the prior has none."""
+
+    @staticmethod
+    def variables(analysis, parameters, model):
+        latent_traces.append(model)
+        prior = model.priors_ordered_by_id[0]
+        try:
+            spread = prior.message.sigma
+        except Exception:
+            spread = 0.0
+        return (parameters[0] - getattr(prior, "mean", 0.0) + spread,)
+
+
+def scaled_by(state):
+    def variables(analysis, parameters, model):
+        latent_traces.append(model)
+        return (parameters[0] * state["scale"],)
+
+    return variables
+
+
+latent_state = {"scale": 1.0}
+
+
+class ClosureLatent(PriorLatent):
+    """Reads a value that is neither in the analysis nor in the model."""
+
+    variables = staticmethod(scaled_by(latent_state))
+
+
 @pytest.mark.parametrize("batch_mode", ["vmap", "jit"])
-@pytest.mark.parametrize("latent, n_traces", [(WidthLatent, 1), (PriorLatent, None)])
+@pytest.mark.parametrize(
+    "latent, n_traces",
+    [(WidthLatent, 1), (PriorLatent, None), (TolerantLatent, None), (ClosureLatent, None)],
+)
 def test__latent_variables_are_compiled_once(latent, n_traces, batch_mode):
     class LatentAnalysis(CountingAnalysis):
         Latent = latent
@@ -276,6 +380,7 @@ def test__latent_variables_are_compiled_once(latent, n_traces, batch_mode):
 
     for mean, sigma in ((10.0, 3.0), (2.0, 0.1), (5.0, 1.0)):
         step = step_model(model, mean, sigma)
+        latent_state["scale"] = mean
         samples = af.Samples(
             model=step,
             sample_list=af.Sample.from_lists(

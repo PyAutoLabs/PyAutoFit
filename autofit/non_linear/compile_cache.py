@@ -15,11 +15,12 @@ has baked in decides whether it can be reused:
   the order of the vector, and nothing else of it. It is reused.
 - An objective that returns the **log posterior** (MCMC) has the parameters of the priors
   baked in as constants. It is made of the reused log likelihood and a small function with
-  the priors, which is compiled at every step (``Fitness._with_priors``). Its gradient,
-  which only the minimizers use, is never put in the cache: EP does not take them.
+  the priors, which is compiled at every step (``Fitness._with_priors``), unless the two
+  would share an expression (``shares_a_square``). Its gradient, which only the minimizers
+  use, is never put in the cache: EP does not take them.
 - The function of the **latent variables** (``analysis.latent``) is given a model, and could
   read the parameters of its priors. It is compiled with a model whose priors have none. If
-  that fails it is compiled at every step.
+  it asks for one it is compiled at every step.
 
 A search that compiles its own loop around the likelihood (NUTS, SMC, NSS and
 ``MultiStartGradient``) still compiles that loop at every step.
@@ -383,6 +384,7 @@ class CompiledObjectives:
         analysis,
         build: Callable,
         same_analysis: bool = True,
+        also: Optional[Callable] = None,
     ) -> Optional[Callable]:
         """
         The compiled objective of ``key`` for this ``model`` and ``analysis``: the one kept
@@ -401,13 +403,16 @@ class CompiledObjectives:
         same_analysis
             Whether the analysis also has to be the same object. ``False`` for a fallback
             analysis, which may be made anew at every step.
+        also
+            A function baked into the objective besides the analysis, compared in full.
 
         Returns
         -------
-        ``None`` if the model or the analysis cannot be fingerprinted.
+        ``None`` if the model, the analysis or ``also`` cannot be fingerprinted.
         """
-        fingerprints = fingerprint_of(model, priors_by_id=True), fingerprint_of(analysis)
-        if None in fingerprints:
+        baked_in = fingerprint_of(model, priors_by_id=True), fingerprint_of(also)
+        fingerprints = baked_in, fingerprint_of(analysis)
+        if None in (*baked_in, fingerprints[1]):
             self._entries.pop(key, None)
             return None
 
@@ -459,13 +464,119 @@ def reuse_for_latents(compiled_objectives: Optional[CompiledObjectives]):
         _latent_objectives.reset(token)
 
 
+#: Arrays of constants with more elements are data, which XLA does not take apart.
+_MAX_CONSTANTS = 100
+
+#: Operations whose constants are not subtracted from anything.
+_NOT_AN_OFFSET = frozenset(
+    ("pow", "integer_pow", "mul", "div", "max", "min", "gt", "ge", "lt", "le", "eq", "ne")
+)
+
+
+def _constants_in(jaxpr, constants=()) -> set:
+    """
+    The magnitudes of the numbers written in a traced function, in any function it calls and
+    in its small arrays, other than those of `_NOT_AN_OFFSET`.
+    """
+    values = [constant for constant in constants if np.size(constant) <= _MAX_CONSTANTS]
+    found = set()
+    for equation in jaxpr.eqns:
+        if equation.primitive.name not in _NOT_AN_OFFSET:
+            # A literal is the only variable with a value
+            values.extend(v.val for v in equation.invars if hasattr(v, "val"))
+        parameters = list(equation.params.values())
+        while parameters:
+            parameter = parameters.pop()
+            if isinstance(parameter, (tuple, list)):
+                parameters.extend(parameter)
+            elif hasattr(getattr(parameter, "jaxpr", parameter), "eqns"):
+                found |= _constants_in(
+                    getattr(parameter, "jaxpr", parameter),
+                    getattr(parameter, "consts", ()),
+                )
+
+    for value in values:
+        value = np.asarray(value)
+        if value.dtype.kind in "iuf" and value.size <= _MAX_CONSTANTS:
+            found.update(np.abs(value.astype(np.float32)).ravel().tolist())
+    return found
+
+
+def _squared_means(model) -> set:
+    """
+    The magnitude of every ``mean`` in a log prior ``-(x - mean) ** 2 / (2 * sigma ** 2)`` of
+    the ``model``, where ``x`` may also be the logarithm of the parameter.
+    """
+    from autofit.mapper.prior.log_gaussian import LogGaussianPrior
+    from autofit.messages.normal import NormalMessage
+    from autofit.messages.truncated_normal import TruncatedNormalMessage
+
+    means = set()
+    for prior in model.priors:
+        message = prior.message
+        if isinstance(prior, LogGaussianPrior):
+            message = getattr(message, "base_message", message)
+        if isinstance(message, (NormalMessage, TruncatedNormalMessage)):
+            means.add(abs(float(np.float32(message.mean))))
+    return means
+
+
+def shares_a_square(model, log_likelihood: Callable, parameters) -> bool:
+    """
+    Whether the log likelihood may hold the same ``(x - mean) ** 2`` as a log prior of ``model``.
+
+    In one compiled function XLA works out such a square once and combines it with the
+    operations around it. In two functions it cannot, and the last bit of the log posterior
+    can differ. It takes a mean of zero, as any likelihood may square a parameter, or a mean
+    that is written in the likelihood. Neither is likely for the mean of an EP message.
+
+    Parameters
+    ----------
+    model
+        The model of this step, with its priors.
+    log_likelihood
+        The jitted log likelihood. It is traced if it has not been for such ``parameters``,
+        and that trace serves the next call too.
+    parameters
+        What it is called with.
+    """
+    means = _squared_means(model)
+    if not means:
+        return False
+    if 0.0 in means:
+        return True
+
+    traced = log_likelihood.trace(parameters).jaxpr
+    return not means.isdisjoint(_constants_in(traced.jaxpr, traced.consts))
+
+
+class _DistributionRead(BaseException):
+    """
+    A function that may be reused asked for the distribution of a prior.
+    """
+
+
+class _NoDistribution:
+    """
+    Stands for the distribution of a prior in a function that is reused.
+
+    What it raises is not an ``AttributeError`` or any other ``Exception``, so that neither
+    ``getattr(prior, "mean", 0.0)`` nor an ``except Exception`` goes on without the value.
+    """
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        raise _DistributionRead(name)
+
+
 def _without_distributions(model):
     """
     A copy of ``model`` whose priors have an id but no distribution.
     """
     model = copy.deepcopy(model)
     for prior in model.priors:
-        prior.message = None
+        prior.message = _NoDistribution()
         # Not None: `Prior.has_constructor_message` is then False, as in every EP step
         prior._constructor_message = _raw_object
     return model
@@ -513,10 +624,11 @@ def compiled_latents(
 
     try:
         reused = compiled_objectives.objective(
-            key=("latent variables", batch_mode, variables),
+            key=("latent variables", batch_mode),
             model=model,
             analysis=analysis,
             build=build,
+            also=variables,
         )
     except Exception:
         # A model that has to have distributions to be copied
@@ -531,9 +643,9 @@ def compiled_latents(
         if not own:
             try:
                 return reused(parameters)
-            except Exception:
-                # They may read the distribution of a prior. If the cause is another one,
-                # it is raised again by the function that is not reused.
+            except (_DistributionRead, Exception):
+                # If it is not that they read the distribution of a prior, the cause is
+                # raised again by the function that is not reused.
                 own.append(new())
         return own[0](parameters)
 

@@ -19,7 +19,7 @@ from autofit.text import text_util
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.jax.gradient import validate_gradient_mode
-from autofit.non_linear.compile_cache import CompiledObjectives
+from autofit.non_linear.compile_cache import CompiledObjectives, shares_a_square
 from autofit.non_linear.jax_compile import log_on_first_compile
 from autofit.non_linear.objective import (
     BATCHED,
@@ -1589,9 +1589,11 @@ class Fitness:
 
         The priors, the factor of -2 and the assertions of this step are compiled into a
         second function, by the same operations as in `call`. The figure of merit is then
-        equal to the last bit to that of one compiled function. It would not be if the
-        parameters of the priors were arguments: XLA rounds an expression of constants, such
-        as `2 * sigma**2`, in another way.
+        equal to the last bit to that of one compiled function, unless a prior and the
+        likelihood square the same expression (`compile_cache.shares_a_square`): then the
+        objective is that one function. Nor would it be if the parameters of the priors were
+        arguments: XLA rounds an expression of constants, such as `2 * sigma**2`, in another
+        way.
 
         Parameters
         ----------
@@ -1611,16 +1613,30 @@ class Fitness:
             return self._figure_of_merit_from(value, parameters, assertions_satisfied)
 
         finish = jax.jit(jax.vmap(finish) if kind == BATCHED else finish)
-        in_a_trace = jax_objective(self.call, kind)
+        one_function = jax_objective(self.call, kind)
+        shares = []
+
+        def in_one_function(parameters):
+            if not shares:
+                shares.append(
+                    shares_a_square(
+                        self.model,
+                        log_likelihood.__wrapped__,
+                        jax.ShapeDtypeStruct(parameters.shape, parameters.dtype),
+                    )
+                )
+            return shares[0]
 
         def objective(parameters):
-            if isinstance(parameters, jax.core.Tracer):
-                # A search that compiles its own loop (NUTS) gains nothing from the reused
-                # likelihood, and may differentiate the objective.
-                return in_a_trace(parameters)
+            # A search that compiles its own loop (NUTS) gains nothing from the reused
+            # likelihood, and may differentiate the objective.
+            if isinstance(parameters, jax.core.Tracer) or in_one_function(parameters):
+                return one_function(parameters)
             return finish(log_likelihood(parameters), parameters)
 
         def unlogged(parameters):
+            if in_one_function(parameters):
+                return one_function.__wrapped__(parameters)
             return finish(log_likelihood.__wrapped__(parameters), parameters)
 
         # What `log_on_first_compile` offers: the objective without the compile log. The
