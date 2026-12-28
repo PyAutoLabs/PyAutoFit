@@ -29,7 +29,8 @@ MIN_DISPLACEMENT = 0.1
 MIN_SLOPE_RATIO = 0.25
 
 
-def _uses_finite_differences(factor) -> bool:
+def uses_finite_differences(factor) -> bool:
+    """Whether a factor is differentiated by the forward differences of `Factor`."""
     return (
         isinstance(factor, Factor)
         and not factor._vjp
@@ -90,7 +91,7 @@ def lost_gradient_variable(factor_approx, state, widths) -> Optional[Variable]:
         The standard deviation of the mean field, for each free variable.
     """
     factor = getattr(factor_approx, "factor", None)
-    if not _uses_finite_differences(factor) or factor.deterministic_variables:
+    if not uses_finite_differences(factor) or factor.deterministic_variables:
         return None
 
     values = {**factor_approx.fixed_values, **state.parameters}

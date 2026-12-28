@@ -66,6 +66,7 @@ import numpy as np
 
 from autofit import exc
 from autofit.graphical.laplace import newton
+from autofit.graphical.laplace.unconstrained import UnconstrainedMessage
 from autofit.graphical.mean_field import MeanField
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
 from autofit.mapper.variable import Variable
@@ -101,8 +102,8 @@ MAX_PASSES = 4
 NEWTON_DECREMENT_TOL = 1e-12
 MAX_NEWTON_POLISH = 20
 
-#: Largest finite-difference step of a transformed inner variable, as a fraction
-#: of its conditional width.
+#: Largest finite-difference step of an inner variable that is integrated in another
+#: coordinate than its own, as a fraction of its conditional width.
 MAX_STEP_FRACTION = 0.05
 
 # Order-3 (probabilists') Gauss–Hermite rule: exact to the fifth moment of N(0, 1)
@@ -345,7 +346,8 @@ class _OuterAxis:
         kw = message._support_kwargs
         lo = max(lo, float(kw.get("lower_limit", -math.inf)))
         hi = min(hi, float(kw.get("upper_limit", math.inf)))
-        if is_scale:
+        if is_scale and not isinstance(message, UnconstrainedMessage):
+            # An unconstrained coordinate is that of a positive value anywhere
             if self.transformed:
                 lo, hi = _scale_base_support(message, lo, hi)
             else:
@@ -468,7 +470,9 @@ class MomentProjection:
                 [
                     np.full(
                         np.size(self.start[v]),
-                        isinstance(mean_field[v], TransformedMessage),
+                        isinstance(
+                            mean_field[v], (TransformedMessage, UnconstrainedMessage)
+                        ),
                     )
                     for v in self.shapes
                 ]

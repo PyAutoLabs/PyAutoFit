@@ -85,7 +85,17 @@ class GammaMessage(AbstractMessage):
         return np.random.gamma(a1, scale=1 / b1, size=shape)
 
     @classmethod
-    def from_mode(cls, mode, covariance, **kwargs):
+    def from_mode(
+        cls, mode, covariance, lower_limit=None, upper_limit=None, **kwargs
+    ):
+        """
+        The message with the mean ``mode`` and the variance ``covariance``.
+
+        For a Normal message these are its mode and curvature too, which gives the method
+        its name. Here they are not: the mode and curvature of a skewed density have to be
+        turned into a mean and variance first (`graphical.laplace.unconstrained`). The
+        limits every message is given are the support, which a Gamma message has anyway.
+        """
         m, V = cls._get_mean_variance(mode, covariance)
 
         # Match the requested mean m and variance V, consistent with the Normal
