@@ -69,6 +69,10 @@ N_SEEDS = 32
 N_INNER_SEEDS = 8
 #: The most peaks of one lattice that are looked for at the next value of the scale.
 MAX_PEAKS = 8
+#: Two peaks are the same if they are closer than this, and one is looked for with this
+#: width at first. Both are relative to the width of the density.
+PEAK_DISTANCE = 1.0
+PEAK_WIDTH = 0.05
 #: A lattice shows the density at a seed if that at a corner of the cell around it is at
 #: most this much lower (nats).
 SEED_TOL = 1.0
@@ -288,7 +292,8 @@ class Lattice:
                 for n in self._neighbours
             )
         ]
-        peaks = sorted(peaks, key=self.values.get, reverse=True)[:MAX_PEAKS]
+        if len(peaks) > MAX_PEAKS:
+            raise _Unreliable(f"it has more than {MAX_PEAKS} peaks along the others")
         return self._nodes(peaks)
 
     def _moments_or_none(self) -> Optional[_Moments]:
@@ -361,6 +366,8 @@ class ScaleLattice(Lattice):
         # At each outer value: the nodes and weights of the lattice, and its peaks
         self._inner: Dict[float, Tuple[np.ndarray, np.ndarray]] = {}
         self._peaks: Dict[float, np.ndarray] = {}
+        # and the points it started from, as those next to it have peaks there
+        self._starts: Dict[float, List[np.ndarray]] = {}
         self._n_inner = 0
         super().__init__(
             self._log_marginal,
@@ -436,19 +443,19 @@ class ScaleLattice(Lattice):
     def _log_marginal(self, points: np.ndarray) -> np.ndarray:
         return np.array([self._sum_others(outer) for (outer,) in points])
 
-    def _sum_others(self, outer: float, peaks=()) -> float:
+    def _sum_others(self, outer: float) -> float:
         """
-        The log of the density at ``outer`` summed over the other parameters, on a lattice
-        that also starts from ``peaks``.
+        The log of the density at ``outer`` summed over the other parameters.
         """
         log_density = self._inner_density(outer)
+        starts = self._starts.setdefault(outer, [])
         mode, chol = self._nearest_mode(outer)
         # In whitened coordinates, as the covariance can be singular to rounding
         lattice = Lattice(
             lambda z: log_density(mode + z @ chol.T),
             np.zeros(len(mode)),
             np.eye(len(mode)),
-            np.linalg.solve(chol, (np.array([*self.inner_seeds, *peaks]) - mode).T).T,
+            np.linalg.solve(chol, (np.array([*self.inner_seeds, *starts]) - mode).T).T,
             max_points=MAX_POINTS,
             drop=INNER_DROP,
         )
@@ -467,19 +474,20 @@ class ScaleLattice(Lattice):
         The peaks at the outer value ``beside`` that the lattice at ``outer`` has not found.
         """
         _, _, chol = min(self._modes, key=lambda m: abs(m[0] - outer))
-        _, _, chol_beside = min(self._modes, key=lambda m: abs(m[0] - beside))
         log_density = self._inner_density(outer)
-        known, missed = list(self._peaks[outer]), []
+        known, missed = [*self._peaks[outer], *self._starts[outer]], []
 
         def is_known(peak):
             return any(
-                np.max(np.abs(np.linalg.solve(chol, peak - other))) < 3 for other in known
+                np.max(np.abs(np.linalg.solve(chol, peak - other))) < PEAK_DISTANCE
+                for other in known
             )
 
         for peak in self._peaks[beside]:
             if is_known(peak):
                 continue
-            peak, _ = self._inner_mode(log_density, peak, chol_beside)
+            # From a narrow width, so as not to step over a narrow peak
+            peak, _ = self._inner_mode(log_density, peak, PEAK_WIDTH * chol)
             if is_known(peak):
                 continue
             (value, *others) = log_density(np.array([peak, *self._peaks[outer]]))
@@ -503,7 +511,8 @@ class ScaleLattice(Lattice):
                     missed = self._missed_peaks(outer, beside)
                     if missed:
                         found = True
-                        self.values[key] = self._sum_others(outer, missed)
+                        self._starts[outer].extend(missed)
+                        self.values[key] = self._sum_others(outer)
             if not found:
                 return
             super()._grow(self.values)

@@ -277,6 +277,48 @@ def test__scale_of_a_variable_with_two_peaks(width):
     )
 
 
+@pytest.mark.parametrize(
+    "centres, widths, log_weights",
+    [
+        ((0.76, 0.95, 1.86), (0.15, 0.15, 1.0), (1.9, 1.1, -1.1)),
+        ((-1.0, 0.6), (1.0, 0.05), (0.0, 0.0)),
+    ],
+)
+def test__scale_of_a_variable_with_peaks_of_different_widths(
+    centres, widths, log_weights
+):
+    """
+    A search for a peak can end on the side of a wide one, which is no peak to follow, or
+    step over a narrow one.
+    """
+    centres, widths, log_weights = map(np.array, (centres, widths, log_weights))
+
+    projection, status = project(
+        lambda s, m: special.logsumexp(
+            log_weights + stats.norm.logpdf(m, centres, widths * s + 1e-3)
+        ),
+        {x: GammaMessage(1.0, 1.0), y: NormalMessage(0.0, 1.0)},
+    )
+    # Each component times the cavity of `m` is a Gaussian
+    s = np.exp(np.linspace(-25.0, 4.0, 20001))[:, None]
+    variances = (widths * s + 1e-3) ** 2
+    weights = s * np.exp(
+        log_weights - s + stats.norm.logpdf(centres, 0.0, np.sqrt(1 + variances))
+    )
+    weights /= weights.sum()
+    means = centres / (1 + variances)
+    mean_s, mean_m = (weights * s).sum(), (weights * means).sum()
+    square = (weights * (means**2 + variances / (1 + variances))).sum()
+
+    assert "kept" not in status.messages[-1]
+    assert projection[x].mean == pytest.approx(mean_s, rel=2e-3)
+    assert projection[x].variance == pytest.approx(
+        (weights * (s - mean_s) ** 2).sum(), rel=2e-3
+    )
+    assert projection[y].mean == pytest.approx(mean_m, abs=2e-3)
+    assert projection[y].variance == pytest.approx(square - mean_m**2, rel=2e-3)
+
+
 @pytest.mark.parametrize("n", [40, 65])
 @pytest.mark.parametrize(
     "function",
