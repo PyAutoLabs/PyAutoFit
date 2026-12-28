@@ -233,7 +233,7 @@ class AbstractBFGS(NonLinearSearch):
                 f"af.{type(self).__name__} ignores {', '.join(names)}: "
                 f"scipy's {self.method} method has no such option.",
                 # The user's own line, not the wrappers of a search's constructor.
-                skip_file_prefixes=(os.path.dirname(af_file),),
+                skip_file_prefixes=(os.path.dirname(af_file) + os.sep,),
             )
 
     @property

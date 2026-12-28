@@ -1,4 +1,5 @@
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -78,6 +79,17 @@ def test__scipy_knows_every_option_it_is_passed(cls):
         )
 
     assert result.x == pytest.approx(np.ones(2), abs=1e-4)
+
+
+def test__bfgs_warning_names_a_script_in_a_folder_beside_the_package():
+    # The folder's name starts with the package's, as that of a clone of a workspace does.
+    script = f"{Path(af.__file__).parent}_workspace/fit.py"
+    code = compile("import autofit as af\naf.BFGS(ftol=1e-3)\n", script, "exec")
+
+    with pytest.warns(UserWarning, match="af.BFGS ignores ftol: ") as record:
+        exec(code, {})
+
+    assert (record[0].filename, record[0].lineno) == (script, 2)
 
 
 def test__bfgs_warns_of_an_explicit_option_it_does_not_have():
