@@ -386,3 +386,15 @@ def test__variable_without_a_cavity_message_is_refined():
         )
     )
     assert _is_refined(status)
+
+
+def test__likelihood_far_outside_the_cavity_is_cheap():
+    x = graph.Variable("x")
+    calls = []
+
+    def function(x):
+        calls.append(x)
+        return -0.5 * ((x - 3000.0) / 0.01) ** 2
+
+    _project(function, {x: NormalMessage(0.0, 1.0)})
+    assert len(calls) < 1500

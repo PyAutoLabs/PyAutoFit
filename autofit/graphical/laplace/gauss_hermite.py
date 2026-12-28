@@ -69,6 +69,8 @@ LINE_RANGE = 6.0
 LINE_STEPS = 5
 # How fast its steps grow outside that range
 LINE_GROWTH = 1.15
+# The most points it has there on each side, which reach about 17 widths of the cavity
+MAX_OUTER_POINTS = 250
 
 
 class _Unreliable(Exception):
@@ -119,9 +121,9 @@ def fallback_reason(factor_approx, mean_field, max_size: int) -> Optional[str]:
 
 def _line_grid(step: float, centre: float, width: float) -> np.ndarray:
     """
-    A grid with this ``step`` within ``LINE_RANGE`` of 0. Its steps then grow until it
-    covers the cavity, which has this ``centre`` and ``width``, up to the same share of
-    ``width``.
+    A grid with this ``step`` within ``LINE_RANGE`` of 0. Its steps then grow, up to the
+    same share of ``width``, until it covers the cavity of this ``centre`` and ``width``
+    or has ``MAX_OUTER_POINTS`` on a side.
     """
     n = round(LINE_RANGE / step)
     inner = step * np.arange(-n, n + 1)
@@ -130,7 +132,7 @@ def _line_grid(step: float, centre: float, width: float) -> np.ndarray:
 
     def outer(end):
         x, h, points = inner[-1], step, []
-        while x < end:
+        while x < end and len(points) < MAX_OUTER_POINTS:
             h = max(step, min(h * LINE_GROWTH, step * width))
             x += h
             points.append(x)
