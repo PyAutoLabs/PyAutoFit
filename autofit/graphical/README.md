@@ -258,7 +258,9 @@ message of zero precision (`zeros_like`), and counts as a flat density of 1 in
       Var[y] = g σ² + g² diag(A P⁻¹ Aᵀ)
       log Ẑₐ = log N( m_y ; A m_x + b, diag(σ² + v_y) + A V_x Aᵀ )
 
-  `P⁻¹` is full, and `Var[y]` is taken over all of it; it is cut to its
+  A `y` that no other factor constrains (`v_y = ∞`) is a prediction: `x` keeps
+  its cavity and `log Ẑₐ = 0`. An `x` that neither this factor nor a prior
+  determines is an error. `P⁻¹` is full, and `Var[y]` is taken over all of it; it is cut to its
   diagonal only in the messages returned for `x`. Two factors that share two
   or more elements of `x` therefore lose their correlation: the means EP
   converges to are still exact, the variances are not. `log Ẑₐ` includes the

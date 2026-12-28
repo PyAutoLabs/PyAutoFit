@@ -6,7 +6,14 @@ from autofit.graphical.factor_graphs.factor import Factor
 from autofit.mapper.variable import Variable
 from autofit.messages.normal import NormalMessage
 
-from .utils import LOG_2PI, fixed_array, flat_natural_parameters, normal_messages
+from .utils import (
+    LOG_2PI,
+    broadcast_setting,
+    check_variables,
+    fixed_array,
+    flat_natural_parameters,
+    normal_messages,
+)
 
 
 class _LinearGaussian:
@@ -57,7 +64,7 @@ class _LinearGaussian:
         """
         if not self.normalised:
             return 0.0
-        sigma = np.broadcast_to(self.sigma, y_shape)
+        sigma = broadcast_setting("sigma", self.sigma, y_shape)
         return -np.sum(np.log(sigma)) - 0.5 * sigma.size * LOG_2PI
 
     def _residual(self, args) -> np.ndarray:
@@ -66,13 +73,13 @@ class _LinearGaussian:
         """
         xs, y = self._split(args)
         y_shape = np.shape(y)
-        residual = self.b - y
+        residual = broadcast_setting("b", self.b, y_shape) - y
         for matrix, x in zip(self.matrices, xs):
             self._check_shape(matrix, np.shape(x), y_shape)
             residual = residual + (
                 x if matrix is None else np.tensordot(matrix, x, axes=np.ndim(x))
             )
-        return residual / self.sigma
+        return residual / broadcast_setting("sigma", self.sigma, y_shape)
 
     def __call__(self, *args) -> float:
         residual = self._residual(args)
@@ -106,15 +113,20 @@ class _LinearGaussian:
         The tilted distribution is a Gaussian whose covariance is full. `y` is
         integrated out first, which leaves the precision matrix of all the `x`,
 
-            P = diag(1 / v_x) + A^T diag(1 / (sigma^2 + v_y)) A
+            P = J^T J,    J = [ A / sqrt(sigma^2 + v_y) ; diag(1 / sqrt(v_x)) ]
 
-        with `v_y = 0` for data. The mean and variance of `y` are then taken over that
-        full covariance; only the marginals returned are cut to a diagonal.
+        with `v_y = 0` for data. It is inverted through the QR decomposition of `J`:
+        `P` itself has the square of its condition number, which is large when the data
+        leave a combination of the `x` to a prior much wider than `sigma`. The mean and
+        variance of `y` are then taken over the full covariance; only the marginals
+        returned are cut to a diagonal.
+
+        A `y` that no other factor constrains is predicted: it has no weight in `J`.
 
         The log of the integral of the tilted distribution is the `log_norm` of the
         first message.
         """
-        from scipy.linalg import cho_factor, solve_triangular
+        from scipy.linalg import qr, solve_triangular
 
         xs, y = self._split(cavity)
         y_shape = np.shape(y)
@@ -127,59 +139,67 @@ class _LinearGaussian:
                 np.eye(size) if matrix is None else matrix.reshape(size, x.size)
             )
         A = np.concatenate(design, axis=1)
-        b = np.broadcast_to(self.b, y_shape).ravel()
-        s2 = np.broadcast_to(self.sigma, y_shape).ravel() ** 2
+        b = broadcast_setting("b", self.b, y_shape).ravel()
+        s2 = broadcast_setting("sigma", self.sigma, y_shape).ravel() ** 2
 
-        eta_x, precision_x = np.concatenate([flat_natural_parameters(x) for x in xs], axis=1)
         # A variable no other factor constrains has a flat cavity, of density 1.
-        flat = precision_x == 0.0
-        mean_x = np.where(flat, 0.0, eta_x / np.where(flat, 1.0, precision_x))
+        eta_x, precision_x = np.concatenate([flat_natural_parameters(x) for x in xs], axis=1)
+        flat_x = precision_x == 0.0
+        mean_x = eta_x / np.where(flat_x, 1.0, precision_x)
 
         if self.y is None:
             eta_y, precision_y = flat_natural_parameters(y)
-            if (precision_y == 0.0).any():
-                raise ValueError(
-                    "y is constrained by no other factor, so this one says nothing "
-                    "about x: leave it out of the graph"
-                )
-            mean_y, variance_y = eta_y / precision_y, 1.0 / precision_y
+            flat_y = precision_y == 0.0
+            mean_y = eta_y / np.where(flat_y, 1.0, precision_y)
+            # `v_y / (sigma^2 + v_y)` and `1 / (sigma^2 + v_y)`, for an infinite `v_y` too.
+            gain = 1.0 / (1.0 + s2 * precision_y)
+            weight = gain * precision_y
         else:
-            mean_y, variance_y = np.ravel(y), 0.0
+            flat_y = np.zeros(size, dtype=bool)
+            mean_y, weight = np.ravel(y), 1.0 / s2
 
-        weight = 1.0 / (s2 + variance_y)
         residual = mean_y - A @ mean_x - b
 
-        # Scaled to a unit diagonal, so a mix of large and small x is well conditioned.
-        P = np.diag(precision_x) + (A * weight[:, None]).T @ A
-        diagonal = np.diagonal(P)
-        if not (diagonal > 0.0).all():
-            raise ValueError("x is not determined by the factor and the other factors")
-        scale = diagonal ** -0.5
-        L, _ = cho_factor(P * scale * scale[:, None], lower=True)
-        L = np.tril(L)
+        # The columns are scaled to unit length, so a mix of large and small x is well
+        # conditioned.
+        J = np.concatenate([A * np.sqrt(weight)[:, None], np.diag(np.sqrt(precision_x))])
+        length = np.sqrt(np.sum(J ** 2, axis=0))
+        J /= np.where(length > 0.0, length, 1.0)
+        # Any prior, however wide, makes the posterior proper. Without one it is this
+        # factor that has to determine x.
+        n_flat = np.sum(flat_x)
+        if n_flat and np.linalg.matrix_rank(J[:, flat_x]) < n_flat:
+            raise ValueError(
+                "x is not determined: no other factor constrains some of its elements, "
+                "and this one leaves a combination of them free"
+            )
+        # With pivoting, and the rows of the data first, the much smaller rows of a wide
+        # prior are not lost.
+        Q, R, order = qr(J, mode="economic", pivoting=True)
 
-        # The covariance of x is `root.T @ root`.
-        root = solve_triangular(L, np.diag(scale), lower=True)
-        shift = root.T @ (root @ (A.T @ (weight * residual)))
+        # The covariance of x is `root @ root.T`.
+        root = np.empty_like(R)
+        root[order] = solve_triangular(R, np.eye(len(R)))
+        root /= length[:, None]
+        shift = root @ (Q[:size].T @ (np.sqrt(weight) * residual))
         posterior_mean = mean_x + shift
 
         # Both quadratic terms are positive, so nothing cancels.
         log_norm = 0.5 * (
-            np.sum(np.log(weight) - LOG_2PI)
-            + np.sum(np.log(precision_x[~flat]))
-            + np.sum(flat) * LOG_2PI
-            + 2 * np.sum(np.log(scale) - np.log(np.diagonal(L)))
+            np.sum(np.log(weight[~flat_y]) - LOG_2PI)
+            + np.sum(np.log(precision_x[~flat_x]))
+            + np.sum(flat_x) * LOG_2PI
+            - 2 * np.sum(np.log(length) + np.log(np.abs(np.diagonal(R))))
             - np.sum(weight * (residual - A @ shift) ** 2)
             - np.sum(precision_x * shift ** 2)
         )
         if not self.normalised:
             log_norm += 0.5 * np.sum(np.log(s2) + LOG_2PI)
 
-        means, variances = [posterior_mean], [np.sum(root ** 2, axis=0)]
+        means, variances = [posterior_mean], [np.sum(root ** 2, axis=1)]
         if self.y is None:
-            gain = variance_y / (s2 + variance_y)
-            means.append(gain * (A @ posterior_mean + b) + (1 - gain) * mean_y)
-            variances.append(gain * s2 + gain ** 2 * np.sum((root @ A.T) ** 2, axis=0))
+            means.append(gain * (A @ posterior_mean + b) + s2 * weight * mean_y)
+            variances.append(gain * s2 + gain ** 2 * np.sum((A @ root) ** 2, axis=1))
 
         return normal_messages(
             np.concatenate(means), np.concatenate(variances), cavity, log_norm
@@ -218,6 +238,10 @@ class LinearGaussianFactor(Factor):
         With cavities of any other family the factor is a function with an analytic
         gradient, for an optimiser such as `LaplaceOptimiser`.
 
+        A `y` that no other factor constrains is a prediction: its message is the
+        distribution of `A x + b` with the scatter `sigma`, and the factor changes neither
+        `x` nor the evidence.
+
         The exact update solves for all the elements of `x` at once, at a cost of
         the cube of their number. The factor has no plates, so it cannot be split by a
         `StochasticEPOptimiser`.
@@ -225,7 +249,7 @@ class LinearGaussianFactor(Factor):
         Parameters
         ----------
         x
-            A variable, or several, whose terms `A x` are added.
+            A variable, or a list of several, whose terms `A x` are added.
         y
             Data, or a variable.
         sigma
@@ -234,7 +258,8 @@ class LinearGaussianFactor(Factor):
         A
             The matrix, of shape `y.shape + x.shape`: `(n, p)` for `n` values of `y` and
             a vector of length `p`, and `(p,)` when `y` is a number. `None` is the
-            identity. For several variables, a list with a matrix or `None` for each.
+            identity. For several variables, a list with a matrix or `None` for each,
+            not one array.
         b
             A fixed offset that broadcasts to the shape of `y`. An unknown offset is
                 another `x`.
@@ -248,12 +273,19 @@ class LinearGaussianFactor(Factor):
         if isinstance(x, Variable):
             xs, A = [x], [A]
         else:
-            xs = list(x)
+            xs = list(x) if isinstance(x, (list, tuple)) else [x]
+            if not isinstance(A, (list, tuple, type(None))):
+                raise TypeError(
+                    "with a list of x, A must be a list with a matrix (or None) for each "
+                    f"of them, got {type(A).__name__}"
+                )
             A = [None] * len(xs) if A is None else list(A)
             if not xs or len(A) != len(xs):
                 raise ValueError(
                     f"A must hold one matrix for each x, got {len(A)} for {len(xs)}"
                 )
+
+        check_variables("x", xs, "express a multiple or an offset with A and b")
 
         y_is_variable = isinstance(y, Variable)
         variables = [*xs, y] if y_is_variable else xs
@@ -268,6 +300,12 @@ class LinearGaussianFactor(Factor):
         if not (sigma > 0.0).all():
             raise ValueError("sigma must be positive")
 
+        b = fixed_array("b", b, "pass an unknown offset as another x")
+        if not y_is_variable:
+            y = fixed_array("y", y, "pass it alone")
+            sigma = broadcast_setting("sigma", sigma, y.shape)
+            b = broadcast_setting("b", b, y.shape)
+
         function = _LinearGaussian(
             matrices=[
                 None
@@ -275,8 +313,8 @@ class LinearGaussianFactor(Factor):
                 else fixed_array("A", matrix, "the factor must be linear")
                 for matrix in A
             ],
-            b=fixed_array("b", b, "pass an unknown offset as another x"),
-            y=None if y_is_variable else fixed_array("y", y, "pass it alone"),
+            b=b,
+            y=None if y_is_variable else y,
             sigma=sigma,
             normalised=normalised,
         )

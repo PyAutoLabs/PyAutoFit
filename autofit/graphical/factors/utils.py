@@ -30,6 +30,30 @@ def fixed_array(name: str, value, advice: str) -> np.ndarray:
     return array
 
 
+def broadcast_setting(name: str, value: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
+    """
+    A setting of a factor broadcast to the shape of the value it applies to. A larger
+    one is refused, as it would count that value more than once.
+    """
+    try:
+        return np.broadcast_to(value, shape)
+    except ValueError as e:
+        raise ValueError(
+            f"{name} has shape {value.shape}, which does not broadcast to {shape}"
+        ) from e
+
+
+def check_variables(name: str, variables: Sequence, advice: str):
+    """
+    Refuse anything but variables, such as a number or arithmetic on a prior.
+    """
+    for variable in variables:
+        if not isinstance(variable, Variable):
+            raise TypeError(
+                f"{name} must be a variable, got {type(variable).__name__}: {advice}"
+            )
+
+
 def flat_natural_parameters(message: NormalMessage) -> np.ndarray:
     """
     The flattened `mean / variance` and `1 / variance` of a message, which are finite

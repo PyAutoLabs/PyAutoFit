@@ -438,12 +438,127 @@ def test_arguments_that_do_not_fit(w, theta, w_message, theta_message):
             factor(cavity.mean)
 
 
-def test_an_unconstrained_y_is_refused(w, theta, w_message, theta_message):
-    factor = g.LinearGaussianFactor(w, y=theta, sigma=1.0, A=X)
-    cavity = MeanField({w: w_message, theta: theta_message.zeros_like()})
+@pytest.mark.parametrize("normalised", [True, False])
+def test_an_unconstrained_y_is_predicted(w, theta, w_message, theta_message, normalised):
+    """
+    A y that no other factor constrains integrates to one whatever x is.
+    """
+    factor = g.LinearGaussianFactor(
+        w, y=theta, sigma=SIGMA, A=X, b=OFFSET, normalised=normalised
+    )
+    projection = factor.calc_exact_projection(
+        MeanField({w: w_message, theta: theta_message.zeros_like()})
+    )
 
-    with pytest.raises(ValueError, match="constrained by no other factor"):
-        factor.calc_exact_projection(cavity)
+    assert projection[w].mean == pytest.approx(W_MEAN)
+    assert projection[w].sigma == pytest.approx(W_STD)
+    assert projection[theta].mean == pytest.approx(X @ W_MEAN + OFFSET)
+    assert projection[theta].variance == pytest.approx(SIGMA ** 2 + X ** 2 @ W_STD ** 2)
+    constant = 0.0 if normalised else np.sum(np.log(SIGMA * np.sqrt(2 * np.pi)))
+    assert projection.log_norm == pytest.approx(constant, abs=1e-10)
+
+
+def test_a_prediction_in_a_graph(w, theta):
+    """
+    Its factor changes neither the fit nor the evidence, wherever the messages start.
+    """
+    fit = g.LinearGaussianFactor(w, y=1.4, sigma=0.5, name="data")
+    prediction = g.LinearGaussianFactor(w, y=theta, sigma=0.5, A=2.0, name="prediction")
+    graph = NormalMessage(1.0, 1.0).as_factor(w, name="prior") * fit * prediction
+    _, approx = _fit(graph, {w: NormalMessage(50.0, 1.0), theta: NormalMessage(0.0, 1.0)})
+
+    mean, variance = (1.0 + 1.4 / 0.25) / 5.0, 1.0 / 5.0
+    assert approx.mean_field[w].mean == pytest.approx(mean)
+    assert approx.mean_field[w].variance == pytest.approx(variance)
+    assert approx.mean_field[theta].mean == pytest.approx(2.0 * mean)
+    assert approx.mean_field[theta].variance == pytest.approx(0.25 + 4.0 * variance)
+    assert approx.log_evidence == pytest.approx(
+        stats.norm.logpdf(1.4, 1.0, 1.25 ** 0.5)
+    )
+
+
+@pytest.mark.parametrize("prior, sigma", [(1e3, 1e-4), (1e5, 1e-3), (1e6, 1e-6)])
+def test_a_wide_prior_on_what_the_data_leave_free(w, prior, sigma):
+    """
+    One value of a sum of two weights. Their difference is left to the prior, and the
+    precision matrix is singular in double precision.
+    """
+    factor = g.LinearGaussianFactor(w, y=3.0, sigma=sigma, A=[1.0, 1.0])
+    projection = factor.calc_exact_projection(
+        MeanField({w: NormalMessage(np.zeros(2), np.full(2, prior))})
+    )
+
+    marginal = 2 * prior ** 2 + sigma ** 2
+    assert projection[w].mean == pytest.approx(np.full(2, 3.0 * prior ** 2 / marginal))
+    assert projection[w].variance == pytest.approx(
+        np.full(2, prior ** 2 * (prior ** 2 + sigma ** 2) / marginal)
+    )
+    assert projection.log_norm == pytest.approx(
+        stats.norm.logpdf(3.0, 0.0, marginal ** 0.5)
+    )
+
+
+@pytest.mark.parametrize("n_rows", [1, 2, 6])
+def test_undetermined_weights_are_refused(w, n_rows):
+    """
+    Three flat weights with fewer independent rows of data have no proper posterior.
+    """
+    A = np.random.default_rng(1).normal(size=(n_rows, N_WEIGHTS))
+    A[:, 2] = 0.3 * A[:, 0] + 0.7 * A[:, 1]
+    flat = NormalMessage(np.zeros(N_WEIGHTS), np.ones(N_WEIGHTS)).zeros_like()
+    for matrix in (A, np.random.default_rng(1).normal(size=(2, N_WEIGHTS))):
+        factor = g.LinearGaussianFactor(w, y=np.ones(len(matrix)), sigma=0.5, A=matrix)
+        with pytest.raises(ValueError, match="x is not determined"):
+            factor.calc_exact_projection(MeanField({w: flat}))
+
+
+def test_the_constant_of_every_value_is_left_out(w, theta, w_message, theta_message):
+    """
+    One `sigma` for several values of y, as data and as a variable.
+    """
+    cavity = MeanField({w: w_message, theta: theta_message})
+    for y in (np.ones(N_ROWS), theta):
+        normalised, bare = (
+            g.LinearGaussianFactor(w, y=y, sigma=0.3, A=X, normalised=n)
+            .calc_exact_projection(cavity)
+            .log_norm
+            for n in (True, False)
+        )
+        constant = N_ROWS * np.log(0.3 * np.sqrt(2 * np.pi))
+        assert bare - normalised == pytest.approx(constant)
+
+
+@pytest.mark.parametrize("setting", ["sigma", "b"])
+@pytest.mark.parametrize("y_shape, shape", [((), (3,)), ((3,), (3, 1)), ((3,), (2,))])
+def test_settings_larger_than_y(w, theta, setting, y_shape, shape):
+    """
+    They would count each y several times.
+    """
+    kwargs = {"sigma": 1.0, setting: np.ones(shape)}
+    with pytest.raises(ValueError, match=f"{setting} has shape"):
+        g.LinearGaussianFactor(w, y=np.ones(y_shape), **kwargs)
+
+    factor = g.LinearGaussianFactor(w, y=theta, **kwargs)
+    values = {w: np.zeros(y_shape), theta: np.ones(y_shape)}
+    message = NormalMessage(np.zeros(y_shape)[()], np.ones(y_shape)[()])
+    for call in (
+        lambda: factor(values),
+        lambda: factor.func_jacobian(values),
+        lambda: factor.calc_exact_projection(MeanField({w: message, theta: message})),
+    ):
+        with pytest.raises(ValueError, match=f"{setting} has shape"):
+            call()
+
+
+def test_x_and_its_matrices(w, theta):
+    prior = af.GaussianPrior(0.0, 1.0)
+    for x in (3.0, "w", [w, 3.0], [prior * 2], prior + 1):
+        with pytest.raises(TypeError, match="x must be a variable"):
+            g.LinearGaussianFactor(x, y=0.0, sigma=1.0)
+
+    # A square design matrix is not a matrix for each x.
+    with pytest.raises(TypeError, match="A must be a list"):
+        g.LinearGaussianFactor([w, theta], y=np.zeros(2), sigma=1.0, A=np.eye(2))
 
 
 @pytest.mark.parametrize("duplicate", [deepcopy, lambda f: pickle.loads(pickle.dumps(f))])
