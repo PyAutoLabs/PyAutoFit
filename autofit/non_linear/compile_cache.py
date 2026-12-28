@@ -31,6 +31,7 @@ from types import (
     BuiltinFunctionType,
     FunctionType,
     MemberDescriptorType,
+    MethodType,
     ModuleType,
 )
 from typing import Callable, Hashable, Optional
@@ -55,8 +56,11 @@ class _Digest:
         self._hash = hashlib.sha256()
 
     def write(self, data) -> int:
+        if isinstance(data, pickle.PickleBuffer):
+            # How an array of 64 KiB or more arrives, which may be in Fortran order
+            data = data.raw()
         self._hash.update(data)
-        return len(data)
+        return memoryview(data).nbytes
 
     def hexdigest(self) -> str:
         return self._hash.hexdigest()
@@ -78,6 +82,8 @@ _TRUSTED_PACKAGES = frozenset(
         "numpy",
         "operator",
         "random",
+        "re",
+        "types",
     )
 )
 
@@ -175,15 +181,22 @@ class _FingerprintPickler(pickle.Pickler):
             self.references.append(obj)
             return "type or module", id(obj)
 
+        if isinstance(obj, MethodType):
+            # Pickled by its name, which can mean another function of the same object
+            return "method", obj.__self__, obj.__func__
+
         if isinstance(obj, (FunctionType, _LRU_CACHE_TYPE)) or _is_jitted(obj):
             if id(obj) in self._described:
                 return "function", id(obj)
             self._described.add(id(obj))
             self.references.append(obj)
             closure = getattr(obj, "__closure__", None) or ()
+            code = getattr(obj, "__code__", None)
+            self.references.append(code)
             return (
                 "function",
                 id(obj),
+                id(code),
                 tuple(cell.cell_contents for cell in closure),
                 getattr(obj, "__defaults__", None),
                 getattr(obj, "__kwdefaults__", None),
@@ -211,6 +224,7 @@ class _FingerprintPickler(pickle.Pickler):
         reaches an instance, and they differ between two EP steps.
         """
         from autofit.mapper.model import AbstractModel
+        from autofit.mapper.prior.tuple_prior import TuplePrior
 
         cls = type(obj)
         # An array of a subclass, e.g. `np.recarray`, does not pickle its attributes.
@@ -218,19 +232,22 @@ class _FingerprintPickler(pickle.Pickler):
         if (
             cls.__module__.partition(".")[0].lstrip("_") in _TRUSTED_PACKAGES
             and not is_array_subclass
+            # A class made by `exec` can say that it is a built-in one
+            and not (cls.__module__ == "builtins" and cls.__flags__ & _HEAP_TYPE)
         ):
             return NotImplemented
 
         content, attributes, slots = _raw_state(obj)
 
-        if self.priors_by_id and isinstance(obj, AbstractModel):
-            ignored = {
-                "id",
-                "_label",
-                "_is_frozen",
-                "_frozen_cache",
-                *cls._cached_property_names(),
-            }
+        if self.priors_by_id and isinstance(obj, (AbstractModel, TuplePrior)):
+            ignored = {"_label", "_is_frozen", "_frozen_cache"}
+            if isinstance(obj, AbstractModel):
+                ignored.update(cls._cached_property_names())
+            if type(attributes.get("id")) is int and "id" not in getattr(
+                obj, "constructor_argument_names", ()
+            ):
+                # Not a parameter of that name
+                ignored.add("id")
             attributes = {
                 key: value for key, value in attributes.items() if key not in ignored
             }

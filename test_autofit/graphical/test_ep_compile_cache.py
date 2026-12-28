@@ -5,6 +5,7 @@ likelihood never carries over anything of an earlier step (``autofit.non_linear.
 Under ``jax.jit`` the Python body of a likelihood runs only while it is traced, so counting
 its calls counts the traces. The JAX trace preflight and the search share one trace.
 """
+import functools
 import gc
 import io
 import logging
@@ -693,3 +694,63 @@ def test__the_cache_is_not_pickled_and_not_part_of_an_identifier():
     assert identity() == before
     assert len(pickle.loads(pickle.dumps(factor)).__dict__["_compiled_objectives"]) == 0
     assert pickle.loads(pickle.dumps(fitness))(VECTOR) == fitness(VECTOR)
+
+
+class Weights:
+    def weight(self, value):
+        return value
+
+
+class RobustWeights(Weights):
+    def weight(self, value):
+        return 10 * value
+
+
+@pytest.mark.parametrize("wrap", [lambda f: f, lambda f: functools.partial(f)])
+def test__bound_methods_of_one_name_are_told_apart(wrap):
+    # Both pickle as `getattr(weights, "weight")`
+    weights = RobustWeights()
+    own, inherited = weights.weight, super(RobustWeights, weights).weight
+    assert fingerprint_of(wrap(own)) == fingerprint_of(wrap(weights.weight))
+    assert fingerprint_of(wrap(own)) != fingerprint_of(wrap(inherited))
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+def test__a_large_dataset_has_a_fingerprint(order):
+    # An array of 64 KiB or more is written as one buffer
+    data = np.asarray(np.arange(20000.0).reshape(100, 200), order=order)
+    before = fingerprint_of(data)
+    assert before is not None and before == fingerprint_of(data.copy(order="K"))
+    data[50, 50] += 1.0
+    assert fingerprint_of(data) != before
+
+
+class TupleComponent:
+    def __init__(self, centre=(0.0, 0.0), id=0.0):
+        self.centre = centre
+        self.id = id
+
+
+def test__tuple_parameters_and_a_parameter_named_id():
+    x, y = af.UniformPrior(0.0, 1.0), af.UniformPrior(0.0, 1.0)
+
+    def model(id):
+        component = af.Model(TupleComponent)
+        component.centre.centre_0, component.centre.centre_1 = x, y
+        component.id = id
+        return component
+
+    first, second = model(1.0), model(1.0)
+    assert first.centre.id != second.centre.id
+    before = fingerprint_of(first, priors_by_id=True)
+    assert fingerprint_of(second, priors_by_id=True) == before
+    assert fingerprint_of(model(3.0), priors_by_id=True) != before
+
+
+def test__replaced_code_is_seen():
+    def function(x):
+        return x
+
+    before = fingerprint_of(function)
+    function.__code__ = (lambda x: 2 * x).__code__
+    assert fingerprint_of(function) != before
