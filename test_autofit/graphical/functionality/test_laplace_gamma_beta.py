@@ -10,7 +10,6 @@ from scipy import integrate, special, stats
 import autofit as af
 from autofit import graphical as g
 from autofit.graphical.expectation_propagation.factor_optimiser import ExactFactorFit
-from autofit.graphical.laplace.unconstrained import LogitMessage, LogMessage
 from autofit.graphical.mean_field import FactorApproximation, MeanField
 from autofit.graphical.utils import StatusFlag
 from autofit.messages.beta import BetaMessage
@@ -284,13 +283,16 @@ def test__moments_projection():
 
 
 @pytest.mark.parametrize(
-    "cls, message",
+    "name, message",
     [
-        (LogMessage, GammaMessage(np.array([0.4, 3.0]), np.array([2.0, 0.1]))),
-        (LogitMessage, BetaMessage(np.array([0.4, 30.0]), np.array([2.0, 0.6]))),
+        ("LogMessage", GammaMessage(np.array([0.4, 3.0]), np.array([2.0, 0.1]))),
+        ("LogitMessage", BetaMessage(np.array([0.4, 30.0]), np.array([2.0, 0.6]))),
     ],
 )
-def test__coordinates(cls, message):
+def test__coordinates(name, message):
+    from autofit.graphical.laplace import unconstrained
+
+    cls = getattr(unconstrained, name)
     matched = cls.like(message).matched()
     assert matched.alpha == pytest.approx(message.alpha)
     assert matched.beta == pytest.approx(message.beta)

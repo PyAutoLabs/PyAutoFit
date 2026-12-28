@@ -208,7 +208,7 @@ tilted distribution is then *fitted* by the factor's optimiser:
   `n_gauss_hermite` being set: for one parameter the fine grid of its line
   check is summed in place of the rule, for two 11 and then 21 nodes are tried,
   for three 11. Each update therefore costs about 200 to 400 factor calls for
-  one parameter, 700 to 3000 for two and 6000 for three. `n_gauss_hermite=0`
+  one parameter, 700 to 3000 for two and 4000 for three. `n_gauss_hermite=0`
   turns it off. Then, and where the rule does not apply or fails its checks, the
   projection is the message whose own density of u has the mode and curvature
   of p̂: `α = 1/s²`, `β = α e^{−m}` for a mode `m` and inverse curvature `s²` in
