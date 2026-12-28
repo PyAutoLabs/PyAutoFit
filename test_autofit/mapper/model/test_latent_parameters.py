@@ -324,3 +324,13 @@ def test__latent_parameters__root_group_does_not_collide_with_a_component_named_
         "model": [0, 1],
         "model_root": [2],
     }
+
+
+def test__a_prior_is_not_taken_for_a_fixed_value():
+    from autofit.mapper.prior_model.latent_parameters import _flat_fixed_values
+
+    model = af.Model(
+        MockComponent, centre=af.LogUniformPrior(1.0, 100.0), comp=(1.0, 2.0)
+    )
+
+    assert _flat_fixed_values(model) == {"comp_0": 1.0, "comp_1": 2.0}

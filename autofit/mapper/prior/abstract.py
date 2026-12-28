@@ -376,7 +376,8 @@ class Prior(Variable, ABC, ArithmeticMixin):
         pass
 
     def __float__(self):
-        return self.value_for(0.5)
+        # ``value_for`` may return a ``np.float64``, which Python deprecates here.
+        return float(self.value_for(0.5))
 
     @classmethod
     def from_dict(
