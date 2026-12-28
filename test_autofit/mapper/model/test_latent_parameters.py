@@ -334,3 +334,13 @@ def test__a_prior_is_not_taken_for_a_fixed_value():
     )
 
     assert _flat_fixed_values(model) == {"comp_0": 1.0, "comp_1": 2.0}
+
+
+def test__a_prior_inside_a_tuple_is_not_taken_for_a_fixed_value():
+    from autofit.mapper.prior_model.latent_parameters import _flat_fixed_values
+
+    model = af.Model(
+        MockComponent, centre=(af.UniformPrior(0.0, 2.0), 1.0), comp=(1.0, 2.0)
+    )
+
+    assert _flat_fixed_values(model) == {"centre_1": 1.0, "comp_0": 1.0, "comp_1": 2.0}

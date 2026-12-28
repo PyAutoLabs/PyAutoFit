@@ -210,14 +210,16 @@ def _flat_fixed_values(owner) -> Dict[str, float]:
     for name, value in vars(owner).items():
         if name.startswith("_") or name in ("cls", "id"):
             continue
+        # ``float`` of a prior is its median, which is not a fixed value.
         if isinstance(value, tuple):
             for i, item in enumerate(value):
+                if isinstance(item, Prior):
+                    continue
                 try:
                     values[f"{name}_{i}"] = float(item)
                 except (TypeError, ValueError):
                     pass
             continue
-        # ``float`` of a prior is its median, which is not a fixed value.
         if isinstance(value, (bool, Prior)):
             continue
         try:
