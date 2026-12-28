@@ -5,6 +5,7 @@ variables, and every factor-keyed dictionary of an EP run asks for it.
 import copy
 import os
 import pickle
+import random
 import subprocess
 import sys
 
@@ -145,3 +146,24 @@ def test_rebuilt_prior_factors_still_match():
     for a, b in zip(first.factors, second.factors):
         assert a == b and hash(a) == hash(b)
     assert any(a is not b for a, b in zip(first.factors, second.factors))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_argument_names_stay_unique_as_before(seed):
+    """The names are those of the search through a list that the set replaced."""
+    rng = random.Random(seed)
+    names = [rng.choice("ab") + "_" * rng.randrange(4) for _ in range(12)]
+    given = ["a", "b_"][: rng.randrange(3)]
+    expected = list(given)
+    for name in names[len(given) :]:
+        while name in expected:
+            name += "_"
+        expected.append(name)
+
+    factor = Factor(
+        lambda *args: 0.0,
+        *(graph.Variable(name) for name in names),
+        name="f",
+        arg_names=list(given),
+    )
+    assert list(factor.arg_names) == expected
