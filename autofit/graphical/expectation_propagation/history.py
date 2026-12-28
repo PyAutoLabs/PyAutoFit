@@ -214,13 +214,10 @@ def _divergence(message, other) -> float:
     """
     The largest KL(message || other) of the elements of a message, or infinity where it
     cannot be trusted: an undefined or negative value is no evidence of convergence.
-
-    `TruncatedNormalMessage.kl` can be wrong, and even minus infinity, far outside the
-    limits, so `exact_kl` is taken of a message that has it.
     """
     message = getattr(message, "base_message", message)
     other = getattr(other, "base_message", other)
-    kl = np.asarray(getattr(message, "exact_kl", message.kl)(other), dtype=float)
+    kl = np.asarray(message.kl(other), dtype=float)
     # Rounding can leave the divergence of two equal messages just below zero
     if not np.all(kl > -1e-6):
         return float("inf")

@@ -580,13 +580,9 @@ smaller tolerance gives the same result.
 **KL direction contract**: `m.kl(other)` means `KL(m ‖ other)`, for every
 message family. `TruncatedNormalMessage.kl` is the KL of the truncated
 densities, not of the Gaussians they are cut from. (Findings F2 and F6 of
-issue #1332, both fixed.) It subtracts normal CDFs, so with the message's
-`mean` more than about 6 `sigma` below the lower limit (or 35 above the upper
-one) it is wrong, and then NaN or infinite, with which Eq. (12) never stops a
-run. Eq. (12a) therefore takes `exact_kl` of truncated messages.
-`TruncatedNormalMessage.exact_kl` is right much further out, with an absolute
-error of about 1e-6 at 1e5 `sigma` that grows as the distance squared; it is not
-the default metric, as that would change when existing runs stop.
+issue #1332, both fixed.) It holds far outside the limits too, with an absolute
+error of about 1e-6 for a `mean` 1e5 `sigma` away that grows as the distance
+squared.
 
 ## 5. Evidence — `EPMeanField.log_evidence`
 

@@ -379,23 +379,25 @@ class TruncatedNormalMessage(AbstractMessage):
 
         return samples
 
-    def kl(self, dist : "TruncatedNormalMessage") -> float:
+    def kl(self, dist: "TruncatedNormalMessage") -> np.ndarray:
         """
-        The exact Kullback-Leibler divergence KL(self || dist) between two
-        truncated Gaussians sharing the same support (#1332 F6).
+        The exact Kullback-Leibler divergence KL(self || dist) between two truncated
+        Gaussians with the same limits (#1332 F6).
 
-        With p, q truncated to the same ``[a, b]``, standardised bounds
-        ``α = (a − μ)/σ``, ``β = (b − μ)/σ``, truncation mass
-        ``Z = Φ(β) − Φ(α)`` and the *truncated* moments ``m_p``, ``V_p`` of p:
+        With p, q truncated to ``[a, b]``, truncation mass ``Z = Φ(β) − Φ(α)`` for the
+        standardised bounds ``α = (a − μ)/σ``, ``β = (b − μ)/σ``, and the *truncated*
+        moments ``m_p``, ``V_p`` of p:
 
             KL(p‖q) = log(σ_q/σ_p) + log(Z_q/Z_p)
                       + ½·[ (V_p + (m_p − μ_q)²)/σ_q² − (V_p + (m_p − μ_p)²)/σ_p² ]
 
         As the bounds recede (Z → 1, m_p → μ_p, V_p → σ_p²) this reduces to the
-        untruncated Gaussian KL. Previously this method *used* the untruncated
-        formula, which degrades as posterior mass approaches the bounds —
-        directly distorting the ``EPHistory`` convergence metric for models
-        built on ``af.TruncatedGaussianPrior`` (e.g. the HowToFit advanced chapter).
+        untruncated Gaussian KL.
+
+        With a mean d `sigma` outside the limits the absolute error is about 1e-16 d^2:
+        1e-6 at d = 1e5. Beyond d = 1e6 it is too large to tell two messages apart, so
+        their divergence is infinite unless they are equal: an EP run must not take
+        rounding for convergence.
 
         Parameters
         ----------
@@ -404,37 +406,39 @@ class TruncatedNormalMessage(AbstractMessage):
 
         Returns
         -------
-        float
-            The KL divergence KL(self || dist).
+        The divergence of each element.
+
+        Raises
+        ------
+        ValueError
+            If the two have different limits.
         """
         if (self.lower_limit != dist.lower_limit) or (self.upper_limit != dist.upper_limit):
             raise ValueError("KL divergence between truncated Gaussians with different support is not implemented.")
 
-        from scipy.stats import truncnorm
-        from autofit.mapper.prior._erf_helpers import _norm_cdf
-
-        a_p = (self.lower_limit - self.mean) / self.sigma
-        b_p = (self.upper_limit - self.mean) / self.sigma
-        a_q = (self.lower_limit - dist.mean) / dist.sigma
-        b_q = (self.upper_limit - dist.mean) / dist.sigma
-
-        log_Z_p = np.log(_norm_cdf(b_p, np) - _norm_cdf(a_p, np))
-        log_Z_q = np.log(_norm_cdf(b_q, np) - _norm_cdf(a_q, np))
-
-        # Truncated mean and variance of p (scipy returns them for the
-        # standardised bounds with loc/scale applied).
-        m_p, V_p = truncnorm.stats(
-            a_p, b_p, loc=self.mean, scale=self.sigma, moments="mv"
+        mean_p, sigma_p = self._parent
+        mean_q, sigma_q = dist._parent
+        m, v, log_z_p = truncated_normal_moments(
+            mean_p, sigma_p, self.lower_limit, self.upper_limit
         )
-
-        e_zp2 = (V_p + (m_p - self.mean) ** 2) / self.sigma**2
-        e_zq2 = (V_p + (m_p - dist.mean) ** 2) / dist.sigma**2
-
-        return (
-            np.log(dist.sigma / self.sigma)
-            + (log_Z_q - log_Z_p)
-            + 0.5 * (e_zq2 - e_zp2)
+        _, _, log_z_q = truncated_normal_moments(
+            mean_q, sigma_q, dist.lower_limit, dist.upper_limit
         )
+        kl = (
+            np.log(sigma_q / sigma_p)
+            + log_z_q
+            - log_z_p
+            + 0.5 * (v + (m - mean_q) ** 2) / sigma_q**2
+            - 0.5 * (v + (m - mean_p) ** 2) / sigma_p**2
+        )
+        distance = np.maximum(
+            *(
+                np.maximum(self.lower_limit - mean, mean - self.upper_limit) / sigma
+                for mean, sigma in ((mean_p, sigma_p), (mean_q, sigma_q))
+            )
+        )
+        is_equal = (mean_p == mean_q) & (sigma_p == sigma_q)
+        return np.where((distance > 1e6) & ~is_equal, np.inf, kl)[()]
 
     @property
     def _parent(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -457,42 +461,6 @@ class TruncatedNormalMessage(AbstractMessage):
             *self._parent, self.lower_limit, self.upper_limit
         )
         return mean, variance
-
-    def exact_kl(self, dist: "TruncatedNormalMessage") -> np.ndarray:
-        """
-        KL(self || dist) between the truncated distributions, also far from the limits.
-
-        `kl` is the same quantity from a difference of normal CDFs. With `mean` more than
-        about 6 `sigma` below the lower limit, or 35 above the upper one, it returns a
-        wrong value, which can be negative, and then NaN or infinity. `kl` decides when
-        an EP run stops and does not call this, as that would change when existing runs
-        stop.
-
-        With a mean d `sigma` outside the limits the absolute error is about 1e-16 d^2:
-        1e-6 at d = 1e5. Beyond d = 1e7 the result is meaningless.
-
-        It is infinite if `dist` does not cover the support of this message.
-        """
-        if (
-            self.lower_limit < dist.lower_limit or self.upper_limit > dist.upper_limit
-        ):
-            return np.full(self.shape, np.inf)[()]
-
-        mean_p, sigma_p = self._parent
-        mean_q, sigma_q = dist._parent
-        m, v, log_z_p = truncated_normal_moments(
-            mean_p, sigma_p, self.lower_limit, self.upper_limit
-        )
-        _, _, log_z_q = truncated_normal_moments(
-            mean_q, sigma_q, dist.lower_limit, dist.upper_limit
-        )
-        return (
-            np.log(sigma_q / sigma_p)
-            + log_z_q
-            - log_z_p
-            + 0.5 * (v + (m - mean_q) ** 2) / sigma_q**2
-            - 0.5 * (v + (m - mean_p) ** 2) / sigma_p**2
-        )
 
     @classmethod
     def from_mode(

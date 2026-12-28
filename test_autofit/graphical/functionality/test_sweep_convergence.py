@@ -251,3 +251,26 @@ def test_a_replaced_projection_is_not_converged(mode):
     )
     optimiser.run(approx, max_steps=8)
     assert n_sweeps(optimiser) == 8
+
+
+def test_kl_tol_stops_a_run_that_starts_far_outside_the_limits():
+    # The KL of the truncated messages was wrong, then NaN, there, and never small
+    x = graph.Variable("x")
+    limits = dict(lower_limit=0.0, upper_limit=np.inf)
+    factors = [
+        TruncatedNormalMessage(mean, 1.0, **limits).as_factor(x, name=f"f{i}")
+        for i, mean in enumerate((-30.0, -20.0, -25.0))
+    ]
+    approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph(factors), {x: TruncatedNormalMessage(-50.0, 3.0, **limits)}
+    )
+    optimiser = graph.EPOptimiser(
+        approx.factor_graph,
+        default_optimiser=ExactFactorFit(),
+        ep_history=EPHistory(kl_tol=1e-6),
+        paths=False,
+    )
+    result = optimiser.run(approx, max_steps=20)
+
+    assert len(optimiser.diagnostics.factor_rows) <= 9
+    assert result.mean_field[x].mean == pytest.approx(-25.0, abs=1e-3)
