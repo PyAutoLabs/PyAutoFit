@@ -314,6 +314,7 @@ def factor_step(factor_approx, optimiser, model_approx=None):
         ValueError,
         ArithmeticError,
         RuntimeError,
+        exc.FitException,
         exc.InitializerException,
         exc.ProjectionException,
     ) as e:
@@ -329,6 +330,9 @@ def factor_step(factor_approx, optimiser, model_approx=None):
         # when one factor's weighted samples project to non-finite sufficient
         # statistics: a non-finite projection of one factor's samples is a
         # failed sweep update, not a failed graph fit, and takes the same path.
+        #
+        # `FitException` is how a likelihood asks a search to resample. A Laplace fit
+        # has nothing to resample, so there it reaches this point.
         logger.exception(e)
         status = Status(
             success=False,

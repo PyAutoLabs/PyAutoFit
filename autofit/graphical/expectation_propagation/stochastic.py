@@ -43,6 +43,7 @@ class StochasticEPOptimiser(EPOptimiser):
             ValueError,
             ArithmeticError,
             RuntimeError,
+            exc.FitException,
             exc.InitializerException,
         ) as e:
             logger.exception(e)

@@ -934,3 +934,37 @@ def test_stochastic_factor_step_survives_a_raising_optimiser():
     assert status.flag is StatusFlag.EXCEPTION
     assert not status.success and not status.updated
     assert "experienced error" in status.messages[0]
+
+
+def _refuses_low_values(x):
+    if np.any(x < 1.0):
+        raise exc.FitException("resample")
+    return -0.5 * np.sum((x - 3.0) ** 2)
+
+
+@pytest.mark.parametrize("stochastic", [False, True])
+def test_fit_exception_under_laplace_does_not_abort_the_fit(stochastic):
+    obs = graph.Plate(name="obs")
+    x, y = graph.Variable("x", obs), graph.Variable("y", obs)
+    unit = NormalMessage(np.zeros(2), np.ones(2))
+    refusing = graph.Factor(_refuses_low_values, x, name="refusing")
+    fitted = NormalMessage(np.full(2, 2.0), np.ones(2)).as_factor(y, name="fitted")
+    model_approx = graph.EPMeanField.from_approx_dists(
+        graph.FactorGraph([refusing, fitted]),
+        {x: unit, y: unit},
+    )
+    kwargs = dict(default_optimiser=graph.LaplaceOptimiser(), paths=False)
+    if stochastic:
+        optimiser = graph.StochasticEPOptimiser(model_approx.factor_graph, **kwargs)
+        result = optimiser.run(model_approx, [{obs: [0, 1]}] * 2)
+    else:
+        optimiser = graph.EPOptimiser(model_approx.factor_graph, **kwargs)
+        result = optimiser.run(model_approx, max_steps=2)
+
+    flags = {
+        factor.name: {status.flag for _, status in history.history}
+        for factor, history in optimiser.ep_history.items()
+    }
+    assert flags["refusing"] == {StatusFlag.EXCEPTION}
+    # The other factor is still fitted
+    assert result.mean_field[y].mean == pytest.approx(2.0, abs=1e-3)
