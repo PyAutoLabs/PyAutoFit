@@ -723,7 +723,21 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         """
         This mean field divided by the cavity, damped by ``delta``.
         """
-        if isinstance(delta, MeanField) or delta < 1:
+        if isinstance(delta, MeanField):
+            damped = (
+                self ** delta * last_dist ** (1 - delta)
+            ) / cavity_dist ** delta
+            # A message to the power zero has no finite mean, so an undamped
+            # variable must not multiply by one.
+            undamped = {v for v in self if np.all(delta[v] == 1)}
+            if undamped:
+                quotient = self / cavity_dist
+                damped = type(self)(
+                    {v: (quotient if v in undamped else damped)[v] for v in self},
+                    log_norm=damped.log_norm,
+                )
+            return damped
+        if delta < 1:
             return (
                 self ** delta * last_dist ** (1 - delta)
             ) / cavity_dist ** delta

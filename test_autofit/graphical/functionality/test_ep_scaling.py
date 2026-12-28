@@ -517,3 +517,18 @@ def test_versions_share_their_messages():
     finally:
         tracemalloc.stop()
     assert size / len(projections) < 10_000
+
+
+def test_dynamic_updater_updates_every_variable():
+    """
+    ``DynamicUpdater()`` gives the variables in the fewest factors a delta of
+    exactly one, and their updates have to be accepted.
+    """
+    approx = make_star()
+    opt, result = run(approx, updater=UPDATERS["dynamic"](), max_steps=40)
+    _, undamped = run(approx, max_steps=40)
+
+    assert {row["flag"] for row in opt.diagnostics.factor_rows} == {"SUCCESS"}
+    for variable, message in undamped.mean_field.items():
+        assert result.mean_field[variable].mean == pytest.approx(message.mean, rel=1e-4)
+        assert result.mean_field[variable].sigma == pytest.approx(message.sigma, rel=1e-4)
