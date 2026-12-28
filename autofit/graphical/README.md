@@ -308,7 +308,8 @@ the likelihood and the priors together. Set
 `PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=0` to compile the log posterior as one
 function at every step. The function of the latent variables
 is traced at every step, and compiled only if its trace has changed, for
-instance as it reads the distribution of a prior. (EP takes no minimizers, as
+instance as it reads the distribution of a prior, or if it uses a JAX callback.
+(EP takes no minimizers, as
 they give no widths.) Still compiled at every step are the loops that NUTS, SMC
 and NSS compile around the likelihood, and factors that are handed the EP state
 (`EPAnalysisFactor`). The likelihood is compiled again when the factor's
