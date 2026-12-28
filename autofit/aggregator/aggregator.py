@@ -148,7 +148,9 @@ def unzip_directory(
                 except ZIP_READ_ERRORS as e:
                     if on_error == "raise":
                         raise _bad_zip_error(zip_path, e) from e
-                    logger.warning(f"Skipping unreadable zip {zip_path}: {e}")
+                    logger.warning(
+                        f"Skipping unreadable zip {zip_path}: {type(e).__name__}: {e}"
+                    )
                     errors.append((zip_path, e))
 
     return errors
@@ -348,7 +350,8 @@ class Aggregator:
                             if on_error == "raise":
                                 raise _bad_zip_error(zip_path, e) from e
                             logger.warning(
-                                f"Aggregator: skipping unreadable zip {zip_path}: {e}"
+                                f"Aggregator: skipping unreadable zip {zip_path}: "
+                                f"{type(e).__name__}: {e}"
                             )
                             errors.append((zip_path, e))
                             if not existed:

@@ -26,15 +26,19 @@ DAMAGED_ZIP_ERRORS = (
     zlib.error,
     struct.error,
     # Wrong bytes can name a compression method, a version or a flag that ``zipfile``
-    # does not support, mark a member as encrypted, or make its name undecodable. Python
-    # 3.14 raises ``BadZipFile`` for some of these.
+    # does not support, mark a member as encrypted, or make its name undecodable or empty.
+    # Python 3.14 raises ``BadZipFile`` for some of these.
     NotImplementedError,
     RuntimeError,
-    UnicodeDecodeError,
+    ValueError,
 )
 """
-What reading a damaged zip can raise. An ``OSError`` is not among them: the zip may be
-missing, or healthy on a filesystem that failed for a moment.
+What reading a damaged zip can raise. As ``ValueError`` is among them, keep parsing and
+any other work on what was read out of the ``try``.
+
+An ``OSError`` is not among them: the zip may be missing, or healthy on a filesystem that
+failed for a moment. So the ``OSError`` ("Invalid data stream") of a member whose damaged
+method says bz2 is raised too, as nothing but its text tells it from the others.
 """
 
 
