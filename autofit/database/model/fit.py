@@ -276,6 +276,25 @@ class Fit(Base, fit_interface.Fit):
         Object, uselist=False, foreign_keys=[Object.latent_samples_for_id]
     )
 
+    def _detach(self, column):
+        """
+        Detach the samples which are to be replaced from this row.
+
+        SQLAlchemy only does this if they are loaded. If not they stay attached, and are the
+        ones which are loaded next. Earlier versions left more than one.
+
+        Parameters
+        ----------
+        column
+            The column of ``Object`` with the identifier of the row.
+        """
+        session = sa.orm.object_session(self)
+        if session is None or sa.inspect(self).transient:
+            return
+        with session.no_autoflush:
+            for old in session.query(Object).filter(column == self.id):
+                setattr(old, column.key, None)
+
     @property
     @try_none
     def samples(self) -> Samples:
@@ -283,9 +302,12 @@ class Fit(Base, fit_interface.Fit):
 
     @samples.setter
     def samples(self, samples):
-        self._samples = Object.from_object(
+        # Made first, so that the old samples are kept if there are no new ones.
+        new = Object.from_object(
             EfficientSamples(samples),
         )
+        self._detach(Object.samples_for_id)
+        self._samples = new
 
     @property
     @try_none
@@ -294,7 +316,9 @@ class Fit(Base, fit_interface.Fit):
 
     @latent_samples.setter
     def latent_samples(self, latent_samples):
-        self._latent_samples = Object.from_object(latent_samples.minimise())
+        new = Object.from_object(latent_samples.minimise())
+        self._detach(Object.latent_samples_for_id)
+        self._latent_samples = new
 
     @property
     def info(self):

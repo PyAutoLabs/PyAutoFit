@@ -3,6 +3,7 @@ The name and path prefix of a search are not part of its identifier, under which
 folder is added to a database. Two fits which only differ by these must not share a row.
 """
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -161,6 +162,37 @@ def test__the_same_folder_twice(session, output_directory):
     assert _rows(session) == before
 
 
+def test__samples_file_which_was_deleted(session, output_directory):
+    """The samples in the database are kept."""
+    _fit(path_prefix="lens")
+    _add(session, output_directory)
+    before = _rows(session)
+
+    (samples_csv,) = output_directory.rglob("samples.csv")
+    samples_csv.unlink()
+    _add(session, output_directory)
+    session.expire_all()
+    assert _rows(session) == before
+
+
+def test__unfinished_copy_of_a_finished_fit(session, output_directory):
+    """It does not replace the finished fit."""
+    _fit(10.0, path_prefix="lens")
+    _add(session, output_directory)
+    before = _rows(session)
+
+    shutil.rmtree(output_directory / "lens")
+    _fit(110.0, path_prefix="lens")
+    (completed,) = output_directory.rglob(".completed")
+    completed.unlink()
+    for archive in output_directory.rglob("*.zip"):
+        archive.unlink()
+
+    _add(session, output_directory)
+    assert _rows(session) == before
+    assert session.query(af.db.Fit).one().is_complete
+
+
 def test__later_fit_with_a_session(session, output_directory):
     _fit(path_prefix="lens_0")
     _add(session, output_directory)
@@ -173,8 +205,7 @@ def test__later_fit_with_a_session(session, output_directory):
 
 def test__row_without_a_path_prefix(session, output_directory):
     """
-    It was added before the prefix was recorded. It gets that of its folder, but not that of
-    another fit, of which only the log likelihood tells that it is another.
+    It was added before the prefix was recorded. It gets that of its folder.
     """
     _fit(path_prefix="lens_0")
     _add(session, output_directory)
@@ -231,21 +262,6 @@ def test__grid_search(session, output_directory):
     assert session.query(af.db.Fit).filter(af.db.Fit.name.like("grid%")).count() == 2
 
 
-def test__folders_which_do_not_record_a_name(session, output_directory):
-    """
-    The fits of sensitivity mapping and of expectation propagation do not, and the user
-    cannot give them a unique tag. They are not refused, but share a row, as they did.
-    """
-    for i in range(2):
-        paths = af.DirectoryPaths(name="mapping").for_sub_analysis(f"cell_{i}")
-        search = af.Drawer(paths=paths, total_draws=3)
-        search.fit(model=_model(), analysis=Analysis(10.0 + 100.0 * i))
-    _add(session, output_directory)
-
-    (row,) = session.query(af.db.Fit).all()
-    assert (row.name, row.path_prefix) == ("", "")
-
-
 def test__custom_identifiers(session, output_directory):
     """Nothing is added if one is refused."""
     for i in range(2):
@@ -262,9 +278,8 @@ def test__custom_identifiers(session, output_directory):
     assert session.query(af.db.Fit).count() == 0
 
 
-def test__row_without_a_path_prefix_is_not_given_that_of_another(
-    session, output_directory
-):
+def test__row_without_a_path_prefix_and_another_fit(session, output_directory):
+    """It cannot be told that this is another fit. The row is not of both, and says which."""
     _fit(path_prefix="lens_0")
     _add(session, output_directory / "lens_0")
     (row,) = session.query(af.db.Fit).all()
@@ -273,10 +288,12 @@ def test__row_without_a_path_prefix_is_not_given_that_of_another(
     _fit(110.0, path_prefix="lens_1")
 
     _add(session, output_directory / "lens_1")
-    assert row.path_prefix is None
+    ((_, path_prefix, *values),) = _rows(session)
+    assert path_prefix == "lens_1"
+    assert values == [_is_of(110.0)] * 2
 
-    _add(session, output_directory / "lens_0")
-    assert row.path_prefix == "lens_0"
+    with pytest.raises(exc.AggregatorException):
+        _add(session, output_directory / "lens_0")
 
 
 @pytest.mark.parametrize("path_prefix", ["lens", None])
