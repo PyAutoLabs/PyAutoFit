@@ -19,6 +19,7 @@ from autofit.graphical.declarative.factor.exact import ExactModelFactor
 from autofit.graphical.expectation_propagation.factor_optimiser import ExactFactorFit
 from autofit.graphical.expectation_propagation.identity import ep_identity_from
 from autofit.messages.normal import NormalMessage
+from autofit.messages.truncated_normal import TruncatedNormalMessage
 
 COVARIATES = np.array([[1.0, -0.7], [1.0, 0.1], [1.0, 0.4], [1.0, 1.3]])
 OBSERVED = np.array([0.2, 1.1, 1.3, 2.9])
@@ -323,6 +324,8 @@ def test__output_folder_depends_on_the_class_and_every_setting():
         lambda: Mirrored(3.0),
         lambda: HoldsAMessage(NormalMessage(0.0, 1.0)),
         lambda: HoldsAMessage(NormalMessage(5.0, 0.1)),
+        lambda: HoldsAMessage(TruncatedNormalMessage(0.0, 1.0, lower_limit=-9.0)),
+        lambda: HoldsAMessage(TruncatedNormalMessage(0.0, 1.0, lower_limit=-8.0)),
         lambda: Linked(times(1.0)),
         lambda: Linked(times(-1.0)),
         lambda: Linked(functools.partial(np.multiply, 2.0)),

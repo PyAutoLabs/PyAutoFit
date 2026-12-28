@@ -33,6 +33,7 @@ def _identity_of(value) -> List[str]:
         return [
             type(base).__name__,
             *_identity_of(list(base.parameters)),
+            *_identity_of([getattr(base, f"{end}_limit", None) for end in ("lower", "upper")]),
             *Identifier(list(getattr(value, "transforms", ()))).hash_list,
         ]
     if isinstance(value, (list, tuple)):
