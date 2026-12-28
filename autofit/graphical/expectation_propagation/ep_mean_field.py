@@ -181,7 +181,9 @@ class EPMeanField(FactorGraph):
         Replace a factor's mean field in this object, or the plates of it at `index`.
 
         The latter writes into the messages themselves, which any version made from
-        this one by an update of another factor shares.
+        this one by an update of another factor shares. The cavities of such a version do
+        not see it for a variable with more than `MAX_DIRECT_MESSAGES` messages, as it
+        keeps their sums.
         """
         if index:
             factor_dist = self._factor_mean_field[factor]

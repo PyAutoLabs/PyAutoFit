@@ -8,6 +8,8 @@ last digits differ.
 """
 import copy
 import csv
+import functools
+import operator
 import pickle
 
 import numpy as np
@@ -17,6 +19,8 @@ import autofit as af
 from autofit import graphical as graph
 from autofit.graphical.expectation_propagation.factor_messages import (
     MAX_DIRECT_MESSAGES,
+    ChangedEvidenceTerms,
+    FactorMessages,
     MessageSums,
     PersistentVector,
     SumTree,
@@ -25,6 +29,8 @@ from autofit.graphical.expectation_propagation.factor_optimiser import (
     AbstractFactorOptimiser,
 )
 from autofit.graphical.expectation_propagation.history import EPHistory
+from autofit.graphical.expectation_propagation.optimiser import DynamicUpdater
+from autofit.graphical.factor_graphs import graph as graph_module
 from autofit.messages.abstract import AbstractMessage
 from autofit.messages.fixed import FixedMessage
 from autofit.messages.gamma import GammaMessage
@@ -788,13 +794,88 @@ def test_nonfinite_terms_of_a_run_are_all_recorded(caplog):
     assert len(warnings) == 1
 
 
-def test_variables_of_a_graph_with_many_factors():
+@pytest.mark.parametrize("n", [8, 10, 15, 50, 200])
+def test_order_of_the_variables_of_a_graph(n):
     """
-    The union of the factors' variables, once worked out pair by pair.
+    The order of the variables sets that of sums and output rows. That of a set depends on
+    how it is made, so it has to be the pairwise union, for any ids of the variables.
     """
-    approx = make_star(50)
-    factors = approx.factor_graph.factors
-    assert approx.factor_graph.all_variables == {
-        v for factor in factors for v in factor.all_variables
-    }
+    for _ in range(20):
+        graph.Variable("shifts the ids")
+        factor_graph = make_star(n).factor_graph
+        expected = functools.reduce(
+            frozenset.union, (factor.all_variables for factor in factor_graph.factors)
+        )
+        assert list(factor_graph.all_variables) == list(expected)
+
+
+def test_variables_of_a_graph_with_very_many_factors(monkeypatch):
+    factor_graph = make_star(50).factor_graph
+    expected = {v for factor in factor_graph.factors for v in factor.all_variables}
+
+    monkeypatch.setattr(graph_module, "MAX_PAIRWISE_UNION", 10)
+    assert factor_graph.all_variables == expected
     assert graph.FactorGraph([]).all_variables == frozenset()
+
+
+def test_messages_of_different_shapes_on_a_hub():
+    approx, v = make_hub(HUB_MESSAGES["array"]())
+    approx._factor_mean_field.marginals
+    factors = approx.factor_graph.factors
+    approx.update_factor_mean_field(
+        factors[3], graph.MeanField({v: NormalMessage(np.zeros(1), np.full(1, 4.0))})
+    )
+    assert approx._factor_mean_field._sums_of(v)[0] is None
+    for factor in (factors[0], factors[3]):
+        messages = approx.factor_mean_field
+        expected = functools.reduce(
+            operator.mul, (messages[f][v] for f in factors if f != factor)
+        )
+        cavity = approx.factor_approximation(factor).cavity_dist[v]
+        np.testing.assert_allclose(cavity.mean, expected.mean, rtol=1e-12)
+        np.testing.assert_allclose(cavity.sigma, expected.sigma, rtol=1e-12)
+
+
+def test_evidence_that_becomes_finite_again():
+    approx = make_star(5)
+    factor = approx.factor_graph.factors[1]
+    dist = approx.factor_mean_field[factor]
+    expected = approx.tracked_log_evidence
+
+    def with_log_norm(version, log_norm):
+        new = graph.MeanField(dict(dist), log_norm=log_norm)
+        return version._factor_mean_field.replaced(factor, new)
+
+    broken = copy.copy(approx)
+    broken._factor_mean_field = with_log_norm(approx, np.nan)
+    assert np.isnan(broken.tracked_log_evidence)
+    mended = copy.copy(approx)
+    mended._factor_mean_field = with_log_norm(broken, dist.log_norm)
+    assert mended.tracked_log_evidence == expected
+
+
+def test_nonfinite_terms_after_an_error(monkeypatch):
+    """
+    A scan that fails is followed by one of all terms, so no term is lost.
+    """
+    messages = make_star(5)._factor_mean_field
+    changed = ChangedEvidenceTerms()
+    changed(messages)
+    assert changed(messages) == ({}, {})
+
+    def fail(self):
+        raise ValueError
+
+    with monkeypatch.context() as patch, pytest.raises(ValueError):
+        patch.setattr(FactorMessages, "variable_evidences", property(fail))
+        changed(messages)
+
+    assert len(changed(messages)[1]) == len(messages)
+
+
+def test_dynamic_updater_needs_a_message_on_every_variable():
+    approx = make_star(3)
+    factor = approx.factor_graph.factors[0]
+    approx._factor_mean_field.layout.min_message_count = 0
+    with pytest.raises(ZeroDivisionError):
+        DynamicUpdater().delta(factor, approx)

@@ -258,6 +258,8 @@ class DynamicUpdater(SimplerUpdater):
         quickly.
         """
         min_value = model_approx.min_message_count
+        if min_value == 0:
+            raise ZeroDivisionError("A variable of the factor graph has no messages")
         return MeanField(
             {
                 variable: self._delta * (min_value / model_approx.message_count(variable))

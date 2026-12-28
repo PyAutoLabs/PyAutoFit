@@ -557,7 +557,10 @@ marginals, the evidence and the KL divergences of the history and of
 the whole graph, or to rounding if a variable has more than 100 messages (§3.1).
 So the cost of an update does not grow with the graph: 1 to 2 ms without the fit
 of the factor, with 800 factors on one variable as with 12,800, also with
-`DynamicUpdater` and with factors that have no evidence.
+`DynamicUpdater` and with factors that have no evidence. There are two
+exceptions. `StochasticEPOptimiser` builds the graph of each subset anew. And
+the messages on a variable are multiplied one by one, whatever their number, if
+they are of different kinds or shapes or have different limits.
 
 Termination when either:
 

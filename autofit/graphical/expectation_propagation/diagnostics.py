@@ -165,6 +165,7 @@ class EPDiagnostics:
             except Exception as e:
                 logger.warning(f"EPDiagnostics: evidence term scan failed: {e}")
                 terms = {}
+                self._changed_evidence_terms = ChangedEvidenceTerms()
             for label, kind in terms.items():
                 self.evidence_nonfinite.setdefault(label, (self._step, kind))
 

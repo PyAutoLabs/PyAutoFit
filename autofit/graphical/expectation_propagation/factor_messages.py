@@ -276,6 +276,10 @@ class FactorLayout:
         # The last set of evidence terms warned about, by `EPMeanField._warn_nonfinite`
         self.reported_nonfinite: Optional[FrozenSet] = None
 
+    def __getstate__(self):
+        # The warnings of another process are not shown in this one
+        return {**self.__dict__, "reported_nonfinite": None}
+
     def has_variables_of(self, other: "FactorLayout") -> bool:
         """
         Whether positions mean the same variables in both layouts.
@@ -637,7 +641,8 @@ class ChangedEvidenceTerms:
         ``{variable: log Zᵢ}`` and ``{factor: log_norm}``, in the order of the graph, for
         the terms that may differ from those of the last call: all in the first.
         """
-        last, self._last = self._last, factor_messages
+        # Taken back at the end: after an error the next call gives all terms
+        last, self._last = self._last, None
         layout = factor_messages.layout
         evidences = factor_messages.variable_evidences
         mean_fields = factor_messages.mean_fields
@@ -648,10 +653,12 @@ class ChangedEvidenceTerms:
                 evidences.diff(last.variable_evidences),
                 mean_fields.diff(last.mean_fields),
             )
-        return (
+        terms = (
             {layout.variables[i]: evidences[i] for i in changed[0]},
             {layout.factors[i]: np.sum(mean_fields[i].log_norm) for i in changed[1]},
         )
+        self._last = factor_messages
+        return terms
 
 
 class MeanFieldKL:
