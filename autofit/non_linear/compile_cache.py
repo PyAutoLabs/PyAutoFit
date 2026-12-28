@@ -13,8 +13,18 @@ has baked in decides whether it can be reused:
 - An objective that returns the **log likelihood** (the nested samplers) maps a physical
   parameter vector to an instance and calls the analysis. It reads the id of each prior, for
   the order of the vector, and nothing else of it. It is reused.
-- An objective that returns the **log posterior** (MCMC, the minimizers) has the parameters
-  of the priors baked in as constants. It is never put in the cache.
+- An objective that returns the **log posterior** (Emcee, Zeus) has the parameters of the
+  priors baked in as constants. It is made of the reused log likelihood and a small function
+  with the priors, and only that is compiled at every step (``Fitness._with_priors``). The
+  last digit of some log posteriors differs from that of one compiled function, which
+  ``PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=0`` brings back. Gradients, which only the minimizers
+  use, are not in the cache: EP does not take them.
+- The function of the **latent variables** (``analysis.latent``) is given a model, and could
+  read the parameters of its priors. It is traced at every step, and compiled only if its
+  trace is not the same as before (``CompiledObjectives.of_same_trace``).
+
+A search that compiles its own loop around the likelihood (NUTS, SMC, NSS and
+``MultiStartGradient``) still compiles that loop at every step.
 
 A reused objective also has the constants, classes and assertions of the model, and the state
 of the analysis, baked in. They are fingerprinted (``fingerprint_of``) at every step and any
@@ -26,6 +36,8 @@ import hashlib
 import os
 import pickle
 from contextlib import contextmanager
+from contextvars import ContextVar
+from enum import Enum
 from functools import lru_cache
 from types import (
     BuiltinFunctionType,
@@ -41,9 +53,15 @@ import numpy as np
 #: Set to ``0`` to compile the likelihood again at every EP factor step.
 EP_COMPILE_CACHE_ENV = "PYAUTO_JAX_EP_COMPILE_CACHE"
 
-#: The most objectives one factor keeps. A search uses one or two kinds, and as many again
-#: if its analysis has a fallback.
-MAX_OBJECTIVES = 4
+#: Set to ``0`` to compile a log posterior again at every EP factor step.
+EP_REUSE_LOG_POSTERIOR_ENV = "PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR"
+
+#: The most objectives one factor keeps, and the most functions of latent variables. A search
+#: uses one or two kinds, and as many again if its analysis has a fallback.
+MAX_OBJECTIVES = 5
+
+#: The ``CompiledObjectives`` for the latent variables of the fit in progress.
+_latent_objectives = ContextVar("latent_objectives", default=None)
 
 
 class _Digest:
@@ -348,7 +366,7 @@ class _Entry:
 class CompiledObjectives:
     def __init__(self):
         """
-        The compiled log likelihood objectives of one EP factor.
+        The compiled log likelihood objectives and latent variables of one EP factor.
 
         It holds the latest objective of each ``key`` and at most ``MAX_OBJECTIVES`` of them.
         An objective closes over its analysis and a copy of the model, never over a
@@ -356,12 +374,13 @@ class CompiledObjectives:
         (PyAutoFit#1631). Pickling or copying a cache gives an empty one.
         """
         self._entries = {}
+        self._traced = {}
 
     def __reduce__(self):
         return CompiledObjectives, ()
 
     def __len__(self):
-        return len(self._entries)
+        return len(self._entries) + len(self._traced)
 
     def objective(
         self,
@@ -393,7 +412,10 @@ class CompiledObjectives:
         -------
         ``None`` if the model or the analysis cannot be fingerprinted.
         """
-        fingerprints = fingerprint_of(model, priors_by_id=True), fingerprint_of(analysis)
+        fingerprints = (
+            fingerprint_of(model, priors_by_id=True),
+            fingerprint_of(analysis),
+        )
         if None in fingerprints:
             self._entries.pop(key, None)
             return None
@@ -409,6 +431,111 @@ class CompiledObjectives:
             del self._entries[next(iter(self._entries))]
 
         return entry.objective
+
+    def of_same_trace(self, key: Hashable, function: Callable, parameters) -> Callable:
+        """
+        The function kept from an earlier step if ``function`` does the same operations with
+        the same constants, else ``function``, which is then kept.
+
+        Parameters
+        ----------
+        key
+            What kind of function it is. One is kept for each ``key`` and shape.
+        function
+            A jitted function, as ``log_on_first_compile`` returns it.
+        parameters
+            What it is to be called with.
+        """
+        jaxpr = function.__wrapped__.trace(parameters).jaxpr
+        key = key, parameters.shape
+        kept = self._traced.pop(key, None)
+        if kept is None or not _is_same(kept[0], jaxpr):
+            kept = jaxpr, function
+
+        self._traced[key] = kept
+        while len(self._traced) > MAX_OBJECTIVES:
+            del self._traced[next(iter(self._traced))]
+
+        return kept[1]
+
+
+#: Parameters of an operation which only matter for its derivative, and are new in every trace.
+_DERIVATIVES = frozenset(
+    ("jvp_jaxpr_fun", "jvp_jaxpr_thunk", "fwd_jaxpr_thunk", "fwd", "bwd", "out_trees")
+)
+
+
+def _is_same(a, b) -> bool:
+    """
+    Whether two traces, or parts of them, are the same: the same operations in the same order
+    on the same variables, with equal constants. ``False`` if that cannot be told.
+    """
+    if type(a) is not type(b):
+        return False
+    if hasattr(a, "eqns"):
+        constants = (list(getattr(jaxpr, "consts", ())) for jaxpr in (a, b))
+        return _is_same(*constants) and _is_same_jaxpr(
+            getattr(a, "jaxpr", a), getattr(b, "jaxpr", b)
+        )
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_is_same, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_is_same(a[key], b[key]) for key in a)
+    if hasattr(a, "dtype") and hasattr(a, "shape"):
+        if a.dtype != b.dtype or a.shape != b.shape:
+            return False
+        try:
+            return np.asarray(a).tobytes() == np.asarray(b).tobytes()
+        except TypeError:
+            # The key of a random number generator
+            return a is b
+    if isinstance(a, float):
+        return a.hex() == b.hex()
+    if a is b:
+        return True
+    # The object of a callback can equal one that holds the priors of another step, as
+    # priors are compared by id.
+    is_plain = isinstance(a, (str, bytes, int, complex, Enum, np.dtype))
+    is_of_jax = type(a).__module__.split(".")[0] in ("jax", "jaxlib")
+    return (is_plain or (is_of_jax and not callable(a))) and bool(a == b)
+
+
+def _is_same_jaxpr(a, b) -> bool:
+    if len(a.eqns) != len(b.eqns):
+        return False
+    same_as = {}
+
+    def is_same_input(v, w):
+        if hasattr(v, "val") or hasattr(w, "val"):
+            return (
+                hasattr(v, "val")
+                and hasattr(w, "val")
+                and v.aval == w.aval
+                and _is_same(v.val, w.val)
+            )
+        return same_as.get(v) is w
+
+    def are_same_outputs(vs, ws):
+        same_as.update(zip(vs, ws))
+        return len(vs) == len(ws) and all(v.aval == w.aval for v, w in zip(vs, ws))
+
+    def are_same_inputs(vs, ws):
+        return len(vs) == len(ws) and all(map(is_same_input, vs, ws))
+
+    def parameters(equation):
+        return {k: v for k, v in equation.params.items() if k not in _DERIVATIVES}
+
+    return (
+        are_same_outputs([*a.constvars, *a.invars], [*b.constvars, *b.invars])
+        and all(
+            v.primitive is w.primitive
+            and are_same_inputs(v.invars, w.invars)
+            and _is_same(parameters(v), parameters(w))
+            and are_same_outputs(v.outvars, w.outvars)
+            for v, w in zip(a.eqns, b.eqns)
+        )
+        and are_same_inputs(a.outvars, b.outvars)
+    )
 
 
 def compiled_objectives_for(factor) -> Optional[CompiledObjectives]:
@@ -432,3 +559,69 @@ def compiled_objectives_for(factor) -> Optional[CompiledObjectives]:
         return None
 
     return factor.__dict__.setdefault("_compiled_objectives", CompiledObjectives())
+
+
+@contextmanager
+def reuse_for_latents(compiled_objectives: Optional[CompiledObjectives]):
+    """
+    ``compiled_latents`` keeps what it compiles in ``compiled_objectives`` in this context.
+    """
+    token = _latent_objectives.set(compiled_objectives)
+    try:
+        yield
+    finally:
+        _latent_objectives.reset(token)
+
+
+def reuses_log_posterior() -> bool:
+    """
+    Whether a log posterior is to be made of the reused log likelihood and a second function.
+
+    In one compiled function the compiler can combine the last operations of the log
+    likelihood with the priors and round once, or work out an ``(x - mean) ** 2`` of both
+    once. In two it cannot, so a log posterior can differ from that without reuse, by a few
+    1e-16 of the log likelihood. ``PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=0`` compiles it as one
+    function at every step.
+    """
+    return os.environ.get(EP_REUSE_LOG_POSTERIOR_ENV, "1") != "0"
+
+
+def compiled_latents(
+    transform: Callable, variables: Callable, analysis, model, batch_mode: str
+) -> Callable:
+    """
+    The compiled function of the latent variables, from an earlier step of this EP factor if
+    it is the same function (``reuse_for_latents``), else a new one.
+
+    Parameters
+    ----------
+    transform
+        Compiles a function of one vector of parameters.
+    variables
+        ``Latent.variables``.
+    analysis
+        The analysis whose latent variables these are.
+    model
+        The model of the samples.
+    batch_mode
+        How ``transform`` evaluates several samples.
+    """
+
+    def compute(parameters):
+        return variables(analysis, parameters, model=model)
+
+    function = transform(compute)
+    compiled_objectives = _latent_objectives.get()
+    if compiled_objectives is None:
+        return function
+
+    kept = {}
+
+    def reused(parameters):
+        if parameters.shape not in kept:
+            kept[parameters.shape] = compiled_objectives.of_same_trace(
+                ("latent variables", batch_mode), function, parameters
+            )
+        return kept[parameters.shape](parameters)
+
+    return reused

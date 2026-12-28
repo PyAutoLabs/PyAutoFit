@@ -5,6 +5,7 @@ likelihood never carries over anything of an earlier step (``autofit.non_linear.
 Under ``jax.jit`` the Python body of a likelihood runs only while it is traced, so counting
 its calls counts the traces. The JAX trace preflight and the search share one trace.
 """
+import dataclasses
 import functools
 import gc
 import io
@@ -21,16 +22,19 @@ import autofit.graphical as g
 from autofit.graphical.expectation_propagation.identity import ep_identity_from
 from autofit.graphical.expectation_propagation.optimiser import SimplerUpdater
 from autofit.mapper.identifier import Identifier
+from autofit.jax.pytrees import enable_pytrees
 from autofit.non_linear.compile_cache import (
     EP_COMPILE_CACHE_ENV,
+    EP_REUSE_LOG_POSTERIOR_ENV,
     MAX_OBJECTIVES,
     CompiledObjectives,
     compiled_objectives_for,
     fingerprint_of,
+    reuse_for_latents,
 )
 from autofit.non_linear.fitness import Fitness
 
-pytest.importorskip("jax")
+jax = pytest.importorskip("jax")
 
 pytestmark = [
     pytest.mark.filterwarnings("ignore::FutureWarning"),
@@ -101,6 +105,7 @@ def searches():
             n_live=20, n_batch=10, n_like_max=60, n_networks=0, seed=1
         ),
         lambda: af.DynestyStatic(nlive=20, maxcall=60, number_of_cores=1, seed=1),
+        lambda: af.Emcee(nwalkers=8, nsteps=12, number_of_cores=1, seed=1),
     ]
 
 
@@ -122,7 +127,9 @@ def ep_run(search, n_factors=2, max_steps=3, factor_cls=g.AnalysisFactor):
 
 
 @pytest.mark.parametrize("make_search", searches())
-def test__one_compile_per_factor_and_the_same_result(make_search, monkeypatch):
+def test__one_compile_per_factor_and_the_same_result(
+    make_search, monkeypatch
+):
     reused, factors, result = ep_run(make_search())
     n_reused = len(traces)
 
@@ -154,22 +161,262 @@ def test__log_likelihood_does_not_depend_on_the_cavity():
     assert values[1][0] == values[1][1]
 
 
+@pytest.mark.parametrize("kind", ["scalar", "batched"])
 @pytest.mark.parametrize("convert_to_chi_squared", [False, True])
-def test__log_posterior_uses_the_cavity_of_its_own_step(convert_to_chi_squared):
+def test__log_posterior_uses_the_cavity_of_its_own_step(
+    convert_to_chi_squared, kind
+):
     model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
+    model.add_assertion(model.centre > model.sigma)
     kwargs = dict(
         fom_is_log_likelihood=False, convert_to_chi_squared=convert_to_chi_squared
     )
+    # The last one violates the assertion
+    vectors = np.array([VECTOR, [12.3, 6.1, 4.7], [3.0, 5.0, 4.0]])
 
-    values = []
-    for mean, sigma in ((10.0, 3.0), (2.0, 0.1)):
+    def evaluate(fitness):
+        objective = fitness.objective(kind)
+        if kind == "batched":
+            return np.asarray(objective(vectors))
+        return np.array([objective(vector) for vector in vectors])
+
+    results = []
+    for mean, sigma in ((10.0, 3.0), (2.0, 0.1), (7.0, 1.7)):
         step = step_model(model, mean, sigma)
-        value = fitness_from(step, analysis, cache, **kwargs)(VECTOR)
-        assert value == Fitness(model=step, analysis=analysis, **kwargs)(VECTOR)
-        values.append(value)
+        step._assertions = model.gathered_assertions()
 
-    assert values[0] != values[1]
+        traces.clear()
+        expected = evaluate(Fitness(model=step, analysis=analysis, **kwargs))
+        n_uncached = len(traces)
+
+        traces.clear()
+        results.append(evaluate(fitness_from(step, analysis, cache, **kwargs)))
+        # Compiled in the first step only
+        assert len(traces) == (0 if len(results) > 1 else n_uncached)
+
+        # Bit-identical, not close.
+        np.testing.assert_array_equal(results[-1], expected)
+
+    assert not np.array_equal(results[0], results[1])
+
+
+class Point:
+    def __init__(self, x=0.0, y=0.0, scale=1.0):
+        self.x = x
+        self.y = y
+        self.scale = scale
+
+
+class RadiusAnalysis(af.Analysis):
+    """The likelihood of a radius around the origin."""
+
+    def __init__(self):
+        super().__init__(use_jax=True)
+
+    def log_likelihood_function(self, instance):
+        traces.append(instance)
+        radius = self._xp.sqrt(instance.x**2 + instance.y**2)
+        return -0.5 * ((radius - 0.4) / 0.05) ** 2 - 0.5 * (instance.scale - 1.0) ** 2
+
+
+@pytest.mark.parametrize("kind", ["scalar", "batched"])
+def test__the_reuse_of_a_log_posterior_can_be_turned_off(kind, monkeypatch):
+    """
+    XLA works out the square of `x` once for a prior centred on 0 and this likelihood, if they
+    are in one function. The last digit of some log posteriors is another one in two.
+    """
+    model = af.Model(
+        Point,
+        x=af.GaussianPrior(mean=0.0, sigma=1.0),
+        y=af.GaussianPrior(mean=0.0, sigma=0.5),
+        scale=af.GaussianPrior(mean=1.1, sigma=0.5),
+    )
+    analysis, cache = RadiusAnalysis(), CompiledObjectives()
+    vectors = np.exp(0.7 * np.random.default_rng(5).normal(size=(500, 3)))
+
+    def evaluate(**kwargs):
+        fitness = Fitness(
+            model=model, analysis=analysis, fom_is_log_likelihood=False, **kwargs
+        )
+        objective = fitness.objective(kind)
+        values = objective(vectors) if kind == "batched" else map(objective, vectors)
+        return np.array([float(value) for value in values])
+
+    expected = evaluate()
+    reused = evaluate(compiled_objectives=cache)
+    assert len(cache) > 0
+    np.testing.assert_allclose(reused, expected, rtol=1e-14)
+
+    cache = CompiledObjectives()
+    monkeypatch.setenv(EP_REUSE_LOG_POSTERIOR_ENV, "0")
+    np.testing.assert_array_equal(evaluate(compiled_objectives=cache), expected)
     assert len(cache) == 0
+
+
+@pytest.mark.parametrize("kind", ["value_and_grad", "batched_value_and_grad"])
+def test__the_gradient_of_a_log_posterior_is_never_reused(kind):
+    # Its last bit could differ from that of one compiled function
+    model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
+
+    fitness = fitness_from(model, analysis, cache, fom_is_log_likelihood=False)
+    fitness.objective(kind)
+
+    assert len(cache) == 1
+
+
+def test__a_log_posterior_inside_another_trace_is_that_of_one_function():
+    # NUTS differentiates it in a loop of its own
+    model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
+    kwargs = dict(fom_is_log_likelihood=False)
+
+    gradients = [
+        jax.jit(jax.grad(fitness.objective("scalar")))(VECTOR)
+        for fitness in (
+            fitness_from(model, analysis, cache, **kwargs),
+            Fitness(model=model, analysis=analysis, **kwargs),
+        )
+    ]
+
+    np.testing.assert_array_equal(*gradients)
+
+
+def test__log_posterior_and_log_likelihood_share_a_compilation():
+    model, analysis, cache = make_model(), make_analysis(), CompiledObjectives()
+
+    log_likelihood = fitness_from(model, analysis, cache)(VECTOR)
+    log_posterior = fitness_from(model, analysis, cache, fom_is_log_likelihood=False)(
+        VECTOR
+    )
+
+    assert len(traces) == 1
+    assert log_posterior == pytest.approx(
+        log_likelihood + sum(model.log_prior_list_from_vector(VECTOR))
+    )
+
+
+class WidthLatent(af.Latent):
+    @staticmethod
+    def keys(analysis):
+        return ["width"]
+
+    @staticmethod
+    def variables(analysis, parameters, model):
+        return (2.0 * model.instance_from_vector(parameters, xp=analysis._xp).sigma,)
+
+
+class PriorLatent(af.Latent):
+    """Reads the distribution of a prior, which is the cavity in an EP step."""
+
+    @staticmethod
+    def keys(analysis):
+        return ["offset"]
+
+    @staticmethod
+    def variables(analysis, parameters, model):
+        return (parameters[0] - model.priors_ordered_by_id[0].message.mean,)
+
+
+class TreeLatent(PriorLatent):
+    """Reads the distribution as JAX does, after `Fitness` has registered the classes."""
+
+    @staticmethod
+    def variables(analysis, parameters, model):
+        import jax
+
+        enable_pytrees()
+        doubled = jax.tree_util.tree_map(lambda value: 2.0 * value, model)
+        return (parameters[0] - doubled.priors_ordered_by_id[0].mean,)
+
+
+@dataclasses.dataclass(frozen=True)
+class TimesMean:
+    prior: af.GaussianPrior
+
+    def __call__(self, value):
+        return np.asarray(value * self.prior.mean)
+
+
+class CallbackLatent(PriorLatent):
+    """The callback equals that of the step before, as priors are compared by their id."""
+
+    @staticmethod
+    def variables(analysis, parameters, model):
+        import jax
+
+        callback = TimesMean(model.priors_ordered_by_id[0])
+        return (
+            jax.pure_callback(
+                callback, parameters[0], parameters[0], vmap_method="sequential"
+            ),
+        )
+
+
+def scaled_by(state):
+    def variables(analysis, parameters, model):
+        return (parameters[0] * state["scale"],)
+
+    return variables
+
+
+latent_state = {"scale": 1.0}
+
+
+class ClosureLatent(PriorLatent):
+    """Reads a value that is neither in the analysis nor in the model."""
+
+    variables = staticmethod(scaled_by(latent_state))
+
+
+@pytest.mark.parametrize("batch_mode", ["vmap", "jit"])
+@pytest.mark.parametrize(
+    "latent, n_compiled",
+    [
+        (WidthLatent, 1),
+        (PriorLatent, 3),
+        (TreeLatent, 3),
+        (CallbackLatent, 3),
+        (ClosureLatent, 3),
+    ],
+)
+def test__latent_variables_are_compiled_once(latent, n_compiled, batch_mode):
+    class LatentAnalysis(CountingAnalysis):
+        Latent = latent
+        LATENT_BATCH_MODE = batch_mode
+
+    model, cache, compiled = make_model(), CompiledObjectives(), []
+    analysis = make_analysis(cls=LatentAnalysis)
+
+    for mean, sigma in ((10.0, 3.0), (2.0, 0.1), (5.0, 1.0)):
+        step = step_model(model, mean, sigma)
+        latent_state["scale"] = mean
+        samples = af.Samples(
+            model=step,
+            sample_list=af.Sample.from_lists(
+                model=step,
+                parameter_lists=[list(VECTOR + i) for i in range(4)],
+                log_likelihood_list=[1.0] * 4,
+                log_prior_list=[0.0] * 4,
+                weight_list=[0.25] * 4,
+            ),
+        )
+        with reuse_for_latents(cache):
+            result = analysis.compute_latent_samples(samples, batch_size=2)
+        ((_, function),) = cache._traced.values()
+        if function not in compiled:
+            compiled.append(function)
+
+        expected = analysis.compute_latent_samples(samples, batch_size=2)
+        assert [s.kwargs for s in result.sample_list] == [
+            s.kwargs for s in expected.sample_list
+        ]
+    assert len(compiled) == n_compiled
+
+
+def test__a_list_of_parameters():
+    model, analysis = make_model(), make_analysis()
+    kwargs = dict(fom_is_log_likelihood=False)
+    objective = fitness_from(model, analysis, CompiledObjectives(), **kwargs).objective
+    assert float(objective("scalar")(list(VECTOR))) == float(objective("scalar")(VECTOR))
 
 
 def test__log_likelihood_and_chi_squared_are_kept_apart():
@@ -641,7 +888,10 @@ def test__numpy_and_hierarchical_factors_have_no_cache():
     assert compiled_objectives_for(hierarchical.factors[0]) is None
 
 
-def test__no_fitness_or_sampler_is_kept(monkeypatch):
+@pytest.mark.parametrize("make_search", searches()[1:])
+def test__no_fitness_or_sampler_is_kept(
+    make_search, monkeypatch
+):
     references = []
     original_init = Fitness.__init__
 
@@ -651,13 +901,14 @@ def test__no_fitness_or_sampler_is_kept(monkeypatch):
 
     monkeypatch.setattr(Fitness, "__init__", recording_init)
 
-    search = searches()[1]()
+    search = make_search()
     _, factors, result = ep_run(search, n_factors=1, max_steps=2)
     gc.collect()
 
     assert len(references) >= 2
     assert all(reference() is None for reference in references)
-    assert len(factors[0].__dict__["_compiled_objectives"]) == 1
+    # The likelihood and the latent variables
+    assert len(factors[0].__dict__["_compiled_objectives"]) == 2
     # An ordinary fit with the same search afterwards does not see the factor's cache.
     assert search._compiled_objectives is None
 
