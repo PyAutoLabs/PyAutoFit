@@ -210,6 +210,12 @@ class Scraper:
 
             try:
                 fit = self._retrieve_model_fit(item)
+                if fit.is_complete and not item.is_complete:
+                    logger.warning(
+                        f"The output at {item.directory} is not finished, so the finished "
+                        f"fit in the database with identifier {fit.id} is kept"
+                    )
+                    continue
                 if max_log_likelihood is not None or fit.max_log_likelihood is None:
                     # The fit was continued or made again. Its samples and files are
                     # replaced below, so all of the row is that of this output.

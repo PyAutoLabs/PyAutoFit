@@ -3,6 +3,7 @@ The name and path prefix of a search are not part of its identifier, under which
 folder is added to a database. Two fits which only differ by these must not share a row.
 """
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -159,6 +160,37 @@ def test__the_same_folder_twice(session, output_directory):
 
     _add(session, output_directory)
     assert _rows(session) == before
+
+
+def test__samples_file_which_was_deleted(session, output_directory):
+    """The samples in the database are kept."""
+    _fit(path_prefix="lens")
+    _add(session, output_directory)
+    before = _rows(session)
+
+    (samples_csv,) = output_directory.rglob("samples.csv")
+    samples_csv.unlink()
+    _add(session, output_directory)
+    session.expire_all()
+    assert _rows(session) == before
+
+
+def test__unfinished_copy_of_a_finished_fit(session, output_directory):
+    """It does not replace the finished fit."""
+    _fit(10.0, path_prefix="lens")
+    _add(session, output_directory)
+    before = _rows(session)
+
+    shutil.rmtree(output_directory / "lens")
+    _fit(110.0, path_prefix="lens")
+    (completed,) = output_directory.rglob(".completed")
+    completed.unlink()
+    for archive in output_directory.rglob("*.zip"):
+        archive.unlink()
+
+    _add(session, output_directory)
+    assert _rows(session) == before
+    assert session.query(af.db.Fit).one().is_complete
 
 
 def test__later_fit_with_a_session(session, output_directory):

@@ -27,7 +27,8 @@ def write_everything(monkeypatch):
 
 
 def _gaussian(normalization=3.0):
-    return af.ex.Gaussian(centre=10.0, normalization=normalization, sigma=2.0)
+    """Not centred where the searches start, or all of their first samples can be alike."""
+    return af.ex.Gaussian(centre=9.0, normalization=normalization, sigma=2.0)
 
 
 def _model(centre=None):

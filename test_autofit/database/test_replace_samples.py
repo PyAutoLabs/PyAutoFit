@@ -61,3 +61,19 @@ def test__replaced_before_the_row_is_written(session, name):
 
     (sample,) = getattr(session.get(af.db.Fit, "fit"), name).sample_list
     assert sample.log_likelihood == 2.0
+
+
+@pytest.mark.parametrize("name", ["samples", "latent_samples"])
+def test__samples_are_kept_if_there_are_no_new_ones(session, name):
+    """The scraper catches this error if an output has no samples file any more."""
+    fit = af.db.Fit(id="fit")
+    session.add(fit)
+    setattr(fit, name, _samples(1.0))
+    session.commit()
+
+    with pytest.raises(AttributeError):
+        setattr(fit, name, None)
+    session.commit()
+
+    (sample,) = getattr(session.get(af.db.Fit, "fit"), name).sample_list
+    assert sample.log_likelihood == 1.0

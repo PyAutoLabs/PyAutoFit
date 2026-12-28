@@ -302,10 +302,12 @@ class Fit(Base, fit_interface.Fit):
 
     @samples.setter
     def samples(self, samples):
-        self._detach(Object.samples_for_id)
-        self._samples = Object.from_object(
+        # Made first, so that the old samples are kept if there are no new ones.
+        new = Object.from_object(
             EfficientSamples(samples),
         )
+        self._detach(Object.samples_for_id)
+        self._samples = new
 
     @property
     @try_none
@@ -314,8 +316,9 @@ class Fit(Base, fit_interface.Fit):
 
     @latent_samples.setter
     def latent_samples(self, latent_samples):
+        new = Object.from_object(latent_samples.minimise())
         self._detach(Object.latent_samples_for_id)
-        self._latent_samples = Object.from_object(latent_samples.minimise())
+        self._latent_samples = new
 
     @property
     def info(self):
