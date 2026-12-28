@@ -28,3 +28,36 @@ def test__replaced_samples_are_not_loaded(session, name):
 
         (sample,) = getattr(session.query(af.db.Fit).one(), name).sample_list
         assert sample.log_likelihood == log_likelihood
+
+
+@pytest.mark.parametrize("name", ["samples", "latent_samples"])
+def test__row_with_more_than_one(session, name):
+    """Earlier versions did not detach the samples which were replaced."""
+    fit = af.db.Fit(id="fit")
+    session.add(fit)
+    setattr(fit, name, _samples(1.0))
+    for log_likelihood in (2.0, 3.0):
+        other = af.db.Fit(id=str(log_likelihood))
+        setattr(other, name, _samples(log_likelihood))
+        session.add(other)
+    session.flush()
+    session.execute(af.db.sa.text(f"UPDATE object SET {name}_for_id = 'fit'"))
+    session.commit()
+
+    setattr(session.get(af.db.Fit, "fit"), name, _samples(4.0))
+    session.commit()
+
+    (sample,) = getattr(session.get(af.db.Fit, "fit"), name).sample_list
+    assert sample.log_likelihood == 4.0
+
+
+@pytest.mark.parametrize("name", ["samples", "latent_samples"])
+def test__replaced_before_the_row_is_written(session, name):
+    fit = af.db.Fit(id="fit")
+    session.add(fit)
+    setattr(fit, name, _samples(1.0))
+    setattr(fit, name, _samples(2.0))
+    session.commit()
+
+    (sample,) = getattr(session.get(af.db.Fit, "fit"), name).sample_list
+    assert sample.log_likelihood == 2.0

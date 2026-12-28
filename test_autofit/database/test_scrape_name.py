@@ -173,8 +173,7 @@ def test__later_fit_with_a_session(session, output_directory):
 
 def test__row_without_a_path_prefix(session, output_directory):
     """
-    It was added before the prefix was recorded. It gets that of its folder, but not that of
-    another fit, of which only the log likelihood tells that it is another.
+    It was added before the prefix was recorded. It gets that of its folder.
     """
     _fit(path_prefix="lens_0")
     _add(session, output_directory)
@@ -247,9 +246,8 @@ def test__custom_identifiers(session, output_directory):
     assert session.query(af.db.Fit).count() == 0
 
 
-def test__row_without_a_path_prefix_is_not_given_that_of_another(
-    session, output_directory
-):
+def test__row_without_a_path_prefix_and_another_fit(session, output_directory):
+    """It cannot be told that this is another fit. The row is not of both, and says which."""
     _fit(path_prefix="lens_0")
     _add(session, output_directory / "lens_0")
     (row,) = session.query(af.db.Fit).all()
@@ -258,10 +256,12 @@ def test__row_without_a_path_prefix_is_not_given_that_of_another(
     _fit(110.0, path_prefix="lens_1")
 
     _add(session, output_directory / "lens_1")
-    assert row.path_prefix is None
+    ((_, path_prefix, *values),) = _rows(session)
+    assert path_prefix == "lens_1"
+    assert values == [_is_of(110.0)] * 2
 
-    _add(session, output_directory / "lens_0")
-    assert row.path_prefix == "lens_0"
+    with pytest.raises(exc.AggregatorException):
+        _add(session, output_directory / "lens_0")
 
 
 @pytest.mark.parametrize("path_prefix", ["lens", None])

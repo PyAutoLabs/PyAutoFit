@@ -210,22 +210,15 @@ class Scraper:
 
             try:
                 fit = self._retrieve_model_fit(item)
-                if (
-                    fit.path_prefix is None
-                    and fit.name is not None
-                    and item.name is not None
-                    and fit.max_log_likelihood == item.max_log_likelihood
-                ):
-                    # Added before the path prefix was recorded. The log likelihood is not
-                    # the same if it was the output of another fit.
-                    fit.path_prefix = _path_prefix_of(item)
-                if not fit.is_complete and (
-                    max_log_likelihood is not None or fit.max_log_likelihood is None
-                ):
-                    # The fit was continued. Its samples and files are replaced below.
+                if max_log_likelihood is not None or fit.max_log_likelihood is None:
+                    # The fit was continued or made again. Its samples and files are
+                    # replaced below, so all of the row is that of this output.
                     fit.is_complete = item.is_complete
                     fit.max_log_likelihood = max_log_likelihood
                     fit.instance = item.instance
+                    if fit.path_prefix is None and None not in (fit.name, item.name):
+                        # Added before the path prefix was recorded.
+                        fit.path_prefix = _path_prefix_of(item)
                 logger.warning(f"Fit already existed with identifier {fit.id}")
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
@@ -342,15 +335,16 @@ def _row_id_of(item: SearchOutput) -> str:
     for folder in directory.parents:
         if (folder / ".is_grid_search").exists():
             # A sensitivity mapping. The fits do not record its unique tag, but this does.
-            run = f"{run} {(folder / '.is_grid_search').read_text()}"
+            run += (folder / ".is_grid_search").read_text()
             break
 
     # The last two folders, or more if the name of a factor has a ``/``. This is only seen
     # if the folder of the run has the name of its identifier.
-    parts = directory.parts
-    place = parts[-2:]
-    if item.parent_identifier in parts[:-2]:
-        place = parts[parts.index(item.parent_identifier) + 1 :]
+    place = directory.parts[-2:]
+    for folder in directory.parents:
+        if folder.name == item.parent_identifier:
+            place = directory.relative_to(folder).parts
+            break
 
     # Not an ``Identifier``, which depends on the config: a row must be found again.
     values = [item.id, run, *place]

@@ -194,6 +194,26 @@ def test__names_of_factors_with_the_same_last_folder(session, output_directory):
     _assert_rows(session, output_directory)
 
 
+def test__copy_of_a_run_in_a_folder_with_its_name(session, output_directory, tmp_path):
+    _ep("run", identifier="run")
+    _add(session, output_directory)
+    shutil.copytree(output_directory / "run" / "ep" / "run", tmp_path / "run")
+    _add(session, tmp_path)
+    _assert_rows(session, output_directory)
+
+
+def test__copy_of_a_cell(session, output_directory, tmp_path):
+    """Without the folder of the mapping, which is that of a grid search."""
+    _map("lens")
+    _add(session, output_directory)
+    before = {row.id for row in _fits(session)}
+
+    (base, *_) = output_directory.rglob("centre_5.0/[[]base]")
+    shutil.copytree(base.parent, tmp_path / base.parent.name)
+    _add(session, tmp_path)
+    assert {row.id for row in _fits(session)} == before
+
+
 def test__runs_with_unique_tags(session, output_directory):
     for i, normalization in enumerate((3.0, 1.5)):
         _ep(f"lens_{i}", normalization=normalization, unique_tag=f"lens_{i}")
@@ -268,7 +288,10 @@ def test__run_which_was_not_finished(session, output_directory, monkeypatch, sam
             assert max(row.samples.log_likelihood_list) == value
 
 
-def test__ordinary_fit_which_was_not_finished(session, output_directory):
+@pytest.mark.parametrize("is_complete", [True, False])
+def test__ordinary_fit_which_was_added_before(session, output_directory, is_complete):
+    """It was made again, or continued. The row gets all of its values."""
+
     def fit(normalization):
         shutil.rmtree(output_directory / "main", ignore_errors=True)
         af.Drawer(name="main", total_draws=3).fit(
@@ -280,7 +303,7 @@ def test__ordinary_fit_which_was_not_finished(session, output_directory):
         (row,) = _fits(session)
         return row
 
-    fit(30.0).is_complete = False
+    fit(30.0).is_complete = is_complete
     session.commit()
 
     assert fit(3.0).is_complete
