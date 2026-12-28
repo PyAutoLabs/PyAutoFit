@@ -106,3 +106,43 @@ def test_stochastic_linear_regression():
         assert mean_field[b_].mean == pytest.approx(mean_b, rel=5e-1), n_batch
         assert mean_field[a_].sigma == pytest.approx(a_std, rel=2.0), n_batch
         assert mean_field[b_].sigma == pytest.approx(b_std, rel=2.0), n_batch
+
+
+class RaisesOnce(graph.LaplaceOptimiser):
+    def __init__(self):
+        super().__init__()
+        self.n_calls = 0
+
+    def optimise(self, *args, **kwargs):
+        self.n_calls += 1
+        if self.n_calls == 1:
+            raise ValueError("failed on purpose")
+        return super().optimise(*args, **kwargs)
+
+
+def test_stochastic_survives_a_factor_that_raises():
+    """
+    A factor whose optimiser raises keeps its previous message, as in `EPOptimiser`.
+    """
+    model_approx = make_model_approx()
+    optimiser = RaisesOnce()
+    ep_opt = graph.StochasticEPOptimiser(
+        model_approx.factor_graph, default_optimiser=optimiser
+    )
+    batches = graph.utils.gen_dict(
+        {
+            obs: graph.utils.gen_subsets(
+                25, n_obs, n_iters=1, rng=np.random.default_rng(1)
+            )
+        }
+    )
+    ep_opt.run(model_approx, batches)
+
+    statuses = [
+        status for _, history in ep_opt.ep_history.items() for _, status in history.history
+    ]
+    failed = [status for status in statuses if not status.success]
+
+    assert optimiser.n_calls > 1
+    assert failed[0].flag is graph.utils.StatusFlag.EXCEPTION
+    assert "failed on purpose" in failed[0].messages[0]

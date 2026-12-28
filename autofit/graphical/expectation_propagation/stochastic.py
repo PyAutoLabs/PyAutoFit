@@ -36,6 +36,8 @@ class StochasticEPOptimiser(EPOptimiser):
                 messages=messages,
                 updated=status.updated,
                 flag=status.flag,
+                result=status.result,
+                changed=status.changed,
             )
         except (
             ValueError,
@@ -46,8 +48,7 @@ class StochasticEPOptimiser(EPOptimiser):
             logger.exception(e)
             status = Status(
                 success=False,
-                messages=status.messages
-                + (f"Factor: {factor} experienced error {e}",),
+                messages=(f"Factor: {factor} experienced error {e}",),
                 updated=False,
                 flag=StatusFlag.EXCEPTION,
             )
