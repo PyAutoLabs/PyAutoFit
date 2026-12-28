@@ -98,6 +98,9 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
                 for prior, message in factor_approx.cavity_dist.arguments.items()
             }
         )
+        # The new model has no assertions, and its priors keep the ids that the
+        # original ones refer to.
+        model._assertions = factor.prior_model.gathered_assertions()
 
         analysis = factor.analysis
 
