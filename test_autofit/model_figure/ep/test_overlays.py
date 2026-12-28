@@ -4,7 +4,7 @@ it is read from, and no change to a figure that asks for none.
 """
 
 import hashlib
-import platform
+import json
 
 import matplotlib
 
@@ -55,42 +55,65 @@ def partial_revert():
     return run_two_variable(PartialRevertFit(reverting="y"))
 
 
-def pixels(figure):
-    figure.canvas.draw()
-    image = np.asarray(figure.canvas.buffer_rgba())
-    matplotlib.pyplot.close(figure)
-    return image
+def rounded(value):
+    if isinstance(value, (tuple, list, np.ndarray)):
+        return [rounded(item) for item in value]
+    return round(float(value), 3) if isinstance(value, (float, np.floating)) else value
 
 
-#: SHA256 of the pixels drawn before the overlays existed (commit be3ec24c0), by matplotlib
-#: version: another version may place text differently.
-PIXELS = {
-    "3.11.2": {
-        "partial_revert": "4e594dc5aaab2ee17c01dc73b9213b8e4922d4b36277301e942e218702c71281",
-        "stalled_plate": "437141db7101e0cb8a2114298f6d5c0ae2d49ef49d14ba774f44c86ecf206694",
+def drawn(figure):
+    """
+    A digest of everything a figure draws: the kind of each artist, its text, colours and
+    line. Not where it is, or the pixels, which depend on the fonts and the machine.
+    """
+    # The hidden ticks, whose number depends on the version of matplotlib
+    ticks = {
+        id(artist)
+        for axes in figure.axes
+        for axis in (axes.xaxis, axes.yaxis)
+        for artist in axis.findobj()
     }
-}
+    artists = []
+    for artist in figure.findobj(lambda artist: id(artist) not in ticks):
+        entry = [type(artist).__name__]
+        for name in (
+            "text",
+            "linewidth",
+            "linestyle",
+            "facecolor",
+            "edgecolor",
+            "color",
+            "fontsize",
+            "alpha",
+            "zorder",
+        ):
+            value = getattr(artist, f"get_{name}", lambda: None)()
+            entry.append(rounded(value))
+        artists.append(json.dumps(entry, default=str))
+    matplotlib.pyplot.close(figure)
+    return hashlib.sha256("\n".join(sorted(artists)).encode()).hexdigest()[:16]
 
 
-@pytest.mark.skipif(
-    matplotlib.__version__ not in PIXELS
-    or (platform.system(), platform.machine()) != ("Linux", "x86_64"),
-    reason="no pixels recorded for this matplotlib",
-)
-@pytest.mark.parametrize("name", ["partial_revert", "stalled_plate"])
-def test_the_figure_without_overlays_has_the_pixels_it_always_had(name, request):
+#: What was drawn before the overlays existed (commit be3ec24c0)
+DRAWN = {"partial_revert": "bdec11ce1e0443bd", "stalled_plate": "8939788d58314f75"}
+
+
+@pytest.mark.parametrize("name", list(DRAWN))
+def test_the_figure_without_overlays_draws_what_it_always_did(name, request):
     if name == "partial_revert":
         plotter, _ = request.getfixturevalue(name)
     else:
         factor_graph, history, _ = request.getfixturevalue(name)
         plotter = af.EPPlotter(factor_graph, ep_history=history)
 
-    image = pixels(plotter.figure(kind="state", format=None))
+    assert drawn(plotter.figure(kind="state", format=None)) == DRAWN[name]
 
-    assert (
-        hashlib.sha256(image.tobytes()).hexdigest()
-        == PIXELS[matplotlib.__version__][name]
-    )
+
+def test_an_overlay_changes_what_is_drawn(partial_revert):
+    plotter, _ = partial_revert
+    for name in ALL:
+        figure = plotter.figure(kind="state", format=None, overlays=(name,))
+        assert drawn(figure) != DRAWN["partial_revert"]
 
 
 def test_no_overlay_is_the_default_and_adds_nothing(partial_revert):
