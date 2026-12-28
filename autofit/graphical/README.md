@@ -203,21 +203,36 @@ tilted distribution is then *fitted* by the factor's optimiser:
   `u = logit x`, as the density `p̂(x(u)) |dx/du|`. In x the density can have its
   mode on a limit, and elsewhere its mode and curvature are not its mean and
   variance. The projection is the message with the mean and variance of x under
-  p̂ (`from_mode`, which takes these two). They are integrated by the
-  Gauss–Hermite rule above, placed in u, which such a factor uses without
-  `n_gauss_hermite` being set: for one parameter the fine grid of its line
-  check is summed in place of the rule, for two 11 and then 21 nodes are tried,
-  for three 11. Each update therefore costs about 200 to 400 factor calls for
-  one parameter, 700 to 3000 for two and 4000 for three. `n_gauss_hermite=0`
-  turns it off. Then, and where the rule does not apply or fails its checks, the
-  projection is the message whose own density of u has the mode and curvature
-  of p̂: `α = 1/s²`, `β = α e^{−m}` for a mode `m` and inverse curvature `s²` in
-  `log x`. That is exact if p̂ is itself a Gamma (Beta) density. On 45 one-parameter
-  test densities with shapes from 0.5 to 20 the integration is within 0.001 std
-  of the mean and 0.1 % of the variance; the mode and curvature in u are off by up
-  to 0.56 std and 84 %, 0.08 std and 2 % in the median. Matching the mean and
-  variance is not quite Eq. (8), which for these families matches
-  `E[log x]` (and `E[log(1 − x)]`) with `E[x]`; the two agree when p̂ is in the family.
+  p̂ (`from_mode`, which takes these two). They come from a quadrature in u,
+  which such a factor uses without `n_gauss_hermite` being set. The first of
+  these that passes its checks is taken (`laplace/gauss_hermite.py`):
+
+  1. One parameter: the fine grid of the line check above, summed in place of
+     the rule. 200 to 500 factor calls per update.
+  2. Parameters that are independent under p̂, such as the elements of an
+     array: such a grid for each, however many there are. 150 to 200 calls per
+     parameter.
+  3. Up to `gauss_hermite_max_size` (3) parameters: the Gauss–Hermite rule with
+     11 nodes. 700 to 1000 calls for two parameters, about 4000 for three.
+  4. One or two scalar Gamma or Beta variables coupled to each other or to
+     other variables, up to `moment_max_size` (4) parameters: the nested
+     quadrature of Eq. (6a) over the Gamma and Beta variables, with a Laplace
+     fit of the others at each node. 3000 calls or more.
+
+  If none does, or with `n_gauss_hermite=0`, the projection is the message
+  whose own density of u has the mode and curvature of p̂: `α = 1/s²`,
+  `β = α e^{−m}` for a mode `m` and inverse curvature `s²` in `log x`. That is
+  exact if p̂ is itself a Gamma (Beta) density, and otherwise can be off by a
+  sizeable part of a std: a warning is logged once per factor. On 45
+  one-parameter test densities with shapes from 0.5 to 20 the grid is within
+  0.001 std of the mean and 0.1 % of the variance; the mode and curvature in u
+  are off by up to 0.56 std and 84 %, 0.08 std and 2 % in the median. If the
+  search in u fails, it is repeated once from the best point of a scan along each
+  parameter. Matching the mean and variance is not quite Eq. (8), which for
+  these families matches `E[log x]` (and `E[log(1 − x)]`) with `E[x]`; the two
+  agree when p̂ is in the family. The quotient of two Gamma or Beta messages
+  need not be a message: a factor that widens or splits its cavity has no valid
+  message of its own (§4), so its update is reverted and it is reported as stale.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
   itself a message of the same family as the cavity

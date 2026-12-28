@@ -14,7 +14,8 @@ that comes out is a `GammaMessage` or `BetaMessage` again, in one of two ways:
 
 - **Weighted nodes** (`laplace.gauss_hermite`, `laplace.moments`): the message with the
   mean and variance of x under the nodes. By default the Laplace fit of such a factor is
-  refined by the Gauss-Hermite rule, unlike that of a factor of Normal variables.
+  refined by the quadratures of `laplace.gauss_hermite`, unlike that of a factor of Normal
+  variables.
 - **A mode and curvature in u**, where the refinement does not apply or is not reliable:
   the message whose own density of u has that mode and curvature. This is exact when the
   tilted density is a Gamma or Beta density itself, whatever its skewness.
@@ -32,6 +33,17 @@ from autofit.mapper.variable_operator import VariableData
 from autofit.messages.beta import BetaMessage
 from autofit.messages.gamma import GammaMessage
 from autofit.messages.normal import NormalMessage
+
+
+#: `_scanned_start` looks at this many points on each side of the start, over this many
+#: widths of the message, and goes through the parameters at most this often.
+SCAN_POINTS = 20
+SCAN_RANGE = 10.0
+SCAN_ROUNDS = 3
+
+# A value is kept off the limits of its support, which it would round to far in a tail
+_ABOVE_ZERO = np.finfo(float).tiny
+_BELOW_ONE = np.nextafter(1.0, 0.0)
 
 
 class UnconstrainedMessage(NormalMessage):
@@ -117,8 +129,11 @@ class LogMessage(UnconstrainedMessage):
     """``u = log x`` of a Gamma variable, whose density of u is ∝ exp(αu − βeᵘ)."""
 
     family = GammaMessage
-    to_physical = staticmethod(np.exp)
     to_unconstrained = staticmethod(np.log)
+
+    @staticmethod
+    def to_physical(u):
+        return np.maximum(np.exp(u), _ABOVE_ZERO)
 
     @staticmethod
     def log_det(u):
@@ -126,7 +141,9 @@ class LogMessage(UnconstrainedMessage):
 
     @staticmethod
     def mode_and_variance(message):
-        return np.log(message.alpha / message.beta), 1 / np.asarray(message.alpha)
+        # Arrays, as Python floats raise on a division by zero
+        alpha, beta = np.asarray(message.alpha), np.asarray(message.beta)
+        return np.log(alpha / beta), 1 / alpha
 
     @staticmethod
     def parameters_at(mode, variance):
@@ -151,7 +168,7 @@ class LogitMessage(UnconstrainedMessage):
 
     @staticmethod
     def to_physical(u):
-        return np.exp(-np.logaddexp(0.0, -u))
+        return np.clip(np.exp(-np.logaddexp(0.0, -u)), _ABOVE_ZERO, _BELOW_ONE)
 
     @staticmethod
     def to_unconstrained(x):
@@ -163,8 +180,8 @@ class LogitMessage(UnconstrainedMessage):
 
     @staticmethod
     def mode_and_variance(message):
-        alpha, beta = message.alpha, message.beta
-        return np.log(alpha / beta), 1 / np.asarray(alpha) + 1 / np.asarray(beta)
+        alpha, beta = np.asarray(message.alpha), np.asarray(message.beta)
+        return np.log(alpha / beta), 1 / alpha + 1 / beta
 
     @classmethod
     def parameters_at(cls, mode, variance):
@@ -334,9 +351,98 @@ def optimise_approx(
         approx, unconstrained, params, **kwargs
     )
     if projection is unconstrained:
+        # The search takes its first step on the width of the message. Where the factor is
+        # much narrower, that step ends far out on a tail, with no way back.
+        start = _scanned_start(approx, unconstrained)
+        if start is not None:
+            rescaled, params = start
+            projection, retried = optimiser.optimise_unconstrained(
+                approx, rescaled, params, **kwargs
+            )
+            if projection is not rescaled:
+                return _matched(projection), retried
         # Not fitted. The caller recognises the mean field it passed as no update.
         return mean_field, status
     return _matched(projection), status
+
+
+def _scanned_start(
+    approx: UnconstrainedApproximation, mean_field: MeanField
+) -> Optional[Tuple[MeanField, VariableData]]:
+    """
+    A start for a search that failed: the highest point along each parameter in turn,
+    and ``mean_field`` with the messages of the Gamma and Beta variables moved there, with
+    the width of the density around it. The start is a little off that point. ``None`` if
+    there is no such point.
+    """
+    from scipy.optimize import minimize_scalar
+
+    variables = sorted(approx.free_variables, key=lambda v: v.id)
+    x = {v: np.array(mean_field[v].mean, dtype=float) for v in variables}
+    std = {
+        v: np.broadcast_to(np.sqrt(mean_field[v].variance), x[v].shape)
+        for v in variables
+    }
+    offsets = np.linspace(-SCAN_RANGE, SCAN_RANGE, 2 * SCAN_POINTS + 1)
+
+    def value_at(v, index, value):
+        shifted = x[v].copy()
+        shifted[index] = value
+        with np.errstate(all="ignore"):
+            density = float(np.sum(approx({**approx.fixed_values, **x, v: shifted})))
+        return density if np.isfinite(density) else -np.inf
+
+    best = -np.inf
+    for _ in range(SCAN_ROUNDS):
+        previous = best
+        for v in variables:
+            for index in np.ndindex(x[v].shape):
+                centre = float(x[v][index])
+                points = centre + offsets * std[v][index]
+                values = [value_at(v, index, point) for point in points]
+                i = int(np.argmax(values))
+                if values[i] == -np.inf:
+                    return None
+                peak = minimize_scalar(
+                    lambda value: -value_at(v, index, value),
+                    bounds=(points[max(i - 1, 0)], points[min(i + 1, len(points) - 1)]),
+                    method="bounded",
+                    options={"xatol": 1e-6 * std[v][index]},
+                )
+                best = max(best, values[i], -peak.fun)
+                x[v][index] = peak.x if -peak.fun >= values[i] else points[i]
+        if best - previous < 1e-3:
+            break
+
+    messages = {}
+    for v, message in approx.messages.items():
+        width = np.empty(x[v].shape)
+        for index in np.ndindex(x[v].shape):
+            width[index] = _width_at(
+                lambda value: value_at(v, index, value),
+                float(x[v][index]),
+                float(std[v][index]),
+            )
+        messages[v] = type(message)(x[v][()], width[()], id_=message.id)
+        # At the peak itself a gradient is rounding error, which a search cannot follow
+        x[v] = x[v] + 0.1 * width
+    return (
+        MeanField({**mean_field, **messages}, log_norm=mean_field.log_norm),
+        VariableData({v: value[()] for v, value in x.items()}),
+    )
+
+
+def _width_at(log_density, peak: float, width: float) -> float:
+    """
+    How far from its ``peak`` a log density falls by a half, starting from ``width``.
+    """
+    top = log_density(peak)
+    for _ in range(60):
+        drop = top - min(log_density(peak - width), log_density(peak + width))
+        if drop <= 2.0:
+            break
+        width /= 2.0
+    return width / np.sqrt(max(2.0 * drop, 1.0)) if drop > 0 else width
 
 
 def _matched(projection: MeanField) -> MeanField:

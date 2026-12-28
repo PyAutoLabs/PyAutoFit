@@ -102,8 +102,8 @@ MAX_PASSES = 4
 NEWTON_DECREMENT_TOL = 1e-12
 MAX_NEWTON_POLISH = 20
 
-#: Largest finite-difference step of a transformed inner variable, as a fraction
-#: of its conditional width.
+#: Largest finite-difference step of an inner variable that is integrated in another
+#: coordinate than its own, as a fraction of its conditional width.
 MAX_STEP_FRACTION = 0.05
 
 # Order-3 (probabilists') Gauss–Hermite rule: exact to the fifth moment of N(0, 1)
@@ -470,7 +470,9 @@ class MomentProjection:
                 [
                     np.full(
                         np.size(self.start[v]),
-                        isinstance(mean_field[v], TransformedMessage),
+                        isinstance(
+                            mean_field[v], (TransformedMessage, UnconstrainedMessage)
+                        ),
                     )
                     for v in self.shapes
                 ]

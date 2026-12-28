@@ -79,11 +79,13 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
     A factor on variables with a `GammaMessage` or `BetaMessage` is fitted in their
     log or logit (`laplace.unconstrained`), and the projection has the mean and variance
-    of the tilted distribution. These need the Gauss–Hermite rule, so it is on for such a
-    factor unless ``n_gauss_hermite=0``: 15 nodes for one parameter, 11 for two or three,
-    and 21 for two where 11 are not enough.
-    Where it does not apply, the projection is the message with the mode and curvature of
-    the tilted density in that coordinate.
+    of the tilted distribution. These need a quadrature, so one is on for such a factor
+    unless ``n_gauss_hermite=0`` (`laplace.gauss_hermite` has the choices, in order): a
+    fine grid for each parameter if there is one or they are independent, the Gauss–Hermite
+    rule with 11 nodes for two or three, or a nested quadrature over one or two of these
+    variables. Where none applies, the projection is the message with the mode and
+    curvature of the tilted density in that coordinate, and a warning is logged once for
+    each factor.
     """
 
     # Gauss-Hermite refinement of the mode path (`laplace.gauss_hermite`): nodes per
@@ -184,10 +186,11 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
         if n_gauss_hermite is not None:
             self.n_gauss_hermite = n_gauss_hermite
+        if n_gauss_hermite is not None or gauss_hermite_max_size != 3:
             self.gauss_hermite_max_size = gauss_hermite_max_size
 
-        # The ids of the factors already warned about (`_lost_gradient_message`)
-        self._lost_gradient_factors = set()
+        # What has been warned about already (`warn_once`)
+        self._warned = set()
 
     @property
     def default_kws(self):
@@ -473,12 +476,18 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         projection = mean_field.from_opt_state(next_state)
         n_nodes = self._gauss_hermite_nodes(factor_approx, n_params)
         if n_nodes:
+            full_hessian = (
+                next_state.hessian
+                if isinstance(next_state.hessian, VariableFullOperator)
+                else None
+            )
             return gauss_hermite.refine_projection(
                 self,
                 factor_approx,
                 mean_field,
                 projection,
                 next_state.parameters,
+                full_hessian,
                 status,
                 n_nodes,
             )
@@ -486,18 +495,27 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
 
     def _gauss_hermite_nodes(
         self, factor_approx: FactorApprox, n_params: int
-    ) -> Tuple[int, ...]:
+    ) -> int:
         """
-        The nodes per parameter to try in turn for the Gauss-Hermite refinement of a
-        factor. Empty when it is not to be refined.
+        The nodes per parameter for the Gauss-Hermite refinement of a factor, or 0 when it
+        is not to be refined.
         """
         if self.n_gauss_hermite is not None:
-            return (self.n_gauss_hermite,) if self.n_gauss_hermite else ()
+            return self.n_gauss_hermite
         if self.hessian != "fd" or not isinstance(
             factor_approx, unconstrained.UnconstrainedApproximation
         ):
-            return ()
-        return {1: (15,), 2: (11, 21)}.get(n_params, (11,))
+            return 0
+        return 15 if n_params == 1 else 11
+
+    def warn_once(self, subject: str, factor, message: str):
+        """
+        Log a warning, the first time this optimiser has one on this subject for a factor.
+        """
+        key = (subject, getattr(factor, "id", id(factor)))
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(message)
 
     def _lost_gradient_message(
         self,
@@ -532,18 +550,15 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             f"eps={factor.eps:g} is lost in the precision of the likelihood, which "
             f"probably computes in 32-bit"
         )
-        if factor.id not in self._lost_gradient_factors:
-            self._lost_gradient_factors.add(factor.id)
-            step = 1e-3 * min(float(np.min(w)) for w in widths.values())
-            logger.warning(
-                "Laplace: %s. Its updates are skipped. Compute the likelihood in "
-                "64-bit (with JAX, enable jax_enable_x64). Failing that, set the "
-                "factor's `eps` to about %.0e and loosen the optimiser's tolerances to "
-                "match, with LaplaceOptimiser(stop_kws=dict(gtol=1e-2, ftol=1e-3, "
-                "xtol=1e-4)).",
-                message,
-                step,
-            )
+        step = 1e-3 * min(float(np.min(w)) for w in widths.values())
+        self.warn_once(
+            "lost gradient",
+            factor,
+            f"Laplace: {message}. Its updates are skipped. Compute the likelihood in "
+            f"64-bit (with JAX, enable jax_enable_x64). Failing that, set the factor's "
+            f"`eps` to about {step:.0e} and loosen the optimiser's tolerances to match, "
+            f"with LaplaceOptimiser(stop_kws=dict(gtol=1e-2, ftol=1e-3, xtol=1e-4)).",
+        )
         return message
 
     def _moment_projection(
@@ -589,6 +604,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         n_refine=None,
     ) -> Tuple[MeanField, Status]:
         mean_field = mean_field or factor_approx.model_dist
+        if unconstrained.unconstrained_variables(factor_approx, mean_field):
+            raise NotImplementedError(
+                "refine_approx does not support Gamma and Beta variables"
+            )
         state = self.prepare_state(factor_approx, mean_field, params)
         if n_refine is None:
             n_refine = self.n_refine

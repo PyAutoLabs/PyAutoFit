@@ -183,19 +183,76 @@ def test__two_parameters(cavity, function):
     assert_moments(projection, cavity, exact(function, cavity, 1501), tol=5e-3)
 
 
+@pytest.mark.parametrize("sigma", [0.1, 0.5])
+def test__skewed_and_coupled(sigma):
+    """
+    Too skewed and curved for the Gauss-Hermite rule: a nested quadrature is taken.
+    """
+    cavity = {x: GammaMessage(1.0, 1.0), y: NormalMessage(1.0, 1.0)}
+
+    def function(x, y):
+        return stats.norm.logpdf(3.0, x + y, sigma)
+
+    projection, status = project(function, cavity)
+    assert_moments(projection, cavity, exact(function, cavity, 3001), tol=0.02)
+
+
+@pytest.mark.parametrize(
+    "message, function",
+    [
+        # The width of the likelihood in x is far below that of the message
+        (GammaMessage(2.0, 0.02), lambda x: stats.norm.logpdf(1.0, x, 0.05)),
+        (BetaMessage(1.0, 1.0), lambda x: stats.norm.logpdf(0.9, x, 0.01)),
+        (BetaMessage(1.0, 1.0), lambda x: stats.norm.logpdf(0.5, x, 0.003)),
+        # The density of log x is far from a parabola within a step of the search
+        (GammaMessage(0.2, 1.0), lambda x: stats.norm.logpdf(4.0, x, 1.0)),
+        # x rounds to 1 in the tail
+        (BetaMessage(1.0, 0.2), lambda x: stats.norm.logpdf(0.9, x, 0.05)),
+    ],
+)
+def test__hard_searches(message, function):
+    cavity = {x: message}
+    projection, status = project(function, cavity)
+    assert status.success and status.updated
+    # A finer grid, as the exact density is narrow
+    expected = exact(function, cavity, 400001)
+    assert_moments(projection, cavity, expected, tol=2e-3)
+
+
+def test__quadrature_that_does_not_apply_is_reported(caplog):
+    """
+    Four Gamma variables that are coupled: too many for the rules.
+    """
+    cavity = {v: GammaMessage(1.0, 1.0) for v in g.variables("p, q, r, s")}
+    factor = g.Factor(
+        lambda *args: stats.norm.logpdf(6.0, sum(args), 0.5), *cavity, name="factor"
+    )
+    dist = MeanField(cavity)
+    optimiser = af.LaplaceOptimiser()
+    for _ in range(2):
+        _, status = optimiser.optimise(FactorApproximation(factor, dist, dist, dist))
+        assert status.success
+        assert "Laplace projection kept" in status.messages[-1]
+    warnings = [r for r in caplog.records if "not its mean and variance" in r.message]
+    assert len(warnings) == 1
+
+
 def test__array_of_variables():
     z = g.Variable("z", g.Plate())
-    alpha, beta = np.array([4.0, 9.0]), np.array([1.0, 2.0])
+    alpha, beta = np.array([4.0, 9.0, 1.0, 0.5, 2.0]), np.array([1.0, 2.0, 1.0, 0.1, 3.0])
     function = GAMMA_FACTORS[1]
     projection, status = project(
         lambda z: np.sum(function(z)), {z: GammaMessage(alpha, beta)}
     )
-    for i in range(2):
-        _, (mean,), (variance,) = exact(
+    log_norm = 0.0
+    for i in range(len(alpha)):
+        log_norm_i, (mean,), (variance,) = exact(
             function, {x: GammaMessage(alpha[i], beta[i])}, 20001
         )
-        assert projection[z].mean[i] == pytest.approx(mean, rel=5e-3)
-        assert projection[z].variance[i] == pytest.approx(variance, rel=2e-2)
+        log_norm += log_norm_i
+        assert projection[z].mean[i] == pytest.approx(mean, rel=2e-3)
+        assert projection[z].variance[i] == pytest.approx(variance, rel=5e-3)
+    assert projection.log_norm == pytest.approx(log_norm, abs=5e-3)
 
 
 @pytest.mark.parametrize("scale", [1e-9, 1e9])
@@ -405,5 +462,6 @@ def test__from_mode_takes_a_mean_and_a_variance(message):
 
 def test__number_of_nodes():
     assert af.LaplaceOptimiser(n_gauss_hermite=0).n_gauss_hermite == 0
+    assert af.LaplaceOptimiser(gauss_hermite_max_size=2).gauss_hermite_max_size == 2
     with pytest.raises(ValueError, match="0 or at least 6"):
         af.LaplaceOptimiser(n_gauss_hermite=3)
