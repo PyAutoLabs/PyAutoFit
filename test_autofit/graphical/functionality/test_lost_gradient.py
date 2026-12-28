@@ -121,6 +121,35 @@ def test__stationary_start_stays_a_success(likelihood, mean, caplog):
     assert not caplog.records
 
 
+@pytest.mark.parametrize(
+    "likelihood",
+    [
+        lambda x: -57.3 - 3.0 * max(float(x) - 1.0, 0.0) ** 2,
+        lambda x: -57.3 - 3.0 * max(float(x) - 1.0, 0.0),
+        lambda x: -57.3 if x < 1.0 else -80.0,
+    ],
+    ids=["hinge", "linear-hinge", "edge"],
+)
+def test__flat_region_beside_an_edge_is_stationary(likelihood):
+    # 64-bit, and flat at the mode of the prior, which is the mode of the product
+    message, status = _optimise(likelihood, mean=0.5, sigma=1.5)
+
+    assert status.flag is StatusFlag.NO_CHANGE
+    assert message.mean == pytest.approx(0.5)
+    assert message.sigma == pytest.approx(1.5, rel=1e-3)
+
+
+def test__factor_that_cannot_be_evaluated_beside_the_start():
+    table = np.linspace(-9.0, 0.0, 10)
+
+    # An index beyond the table raises an IndexError
+    message, status = _optimise(
+        lambda x: table[int(np.floor(x))], mean=9.2, sigma=1.5
+    )
+    assert status.flag is StatusFlag.NO_CHANGE
+    assert message.mean == pytest.approx(9.2)
+
+
 def test__own_gradient_is_not_checked():
     calls = []
 

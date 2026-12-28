@@ -313,3 +313,36 @@ def test__identifier():
     # The default must not rename the output folders of existing EP runs
     assert not any("gauss_hermite" in s for s in default.hash_list)
     assert str(default) != str(Identifier(af.LaplaceOptimiser(n_gauss_hermite=9)))
+
+
+def test__peak_between_the_nodes_is_not_missed():
+    # The peak lies between two nodes of either rule, which see only the floor
+    x = graph.Variable("x")
+
+    def function(x):
+        return np.logaddexp(-0.5 * ((x - 1.0) / 0.1) ** 2, -3.0)
+
+    _, status = _project(function, {x: NormalMessage(0.3, 2.0)})
+    assert not _is_refined(status)
+    assert "fine grid" in status.messages[-1]
+
+
+def test__factor_that_is_a_lookup_table():
+    x = graph.Variable("x")
+    table = -0.5 * (np.linspace(-3.0, 3.0, 601) - 0.5) ** 2
+
+    def function(x):
+        return np.interp(x, np.linspace(-3.0, 3.0, 601), table) + 0 * table[int(x) * 200]
+
+    _, status = _project(function, {x: NormalMessage(0.0, 1.0)})
+    assert status.success
+    assert "IndexError" in status.messages[-1]
+
+
+@pytest.mark.parametrize("n", [6, 7])
+def test__a_gaussian_passes_with_the_fewest_nodes(n):
+    x = graph.Variable("x")
+    _, status = _project(
+        lambda x: -0.5 * (x - 1.0) ** 2, {x: NormalMessage(0.0, 1.0)}, n=n
+    )
+    assert _is_refined(status)

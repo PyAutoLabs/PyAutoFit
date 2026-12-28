@@ -8,6 +8,7 @@ import autofit as af
 from autofit import graphical as graph
 from autofit.graphical.expectation_propagation.factor_optimiser import (
     AbstractFactorOptimiser,
+    ExactFactorFit,
 )
 from autofit.graphical.expectation_propagation.identity import ep_identity_from
 from autofit.graphical.mean_field import MeanField
@@ -300,3 +301,63 @@ def test__dynamic_updater(mode):
 def test__default_identity_is_unchanged():
     assert af.SimplerUpdater(0.5).identity_from([]) == ["SimplerUpdater", "0.5"]
     assert af.FactorUpdater({}).identity_from([1]) == ["FactorUpdater", "1.0"]
+
+
+@pytest.mark.parametrize("delta", [0.99, 1.0])
+def test__flat_batch_keeps_the_message_of_the_other_data(delta):
+    """
+    A batch refits only its share of a factor's message to a global variable, so
+    only that share is made flat, with or without damping.
+    """
+    n, batch = 10, [0, 1]
+    obs = graph.Plate(name="obs")
+    a, y = graph.Variable("a"), graph.Variable("y", obs)
+    factors = [
+        graph.Factor(lambda a, y: -0.5 * np.sum((y - a) ** 2), a, y, name="likelihood"),
+        graph.Factor(lambda a, y: 0.0 * np.sum(y) * a, a, y, name="other"),
+    ]
+    unit = NormalMessage(np.zeros(n), np.ones(n))
+    approx = graph.EPMeanField(
+        graph.FactorGraph(factors),
+        {
+            factors[0]: graph.MeanField({a: NormalMessage(2.0, 0.1), y: unit}),
+            factors[1]: graph.MeanField({a: NormalMessage(2.0, 0.03), y: unit}),
+        },
+    )
+    subset = approx[{obs: batch}]
+    factor = subset.factor_subset_factor[factors[0]]
+    factor_approx = subset.factor_approximation(factors[0])
+    # Wider than the cavity in `a`, so the new message is not valid
+    tilted = graph.MeanField(
+        {
+            v: m.from_natural_parameters(m.natural_parameters() * (0.05 if v is a else 1.5))
+            for v, m in factor_approx.cavity_dist.items()
+        }
+    )
+    new, status = subset.project_mean_field(
+        tilted, factor_approx, delta=delta, invalid_projection="flat"
+    )
+
+    assert status.flag is StatusFlag.BAD_PROJECTION
+    precision = new.factor_mean_field[factor][a].sigma ** -2
+    # The other eight of the ten data
+    assert precision == pytest.approx(80.0, rel=1e-3)
+
+
+def test__dynamic_flat_run_is_exact_for_a_conjugate_model():
+    x = graph.Variable("x")
+    likelihood = NormalMessage(3.0, 1 / np.sqrt(10.0)).as_factor(x, name="likelihood")
+    prior = NormalMessage(0.0, 3.0).as_factor(x, name="prior")
+    approx = graph.EPMeanField.from_approx_dists(
+        likelihood * prior, {x: NormalMessage(0.0, 3.0)}
+    )
+    result = graph.EPOptimiser(
+        approx.factor_graph,
+        default_optimiser=ExactFactorFit(),
+        updater=af.DynamicUpdater(invalid_projection="flat"),
+        paths=False,
+    ).run(approx, max_steps=5)
+
+    precision = 10.0 + 1 / 9.0
+    assert result.mean_field[x].mean == pytest.approx(30.0 / precision)
+    assert result.mean_field[x].sigma == pytest.approx(precision**-0.5)

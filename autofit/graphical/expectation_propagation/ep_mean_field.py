@@ -651,6 +651,7 @@ class EPMeanFieldSubset(EPMeanField):
                 delta=delta,
                 status=status,
                 invalid_projection=invalid_projection,
+                kept_dist=subset_cavity_dist,
             )
         else:
             new_factor_dist, status = new_model_dist.update_factor_mean_field(

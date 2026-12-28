@@ -541,6 +541,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         delta: Delta = 1.0,
         status: Status = Status(),
         invalid_projection: str = "revert",
+        kept_dist: Optional["MeanField"] = None,
     ) -> Tuple["MeanField", Status]:
         """
         The EP factor update: given ``self`` = the newly-fitted model
@@ -593,6 +594,10 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             information: the cavity's, with ``FLAT_PRECISION`` of its precision.
             ``"damp"`` halves ``delta`` for them until they are valid, at most
             ``MAX_DELTA_HALVINGS`` times. Parameters still invalid revert.
+        kept_dist
+            The part of the factor's message that this update does not refit, if
+            ``self`` and ``last_dist`` include one (a batch of a stochastic run
+            refits only its share). A flat message replaces only the rest.
 
         Returns
         -------
@@ -655,6 +660,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                         last_dist,
                         delta,
                         invalid_projection,
+                        kept_dist,
                     )
                     valid = factor_dist.check_valid()
                 messages += self._reverted_variable_messages(
@@ -758,6 +764,7 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         last_dist: "MeanField",
         delta: Delta,
         mode: str,
+        kept_dist: Optional["MeanField"] = None,
     ) -> Tuple["MeanField", Dict[Variable, str]]:
         """
         ``factor_dist`` with the invalid parameters of ``variables`` replaced as
@@ -784,6 +791,8 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                     with np.errstate(all="ignore"):
                         if mode == "flat":
                             new = cavity ** FLAT_PRECISION
+                            if kept_dist is not None:
+                                new = new * kept_dist[v]
                             outcome = "replaced by a flat message"
                         else:
                             delta_v = delta[v] if isinstance(delta, MeanField) else delta

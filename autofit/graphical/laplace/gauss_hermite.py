@@ -17,7 +17,12 @@ density (see `laplace.moments`), so no Jacobian appears and the normalisation is
 A rule cannot show by itself that it missed something. The moments are therefore
 computed once more with one node fewer per dimension on a Gaussian ``CHECK_SCALE`` times
 as wide. If the two rules disagree (heavy tails, edges, several modes), the Laplace
-projection is kept. A second mode that neither rule reaches goes unnoticed.
+projection is kept.
+
+Both rules can step over a narrow peak between their nodes. So the density is also
+summed on a fine grid along each principal axis through the mean, which has to agree
+with the rule along that line. In one dimension this covers the whole density. With
+more, a peak away from all the axes goes unnoticed.
 
 No random numbers are drawn.
 """
@@ -28,7 +33,6 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from autofit import exc
 from autofit.graphical.laplace.moments import (
     EDGE_MASS,
     MomentProjection,
@@ -41,8 +45,9 @@ from autofit.graphical.mean_field import MeanField
 from autofit.graphical.utils import Status
 from autofit.messages.composed_transform import TransformedMessage
 
-#: The fewest nodes per dimension: the check uses one node fewer.
-MIN_NODES = 5
+#: The fewest nodes per dimension. The check uses one node fewer, and with four nodes
+#: it rejects even a Gaussian.
+MIN_NODES = 6
 
 #: At most this many Gaussians are tried.
 MAX_PASSES = 12
@@ -57,6 +62,10 @@ CHECK_MEAN_TOL = 0.05
 CHECK_COVARIANCE_TOL = 0.1
 CHECK_LOG_NORM_TOL = 0.05
 CHECK_SCALE = 1.4
+
+#: The line check covers this many std each side, with this many steps per node.
+LINE_RANGE = 6.0
+LINE_STEPS = 5
 
 
 class _Unreliable(Exception):
@@ -126,9 +135,12 @@ class GaussHermiteProjection(MomentProjection):
         log_w = np.log(w) + 0.5 * z**2
         z = np.array(list(itertools.product(z, repeat=d)))
         log_w = np.array([sum(t) for t in itertools.product(log_w, repeat=d)])
-        nodes = mean + z @ chol.T
         log_det = float(np.sum(np.log(np.diag(chol))))
+        nodes = mean + z @ chol.T
+        return _Moments(nodes, log_w + log_det + self._log_tilted(nodes))
 
+    def _log_tilted(self, nodes) -> np.ndarray:
+        """The log of the tilted density at each of the flat base ``nodes``."""
         conditional = _Conditional(self.factor_approx, {})
         with np.errstate(all="ignore"):
             values = np.array(
@@ -140,7 +152,40 @@ class GaussHermiteProjection(MomentProjection):
         self.f_count += conditional.f_count
         if np.any(np.isnan(values) | (values == math.inf)):
             raise _Unreliable("the tilted density is not finite at a node")
-        return _Moments(nodes, log_w + log_det + values)
+        return values
+
+    def _check_lines(self, n: int, mean, chol):
+        """
+        Compare the rule with a fine grid along each column of ``chol``.
+        """
+        z, w = np.polynomial.hermite_e.hermegauss(n)
+        log_w = np.log(w) + 0.5 * z**2
+        grid = np.linspace(-LINE_RANGE, LINE_RANGE, 2 * LINE_STEPS * n + 1)
+        log_step = np.log(grid[1] - grid[0])
+
+        for axis in chol.T:
+            rule = _Moments(z[:, None], log_w + self._log_tilted(mean + z[:, None] * axis))
+            fine = _Moments(
+                grid[:, None], log_step + self._log_tilted(mean + grid[:, None] * axis)
+            )
+            self._check_agreement(rule, fine, "a fine grid along a line disagrees")
+
+    @staticmethod
+    def _check_agreement(moments: _Moments, check: _Moments, label: str):
+        mean_difference, covariance_difference = check.difference(
+            moments.mean, moments.chol
+        )
+        log_norm_difference = abs(check.log_norm - moments.log_norm)
+        if (
+            mean_difference > CHECK_MEAN_TOL
+            or covariance_difference > CHECK_COVARIANCE_TOL
+            or log_norm_difference > CHECK_LOG_NORM_TOL
+        ):
+            raise _Unreliable(
+                f"{label} by {mean_difference:.2g} std in the mean, "
+                f"{covariance_difference:.2g} in the relative covariance and "
+                f"{log_norm_difference:.2g} in log Z"
+            )
 
     def _inside_support(self, nodes) -> np.ndarray:
         """Whether each of the flat base ``nodes`` is inside every message's limits."""
@@ -186,20 +231,8 @@ class GaussHermiteProjection(MomentProjection):
 
         self._check_support(moments)
         check = self._moments(n - 1, mean, CHECK_SCALE * chol)
-        mean_difference, covariance_difference = check.difference(
-            moments.mean, moments.chol
-        )
-        log_norm_difference = abs(check.log_norm - moments.log_norm)
-        if (
-            mean_difference > CHECK_MEAN_TOL
-            or covariance_difference > CHECK_COVARIANCE_TOL
-            or log_norm_difference > CHECK_LOG_NORM_TOL
-        ):
-            raise _Unreliable(
-                f"two rules disagree by {mean_difference:.2g} std in the mean, "
-                f"{covariance_difference:.2g} in the relative covariance and "
-                f"{log_norm_difference:.2g} in log Z"
-            )
+        self._check_agreement(moments, check, "two rules disagree")
+        self._check_lines(n, mean, chol)
         return moments
 
     def __call__(self) -> MeanField:
@@ -253,15 +286,9 @@ def refine_projection(
             projection = refinement()
         except _Unreliable as e:
             reason = str(e)
-        except (
-            exc.FitException,
-            exc.MessageException,
-            ArithmeticError,
-            AssertionError,
-            RuntimeError,
-            ValueError,
-            np.linalg.LinAlgError,
-        ) as e:
+        except Exception as e:
+            # The factor may not be defined at the nodes. The Laplace projection
+            # does not need them.
             reason = f"{type(e).__name__}: {e}"
     if reason is None:
         message = (

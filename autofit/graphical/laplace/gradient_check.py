@@ -13,7 +13,6 @@ from typing import Optional
 
 import numpy as np
 
-from autofit import exc
 from autofit.graphical.factor_graphs.factor import Factor
 from autofit.mapper.variable import Variable
 from autofit.mapper.variable_operator import VariableData
@@ -25,6 +24,9 @@ RELATIVE_NOISE = 16 * float(np.finfo(np.float32).eps)
 #: The least displacement of the mode, in units of its own width, that a non-zero
 #: gradient has to imply before it is reported.
 MIN_DISPLACEMENT = 0.1
+
+#: The least ratio of the changes on the two sides of a point with a slope.
+MIN_SLOPE_RATIO = 0.25
 
 
 def _uses_finite_differences(factor) -> bool:
@@ -50,16 +52,18 @@ def _is_displaced(value_at, x: float, f0: float, eps: float, width: float) -> bo
         if not (np.isfinite(f_plus) and np.isfinite(f_minus)):
             return False
         noise = RELATIVE_NOISE * max(abs(f0), abs(f_plus), abs(f_minus))
-        difference = abs(f_plus - f_minus)
-        second_difference = f_plus + f_minus - 2 * f0
-        if max(difference, abs(second_difference)) > noise:
-            curvature = max(-second_difference / step**2, 0.0) + width**-2
-            displacement = difference / (2 * step) / np.sqrt(curvature)
-            # Beyond the factor's own width a skewed factor is asymmetric about its
-            # mode too, so there the slope must dominate.
-            local = abs(second_difference) < 1.0 or difference > abs(second_difference)
+        rise, fall = f_plus - f0, f0 - f_minus
+        if max(abs(rise), abs(fall)) > noise:
+            # A slope lost by the small step shows on both sides of the point. A kink
+            # or an edge next to a flat region, or a skewed mode, does not.
+            smaller, larger = sorted((abs(rise), abs(fall)))
+            has_slope = rise * fall > 0 and smaller > MIN_SLOPE_RATIO * larger
+            curvature = max((fall - rise) / step**2, 0.0) + width**-2
+            displacement = abs(rise + fall) / (2 * step) / np.sqrt(curvature)
             return bool(
-                difference > noise and local and displacement > MIN_DISPLACEMENT
+                has_slope
+                and abs(rise + fall) > noise
+                and displacement > MIN_DISPLACEMENT
             )
         step *= 10
     return False
@@ -124,6 +128,8 @@ def lost_gradient_variable(factor_approx, state, widths) -> Optional[Variable]:
                         value_at, float(x0[index]), f0, factor.eps, float(width[index])
                     ):
                         return v
-            except (ValueError, ArithmeticError, RuntimeError, exc.FitException):
-                continue  # the factor cannot be evaluated there
+            except Exception:
+                # The factor cannot be evaluated there. The optimiser did not ask
+                # for these points, so they must not end the fit.
+                continue
     return None

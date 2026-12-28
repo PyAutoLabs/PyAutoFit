@@ -185,16 +185,18 @@ tilted distribution is then *fitted* by the factor's optimiser:
   for Eq. (6a) there is no Jacobian. The projection goes through
   `MeanField.from_weighted_nodes` and carries `log_norm = log Ẑₐ`. The rule is
   then checked against one with a node fewer per parameter on a Gaussian 1.4
-  times as wide. If they differ by more than 0.05 std in the mean, 10 % in the
+  times as wide, and against a fine grid along each principal axis through the
+  mean, which finds a narrow peak between the nodes. If they differ by more than 0.05 std in the mean, 10 % in the
   covariance or 0.05 in `log Ẑₐ` (heavy tails, edges, several modes), if more
   than 1e-6 of the mass lies beyond a truncation limit, or if the factor
   cannot be evaluated at a node, the Laplace projection is kept and the status
-  messages say why. A second mode that neither rule reaches goes unnoticed.
+  messages say why. With more than one parameter, a second mode away from the
+  axes goes unnoticed.
   Not applied to a factor with more than `gauss_hermite_max_size` (3)
   flattened free parameters or with deterministic variables, nor when the
   Laplace path itself fails: a tilted density without an interior mode needs
   `projection="moments"`. It costs about 3 to 5 times `n^d` factor calls per
-  update. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
+  update, and `11 n d` more for the grids. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
   15 nodes bring the error in the mean from 0.32 std to below 0.001.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
@@ -453,7 +455,10 @@ the mode by more than 0.1 of its width, the update is skipped as a `FAILURE`
 and one warning for the factor names the remedy: compute in 64-bit, or raise
 the factor's `eps` together with the optimiser's tolerances. A larger `eps`
 alone is not enough, because the forward difference is then biased and the
-line search fails near the mode. A true stationary point stays `NO_CHANGE`.
+line search fails near the mode. The slope has to show on both sides of the
+point, so a mode at a kink or at the edge of a flat region stays `NO_CHANGE`,
+as a smooth one does. A gradient that really is zero costs up to about 20 more
+factor calls per parameter in each update.
 Not checked: a factor with its own gradient or with deterministic variables,
 a gradient lost in only some of the parameters, and the moments path
 (PyAutoFit#1823).
