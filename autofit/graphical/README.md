@@ -375,6 +375,8 @@ sweep's index: `af.ScheduledUpdater([0.3, 0.6, 1.0])`. The optimiser calls
 `ApproxUpdater.start_sweep(sweep)` at the start of every sweep, from 0 in each
 run, which an updater of your own may override; one that only defines `delta`
 needs no change. In a `StochasticEPOptimiser` a sweep is one batch.
+A `δ` of 0 holds a factor's message. Such an update counts neither as a success
+nor as convergence, so a run does not stop on it.
 
 `updater=None` is the default and preserves the existing undamped
 `SimplerUpdater(delta=1.0)` behaviour. Damping is problem-dependent rather

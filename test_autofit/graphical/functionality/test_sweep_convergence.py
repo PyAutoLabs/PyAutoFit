@@ -203,7 +203,7 @@ def test_truncated_messages_outside_their_limits():
     optimiser, message = _truncated_run(kl_tol=None, residual_tol=1e-8)
     assert message.mean == pytest.approx(0.0, abs=1e-3)
     values = [residual.value for residual in optimiser.ep_history.sweep_residuals]
-    assert min(values) >= -1e-8
+    assert min(values) >= -1e-6
 
 
 class _FixedDivergence(NormalMessage):

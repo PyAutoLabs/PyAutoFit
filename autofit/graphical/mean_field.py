@@ -585,8 +585,9 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
             The factor's previous message distribution ``q_a_old`` (required
             when ``delta < 1`` and as the fallback for invalid projections).
         delta
-            Damping coefficient in [0, 1]; scalar or per-variable MeanField. With 0
-            the message stays as it is.
+            Damping coefficient in [0, 1]; scalar or per-variable MeanField. With a
+            scalar 0 the message stays as it is and the status is not a success, so
+            that a run does not take it for convergence.
         status
             Status carried through from the factor optimisation.
         invalid_projection
@@ -633,6 +634,20 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
                     flag=flag,
                     result=status.result,
                     changed=status.changed,
+                ),
+            )
+        if not isinstance(delta, MeanField) and np.all(delta == 0):
+            # Held on purpose, which is neither a rejection nor a sign of convergence:
+            # without `success` the run does not stop on it.
+            return (
+                last_dist,
+                Status(
+                    success=False,
+                    messages=messages + ("factor message held: delta is 0",),
+                    updated=False,
+                    flag=StatusFlag.NO_CHANGE,
+                    result=status.result,
+                    changed=VariableData({v: True for v in self}),
                 ),
             )
         try:
@@ -737,24 +752,22 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         """
         This mean field divided by the cavity, damped by ``delta``.
         """
-        # A message to the power zero has no finite mean, so a delta of exactly one or
-        # zero must not multiply by one.
-        if isinstance(delta, MeanField):
-            dists = {}
-            for v in self:
-                tilted, cavity, last = (
-                    MeanField({v: dist[v]} if v in dist.keys() else {})
-                    for dist in (self, cavity_dist, last_dist)
-                )
-                dists[v] = tilted._damped_quotient(cavity, last, delta[v])[v]
-            return type(self)(dists)
-        if np.all(delta == 0):
-            return type(self)({v: last_dist[v] for v in self})
-        if np.any(delta < 1):
-            return (
-                self ** delta * last_dist ** (1 - delta)
-            ) / cavity_dist ** delta
-        return self / cavity_dist
+        if not isinstance(delta, MeanField):
+            delta = dict.fromkeys(self.keys(), delta)
+        dists = {}
+        for v, message in self.items():
+            last, cavity = last_dist.get(v, 1.0), cavity_dist.get(v, 1.0)
+            # A message to the power zero has no finite mean, so a delta of exactly one
+            # or zero must not multiply by one.
+            if np.all(delta[v] == 0):
+                dists[v] = last
+            elif np.all(delta[v] == 1):
+                dists[v] = message / cavity
+            else:
+                dists[v] = (
+                    message ** delta[v] * last ** (1 - delta[v])
+                ) / cavity ** delta[v]
+        return type(self)(dists)
 
     def _replace_invalid(
         self,

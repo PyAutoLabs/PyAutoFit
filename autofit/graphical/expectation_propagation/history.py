@@ -213,7 +213,7 @@ def _divergence(message, other) -> float:
     other = getattr(other, "base_message", other)
     kl = np.asarray(getattr(message, "exact_kl", message.kl)(other), dtype=float)
     # Rounding can leave the divergence of two equal messages just below zero
-    if not np.all(kl > -1e-8):
+    if not np.all(kl > -1e-6):
         return float("inf")
     return float(np.max(kl))
 

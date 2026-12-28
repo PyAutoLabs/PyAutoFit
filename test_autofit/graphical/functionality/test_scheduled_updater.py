@@ -15,6 +15,8 @@ from autofit.graphical.expectation_propagation.history import EPHistory
 from autofit.graphical.expectation_propagation.identity import ep_identity_from
 from autofit.messages.normal import NormalMessage
 
+from .test_ep_scaling import LinkOptimiser, make_star
+
 
 class Failing(AbstractFactorOptimiser):
     def __init__(self, failures):
@@ -264,3 +266,47 @@ def test_integer_deltas_name_the_same_folder():
     assert af.ScheduledUpdater([0, 1]).identity_from([]) == af.ScheduledUpdater(
         [0.0, 1.0]
     ).identity_from([])
+
+
+@pytest.mark.parametrize("schedule", [[0, 0, 1], [1, 0, 1]])
+def test_a_sweep_with_a_delta_of_zero_is_not_convergence(schedule):
+    approx = make_star(6)
+
+    def run(updater, max_steps):
+        return graph.EPOptimiser(
+            approx.factor_graph,
+            default_optimiser=LinkOptimiser(),
+            updater=updater,
+            ep_history=EPHistory(kl_tol=1e-8),
+            paths=False,
+        ).run(approx, max_steps=max_steps).mean_field
+
+    exact = run(None, 60)
+    result = run(af.ScheduledUpdater(schedule), 60)
+    for variable, message in exact.items():
+        assert result[variable].mean == pytest.approx(message.mean, abs=1e-3)
+        assert result[variable].sigma == pytest.approx(message.sigma, rel=1e-3)
+
+
+def test_the_residual_rule_stops_with_a_factor_that_is_held():
+    optimiser, approx = make_optimiser(None)
+    held = approx.factor_graph.factors[0]
+    optimiser.updater = af.FactorUpdater({held: 0.0})
+    optimiser.ep_history = EPHistory(kl_tol=None, residual_tol=1e6)
+    optimiser.run(approx, max_steps=10)
+    assert len(optimiser.ep_history.sweep_residuals) == 2
+
+
+def test_a_delta_for_each_element():
+    x = graph.Variable("x")
+    delta = np.array([0.2, 0.5, 0.9])
+    cavity, last, tilted = (
+        graph.MeanField({x: NormalMessage(np.full(3, m), np.full(3, s))})
+        for m, s in ((0.0, 2.0), (1.0, 3.0), (0.5, 1.0))
+    )
+    new, status = tilted.update_factor_mean_field(
+        cavity, last, delta=graph.MeanField({x: delta})
+    )
+    precision = delta * (1 - 0.25) + (1 - delta) / 9
+    assert status.success
+    assert new[x].sigma == pytest.approx(precision**-0.5)
