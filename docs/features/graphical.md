@@ -268,10 +268,11 @@ one in a plate of three.
 **Overlays** add the run's numbers to `graph_state.png`. All are off by default. `mean_std` writes `mean ± std` on every
 variable, the values of `mean_field_history.csv`. `precision` draws each edge as wide as the share of the variable's
 precision that the factor's message currently contributes, so a factor whose updates are rejected shows as a hairline
-unless the message it started with was already informative. `kl` draws a sparkline on every factor of the KL divergence
+unless the message it started with was already informative. For an array variable it is the lowest share of any element,
+and an edge whose share is unknown, because the variable has no finite positive precision, is dotted. `kl` draws a sparkline on every factor of the KL divergence
 between its consecutive updates, with a gap where an update did not land and the latest value beside it. All sparklines
 share one logarithmic scale, so a factor that does not converge stands out. A plate shows its worst member and never an
-average, and names it: the largest KL divergence, the smallest share of precision, and for a repeated variable the
+average, and names it: the largest KL divergence, the smallest (or an unknown) share of precision, and for a repeated variable the
 member that failed to update it, or else the one with the largest std:
 
 ```{image} https://raw.githubusercontent.com/PyAutoLabs/PyAutoFit/main/docs/images/model_figures/ep_state_overlays.png

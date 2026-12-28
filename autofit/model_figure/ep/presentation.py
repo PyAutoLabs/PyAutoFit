@@ -45,10 +45,10 @@ specific claim wins.
 """
 
 from dataclasses import asdict, dataclass, field
-from math import floor, isfinite, log10
+from math import floor, isfinite, isnan, log10
 from typing import Any, Dict, List, Optional, Tuple
 
-from autofit.model_figure.ep.overlays import EPOverlays
+from autofit.model_figure.ep.overlays import EPOverlays, lowest_share
 from autofit.model_figure.ep.spec import EPGraphSpec, _strip_prefix
 
 __all__ = [
@@ -151,8 +151,8 @@ class EPEdge:
     but it is what a test reads to check *which* pair reverted.
 
     ``precision`` and ``share`` are the ``precision`` overlay: the precision of the factor's
-    message to the variable, and that as a fraction of the variable's own. ``None`` when it
-    is off.
+    message to the variable, and that as a fraction of the variable's own, NaN if it is
+    unknown. ``None`` when it is off.
     """
 
     source_key: str
@@ -740,10 +740,9 @@ def build_ep_presentation(
         kind = speaking[0][0]
         for other in speaking[1:]:
             kind = _sharpest(kind, other[0])
-        # The member that contributes least, by share.
-        precision, share = min(
+        # The member that contributes least, by share, or one whose share is unknown.
+        precision, share = lowest_share(
             (entry[3] for entry in speaking if entry[3] is not None),
-            key=lambda item: item[1],
             default=(None, None),
         )
         edges.append(
@@ -778,7 +777,12 @@ def build_ep_presentation(
         legend=_legend(state),
         footer=_footer(spec, state),
         kind="state" if state else "model",
-        overlay_legend=_overlay_legend(context.overlays.names),
+        overlay_legend=_overlay_legend(
+            context.overlays.names,
+            unknown_share=any(
+                edge.share is not None and isnan(edge.share) for edge in edges
+            ),
+        ),
     )
 
 
@@ -793,10 +797,11 @@ def _legend(state) -> str:
     return "   ".join(lines)
 
 
-def _overlay_legend(names) -> str:
+def _overlay_legend(names, unknown_share: bool = False) -> str:
     lines = {
         "mean_std": "± = mean and std (x N: of a failed member, else the widest)",
-        "precision": "line width = share of the variable's precision",
+        "precision": "line width = share of the variable's precision"
+        + (" (dotted: unknown)" if unknown_share else ""),
         "kl": "curve = KL divergence between updates (log, one scale)",
     }
     return "   ".join(lines[name] for name in names)

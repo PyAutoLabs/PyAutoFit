@@ -24,7 +24,7 @@ reverting factor        a red outline; the rejected edge is dashed red with
                         back
 converged factor        a green outline
 working / absent        the default outline
-precision overlay       the width of the edge
+precision overlay       the width of the edge, dotted if its share is unknown
 kl overlay              a sparkline along the bottom of the factor's card
 ======================= ====================================================
 
@@ -36,6 +36,8 @@ would be a claim the figure cannot support.
 matplotlib is imported inside the functions, as everywhere else in
 ``model_figure``, so ``import autofit`` stays drawing-free.
 """
+
+import math
 
 from autofit.model_figure.render import (
     PALETTE,
@@ -200,7 +202,10 @@ def _precision_width(share: float) -> float:
     """
     The line width of the ``precision`` overlay: from a hairline for a factor that gives a
     variable nothing (or takes precision away) to 3 points for one that gives it everything.
+    An unknown share, drawn dotted, has the width of an ordinary edge.
     """
+    if math.isnan(share):
+        return 1.0
     return 0.4 + 2.6 * min(max(share, 0.0), 1.0)
 
 
@@ -263,6 +268,9 @@ def _draw_edge(ax, route, boxes):
     width = 1.0 if route.kind == "reverted" else 0.8
     if route.share is not None:
         width = _precision_width(route.share)
+    linestyle, arrow_linestyle = (0, (2.6, 1.8)) if dashed else "solid", "dashed"
+    if route.share is not None and math.isnan(route.share):
+        linestyle = arrow_linestyle = (0, (1.0, 2.0))
     xs = [x for x, _ in route.points]
     ys = [y for _, y in route.points]
 
@@ -272,7 +280,7 @@ def _draw_edge(ax, route, boxes):
             ys[:-1] if arrow else ys,
             color=colour,
             linewidth=width,
-            linestyle=(0, (2.6, 1.8)) if dashed else "solid",
+            linestyle=linestyle,
             solid_capstyle="round",
             zorder=10,
         )
@@ -287,7 +295,7 @@ def _draw_edge(ax, route, boxes):
                 arrowstyle="-|>",
                 mutation_scale=7.0,
                 linewidth=1.0 if route.share is None else width,
-                linestyle="dashed",
+                linestyle=arrow_linestyle,
                 color=colour,
                 shrinkA=0.0,
                 shrinkB=0.0,

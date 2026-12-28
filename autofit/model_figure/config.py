@@ -44,4 +44,6 @@ def ep_overlays() -> tuple:
         names = conf.instance["output"]["model_figure_ep_overlays"]
     except KeyError:
         return ()
-    return (names,) if isinstance(names, str) else tuple(names or ())
+    if not isinstance(names, (list, tuple)):
+        names = (names,) if names else ()
+    return tuple(names)

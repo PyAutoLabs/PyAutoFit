@@ -7,7 +7,8 @@ overlay        what it draws, and where the number comes from
 ``mean_std``   ``mean ± std`` on every variable: the mean field of ``model_approx``, reduced
                as ``mean_field_history.csv`` reduces it
 ``precision``  the width of every edge: the precision of the message the factor currently
-               sends the variable, as a fraction of the variable's whole precision
+               sends the variable, as a fraction of the variable's whole precision; dotted
+               where that is unknown
 ``kl``         a sparkline on every factor: ``FactorHistory.kl_divergences``, the KL
                divergence between its consecutive updates
 =============  ===========================================================================
@@ -17,6 +18,7 @@ member of a plate a node then shows is decided in
 :mod:`~autofit.model_figure.ep.presentation`: never an average.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
@@ -28,7 +30,9 @@ __all__ = [
     "OVERLAYS",
     "EPOverlays",
     "check_overlays",
+    "lowest_share",
     "precision_of",
+    "share_of",
 ]
 
 #: The overlays that can be asked for.
@@ -59,9 +63,9 @@ def check_overlays(overlays: Union[None, str, Iterable[str]]) -> Tuple[str, ...]
     return tuple(name for name in OVERLAYS if name in names)
 
 
-def precision_of(message) -> float:
+def precision_of(message) -> np.ndarray:
     """
-    The precision of a message, the lowest one if it is an array.
+    The precision of a message, one for each of its elements.
 
     For the Gaussian family it is the natural parameter that EP adds up over the factors, so
     the precisions the factors give a variable sum to the variable's own. A transformed
@@ -74,10 +78,39 @@ def precision_of(message) -> float:
 
     base = getattr(message, "base_message", message)
     if isinstance(base, (NormalMessage, TruncatedNormalMessage)):
-        precision = -2.0 * np.asarray(base.natural_parameters()[1], dtype=float)
-    else:
-        precision = 1.0 / np.asarray(message.variance, dtype=float)
-    return float(np.min(precision))
+        return -2.0 * np.asarray(base.natural_parameters()[1], dtype=float)
+    with np.errstate(divide="ignore"):
+        return 1.0 / np.asarray(message.variance, dtype=float)
+
+
+def share_of(message, total) -> Tuple[float, float]:
+    """
+    The precision of a factor's ``message`` to a variable, and that as a fraction of the
+    precision of ``total``, the variable's mean field.
+
+    The fraction is taken for each element of the variable, and the element with the lowest
+    is returned. It is NaN, which stands for unknown, where the mean field has no positive
+    precision to divide by or either precision is not a number.
+    """
+    precision, total = np.broadcast_arrays(precision_of(message), precision_of(total))
+    share = np.full(precision.shape, np.nan)
+    with np.errstate(invalid="ignore"):
+        np.divide(precision, total, out=share, where=total > 0)
+    return lowest_share(zip(precision.ravel().tolist(), share.ravel().tolist()))
+
+
+def lowest_share(
+    pairs: Iterable[Tuple[float, float]], default=None
+) -> Tuple[float, float]:
+    """
+    The ``(precision, share)`` with the lowest share. One that is unknown comes before every
+    number, so that it is shown and not hidden by the others.
+    """
+    return min(
+        pairs,
+        key=lambda pair: -math.inf if math.isnan(pair[1]) else pair[1],
+        default=default,
+    )
 
 
 @dataclass(frozen=True)
@@ -93,6 +126,7 @@ class EPOverlays:
     precision
         ``(factor key, variable key)`` to ``(precision, share)``: what the factor's message
         gives the variable, and that divided by the precision of the variable's mean field.
+        The share is NaN if it is unknown.
     kl
         Factor key to its KL divergences, oldest first. ``None`` where one of the two updates
         compared did not land.
@@ -149,15 +183,11 @@ class EPOverlays:
                 if "mean_std" in names:
                     mean_std[pair] = _mean_std(mean_field[variable])
                 if "precision" in names:
-                    value = precision_of(factor_mean_field[factor][variable])
-                    total = precision_of(mean_field[variable])
-                    share = value / total if total > 0 else 0.0
-                    # A prior stub stands for one prior factor per member: the lowest.
-                    precision[pair] = min(
-                        (value, share),
-                        precision.get(pair, (value, share)),
-                        key=lambda item: item[1],
+                    shown = share_of(
+                        factor_mean_field[factor][variable], mean_field[variable]
                     )
+                    # A prior stub stands for one prior factor per member: the lowest.
+                    precision[pair] = lowest_share((shown, precision.get(pair, shown)))
 
         kl = {}
         if "kl" in names:
