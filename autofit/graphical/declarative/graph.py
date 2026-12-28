@@ -48,6 +48,11 @@ class DeclarativeGraphFormatter(ABC):
         string = f"""PriorFactors\n\n{prior_factor_info}\n\nAnalysisFactors\n\n{analysis_factor_info}"""
         if len(self.graph.hierarchical_factors) > 0:
             string = f"{string}\n\nHierarchicalFactors\n\n{hierarchical_factor_info}"
+        if len(self.graph.exact_factors) > 0:
+            exact_factor_info = "\n\n".join(
+                map(self.info_for_analysis_factor, self.graph.exact_factors)
+            )
+            string = f"{string}\n\nExactFactors\n\n{exact_factor_info}"
         return string
 
     def _related_factor_names(
@@ -250,6 +255,18 @@ class DeclarativeFactorGraph(FactorGraph):
             self._factors_with_type(
                 PriorFactor
             )
+        )
+
+    @property
+    def exact_factors(self):
+        """
+        Factors with a closed form update between priors, such as a `LinearGaussianFactor`.
+        """
+        from .factor.exact import ExactModelFactor
+
+        return cast(
+            List[ExactModelFactor],
+            self._factors_with_type(ExactModelFactor)
         )
 
     @property

@@ -3,7 +3,9 @@ from typing import Dict, List, Union, Optional
 import numpy as np
 
 from autofit.graphical.declarative.factor.analysis import AnalysisFactor
+from autofit.graphical.declarative.factor.exact import ExactModelFactor
 from autofit.graphical.declarative.factor.hierarchical import HierarchicalFactor
+from autofit.graphical.factor_graphs.factor import Factor
 
 from autofit.tools.namer import namer
 from .abstract import AbstractDeclarativeFactor
@@ -29,10 +31,20 @@ def _equal_values(first, second) -> bool:
     return bool(np.array_equal(first, second))
 
 
+def _as_model_factor(factor):
+    """
+    A factor of a graph as `FactorGraphModel` holds it: a plain `Factor`, such as a
+    `LinearGaussianFactor`, gets the model and analysis that the others have.
+    """
+    if isinstance(factor, Factor) and not hasattr(factor, "prior_model"):
+        return ExactModelFactor(factor)
+    return factor
+
+
 class FactorGraphModel(AbstractDeclarativeFactor):
     def __init__(
         self,
-        *model_factors: Union[AbstractDeclarativeFactor, HierarchicalFactor],
+        *model_factors: Union[AbstractDeclarativeFactor, HierarchicalFactor, Factor],
         name=None,
         include_prior_factors=True,
         use_jax: Optional[bool] = None,
@@ -46,7 +58,11 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         Parameters
         ----------
         model_factors
-            Factors which are hierarchical or associated with a specific analysis
+            Factors which are hierarchical, associated with a specific analysis, or have
+            a closed form update between priors of the graph: a ``LinearGaussianFactor``
+            or a ``TruncatedNormalFactor``, for example. ``optimise`` uses the closed form
+            if the priors' messages have the family it needs, and otherwise fits the
+            factor with the optimiser it is given, with a warning.
         use_jax
             Whether the whole graph is evaluated on JAX when it is fitted as one
             analysis (``search.fit(model=graph.global_prior_model, analysis=graph)``).
@@ -61,7 +77,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             include_prior_factors=include_prior_factors,
             use_jax=use_jax,
         )
-        self._model_factors = list(model_factors)
+        self._model_factors = list(map(_as_model_factor, model_factors))
         self._name = name or namer(self.__class__.__name__)
 
     def tree_flatten(self):
@@ -180,6 +196,17 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         if disagreeing:
             from autofit import exc
 
+            exact = [
+                factor.name
+                for factor in self._flat_factors()
+                if isinstance(factor, ExactModelFactor)
+            ]
+            numpy_only = (
+                f" These factors have a closed form update and are always numpy, so the "
+                f"other factors have to be too: {', '.join(exact)}."
+                if exact
+                else ""
+            )
             raise exc.SearchException(
                 f"The FactorGraphModel {self.name} is fitted as one analysis with "
                 f"is_jax={self.is_jax}, but these factors have "
@@ -188,7 +215,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
                 f"factor's analysis with the same use_jax (and HierarchicalFactor with "
                 f"the same use_jax), or omit FactorGraphModel(use_jax=...) so the graph "
                 f"derives it from its factors. Per-factor expectation propagation "
-                f"(graph.optimise) allows mixed factors."
+                f"(graph.optimise) allows mixed factors.{numpy_only}"
             )
 
     def modify_before_fit(self, paths: AbstractPaths, model):
@@ -545,11 +572,11 @@ class FactorGraphModel(AbstractDeclarativeFactor):
     def name(self):
         return self._name
 
-    def add(self, model_factor: AbstractDeclarativeFactor):
+    def add(self, model_factor: Union[AbstractDeclarativeFactor, Factor]):
         """
         Add another factor to this collection.
         """
-        self._model_factors.append(model_factor)
+        self._model_factors.append(_as_model_factor(model_factor))
 
     def fallback_analysis(self) -> Optional["FactorGraphModel"]:
         """

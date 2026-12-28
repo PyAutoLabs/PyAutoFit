@@ -546,7 +546,8 @@ class FactorInfo:
 
     ``kind`` is ``analysis`` for an ``AnalysisFactor``'s dataset model and
     ``hierarchical`` for the hyper-parameter node a ``HierarchicalFactor``'s
-    distribution model becomes.  ``name`` is the factor's own name
+    distribution model becomes. It is ``factor`` for a factor with a closed form EP
+    update, such as a ``LinearGaussianFactor``, which is no dataset.  ``name`` is the factor's own name
     (``AnalysisFactor0``, ``HierarchicalFactor0``), which is stable and unique
     for an ``AnalysisFactor``.
     """
@@ -1215,7 +1216,8 @@ class _Extractor:
             rows=tuple(rows),
             factor=FactorInfo(
                 name=str(getattr(model_factor, "name", "") or child.name),
-                kind="analysis",
+                # A factor with a closed form update is its own analysis, and no dataset
+                kind="analysis" if analysis is not model_factor else "factor",
             ),
         )
 
@@ -1745,7 +1747,8 @@ class _Extractor:
 
         ``hyper_parameters`` + ``shared_across_datasets`` +
         ``per_dataset`` x ``datasets`` reconciles to
-        ``unique_sampled_scalars``: the point of the split is that a
+        ``unique_sampled_scalars``, unless a prior is only in factors with a closed form
+        EP update, which are no datasets: the point of the split is that a
         hyper-parameter is *not* one of the per-dataset parameters, and the
         footer must say so (review: "include the two free hyperparameters in
         the accounting, separately from the three parameters per dataset").

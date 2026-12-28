@@ -42,9 +42,11 @@ def test_snapshot_records_rows():
         "log_evidence",
         "kl_divergence",
         "reverted_variables",
+        "seconds",
     }
     for row in factor_rows:
         assert set(row.keys()) == expected_columns
+        assert row["seconds"] > 0.0
 
     variable_rows = opt.diagnostics.variable_rows
     assert variable_rows
@@ -87,6 +89,7 @@ def test_csv_outputs_written(tmp_path):
             "log_evidence",
             "kl_divergence",
             "reverted_variables",
+            "seconds",
         ]
         ep_rows = list(reader)
     assert len(ep_rows) == len(opt.diagnostics.factor_rows)

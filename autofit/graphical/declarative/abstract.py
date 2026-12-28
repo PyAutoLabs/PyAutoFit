@@ -1,3 +1,4 @@
+import logging
 from abc import ABC, abstractmethod
 from collections import Counter
 from typing import Set, List, Dict, Optional
@@ -10,12 +11,17 @@ from autofit.graphical.expectation_propagation import (
     ApproxUpdater,
 )
 from autofit.graphical.expectation_propagation import EPMeanField, EPOptimiser
+from autofit.graphical.expectation_propagation.factor_optimiser import ExactFactorFit
+from autofit.graphical.mean_field import MeanField
 from autofit.mapper.prior.abstract import Prior
 from autofit.mapper.prior_model.collection import Collection
 from autofit.mapper.variable import Plate
 from autofit.messages.normal import NormalMessage
 from autofit.non_linear.analysis import Analysis
 from autofit.non_linear.paths.abstract import AbstractPaths
+
+
+logger = logging.getLogger(__name__)
 
 
 class AbstractDeclarativeFactor(Analysis, ABC):
@@ -151,6 +157,42 @@ class AbstractDeclarativeFactor(Analysis, ABC):
         """
         return EPMeanField.from_approx_dists(self.graph, self.message_dict)
 
+    def _exact_factor_optimisers(
+        self, default_optimiser: AbstractFactorOptimiser
+    ) -> Dict["ExactModelFactor", ExactFactorFit]:
+        """
+        The closed form update for each factor given to the graph that has one for the
+        messages of its priors, as `EPOptimiser.from_meanfield` selects it, unless it was
+        given an optimiser of its own.
+
+        The others are left to the default optimiser, which is an approximation where the
+        user may expect none, so they are named in a warning.
+        """
+        from autofit.graphical.declarative.factor.exact import ExactModelFactor
+
+        exact_factors = [
+            factor
+            for factor in self.model_factors
+            if isinstance(factor, ExactModelFactor) and factor.optimiser is None
+        ]
+        if not exact_factors:
+            return {}
+
+        messages = self.message_dict
+        optimisers = {}
+        for factor in exact_factors:
+            mean_field = MeanField({prior: messages[prior] for prior in factor.args})
+            if factor.has_exact_projection(mean_field):
+                optimisers[factor] = ExactFactorFit()
+            else:
+                families = sorted({type(prior).__name__ for prior in factor.args})
+                logger.warning(
+                    f"{factor.name} has no closed form update for its priors "
+                    f"({', '.join(families)}), so it is fitted with "
+                    f"{type(default_optimiser).__name__}, which is approximate."
+                )
+        return optimisers
+
     def _make_ep_optimiser(
         self,
         optimiser: AbstractFactorOptimiser,
@@ -162,9 +204,12 @@ class AbstractDeclarativeFactor(Analysis, ABC):
             self.graph,
             default_optimiser=optimiser,
             factor_optimisers={
-                factor: factor.optimiser
-                for factor in self.model_factors
-                if factor.optimiser is not None
+                **self._exact_factor_optimisers(optimiser),
+                **{
+                    factor: factor.optimiser
+                    for factor in self.model_factors
+                    if factor.optimiser is not None
+                },
             },
             ep_history=ep_history,
             paths=paths,

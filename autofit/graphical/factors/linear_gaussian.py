@@ -227,7 +227,8 @@ class LinearGaussianFactor(Factor):
         `LinearGaussianFactor(w, y=theta_i, sigma=sigma, A=x_i)`.
 
         When every cavity message is a `NormalMessage` its EP update is exact
-        (`ExactFactorFit`, which `EPOptimiser.from_meanfield` selects). The moments and
+        (`ExactFactorFit`, which `EPOptimiser.from_meanfield` selects, and
+        `FactorGraphModel.optimise` for `GaussianPrior`s). The moments and
         the evidence are those of the joint Gaussian of all its variables, whose
         covariance is full. EP keeps the marginal variances only, so a graph where
         several factors share two or more of the same variables has exact means but

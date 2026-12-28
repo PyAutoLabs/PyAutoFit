@@ -118,6 +118,7 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         """
         from autofit.graphical.declarative.abstract import PriorFactor
         from autofit.graphical.declarative.factor.analysis import AnalysisFactor
+        from autofit.graphical.declarative.factor.exact import ExactModelFactor
         from autofit.graphical.declarative.factor.hierarchical import (
             _HierarchicalFactor,
         )
@@ -128,10 +129,13 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         search = self.search
         factor = factor_approx.factor
 
-        if not isinstance(factor, (AnalysisFactor, PriorFactor, _HierarchicalFactor)):
+        if not isinstance(
+            factor, (AnalysisFactor, PriorFactor, _HierarchicalFactor, ExactModelFactor)
+        ):
             raise NotImplementedError(
                 f"Optimizer {search.__class__.__name__} can only be applied to"
-                f" AnalysisFactors, HierarchicalFactors and PriorFactors"
+                f" AnalysisFactors, HierarchicalFactors, PriorFactors"
+                f" and factors with a closed form update"
             )
 
         # A deliberate refusal, not a silent downgrade: EP never forks a factor

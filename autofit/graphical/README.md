@@ -205,10 +205,10 @@ tilted distribution is then *fitted* by the factor's optimiser:
   and the update is the closed-form natural-parameter sum — no sampler.
   A factor of any other form can supply its own closed form, see *The
   contract of an exact factor* below. `EPOptimiser.from_meanfield`
-  auto-selects this path for every factor that claims it;
-  `EPOptimiser(...)`, and so `FactorGraphModel.optimise`, selects it only
-  for a `PriorFactor` and takes `factor_optimisers={factor: ExactFactorFit()}`
-  for any other.
+  auto-selects this path for every factor that claims it, and so does
+  `FactorGraphModel.optimise` (§7). `EPOptimiser(...)` selects it only for a
+  `PriorFactor` and takes `factor_optimisers={factor: ExactFactorFit()}` for
+  any other.
   A `PriorFactor` takes this path under every `EPOptimiser` unless an
   optimiser is given for it explicitly: its site message is the prior's own,
   and its `Ẑₐ` is the integral of prior times cavity. A numerical fit is not
@@ -490,7 +490,8 @@ still the message it started with — the hierarchical-scatter case of
 §3.5 — so `run` names each such (factor, variable) pair in the same
 **STALE FACTORS** block. `ep_history.csv` carries the raw signal as a
 `reverted_variables` column, one semicolon-separated list of the
-variables each update did not move.
+variables each update did not move. Its `seconds` column is the time each
+update took, without the diagnostics and output.
 
 ### 3.5 Caveat — a hierarchical *scatter* cannot be projected by its mode
 
@@ -672,7 +673,7 @@ re-verify (see the seam tests in
 | `optimise(..., updater=...)` | `EPOptimiser(updater=...)` | the supplied update policy survives lowering unchanged; omitting it preserves the undamped `delta=1.0` default |
 | compound prior (`prior_a * x + prior_b`, `mapper/prior/arithmetic/`) | **no graph variable** — the arithmetic is evaluated at instance-creation inside every factor that references it; only its component priors are variables | the relation is enforced *exactly* inside each tilted fit (no extra approximation — cf. §6); consequently the compound quantity has no message, no marginal, no evidence contribution of its own. (A `model.<property>` sugar for building these was deliberately reverted in `be6411755`.) |
 | `HierarchicalFactor` | one `Factor` per drawn variable (plus the distribution's parameter variables) | deliberate dimensionality choice |
-| — (no declarative expression) | a `Factor` with an exact projection (§3.2), such as those of `graphical/factors/` | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
+| a `Factor` with an exact projection (§3.2) whose variables are all priors, such as a `LinearGaussianFactor`, given to `FactorGraphModel` like any other factor | one `ExactModelFactor` around the same function, updated by `ExactFactorFit` | the closed form needs the priors' messages in its own family, which for a `LinearGaussianFactor` or `TruncatedNormalFactor` means `GaussianPrior`s; for any other prior the factor is fitted with the optimiser given to `optimise`, with a warning. Priors are scalars, so a vector is a list of priors: `LinearGaussianFactor([w0, w1], y=theta, sigma=s, A=[x0, x1])`. A fit of the whole graph with one search includes the factor's log density, on numpy only. The identifier of the EP output folder includes its class, its settings and its data. If one of them is not a number, an array, a text or a message (a function, say), it includes values of the log density and the closed form at the priors instead. As for the data of any analysis, they are not part of that of a fit of the whole graph with one search: use another name or `unique_tag` when you change them |
 | — (no declarative expression) | `Factor(..., factor_out=v)` graph-level deterministic variables (§6.1) | **not reachable** from the declarative layer, by design as of the 2026-07 review (Phase 5, #1336): it trades the exact in-factor relation for a factorised q(v) with messages |
 
 Contract for contributors: a new statistical capability lands in the
