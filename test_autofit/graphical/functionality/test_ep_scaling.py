@@ -532,3 +532,62 @@ def test_dynamic_updater_updates_every_variable():
     for variable, message in undamped.mean_field.items():
         assert result.mean_field[variable].mean == pytest.approx(message.mean, rel=1e-4)
         assert result.mean_field[variable].sigma == pytest.approx(message.sigma, rel=1e-4)
+
+
+def test_diagnostics_compare_with_the_version_of_the_last_step():
+    """
+    A callback that changes the approximation in place after an update does not
+    change what the next update is compared with.
+    """
+    approx = make_star(3)
+    prior = approx.factor_graph.factors[-1]
+    (mu,) = prior.args
+    edited = graph.MeanField({mu: NormalMessage(50.0, 0.5)})
+    seen = []
+
+    def edit(factor, model_approx, status):
+        seen.append(reference_mean_field(model_approx))
+        if len(seen) == 2:
+            model_approx.update_factor_mean_field(prior, edited)
+
+    optimiser = graph.EPOptimiser(
+        approx.factor_graph,
+        default_optimiser=LinkOptimiser(),
+        ep_history=EPHistory(callbacks=(edit,), kl_tol=None),
+        paths=False,
+    )
+    optimiser.run(approx, max_steps=2)
+
+    kl = [row["kl_divergence"] for row in optimiser.diagnostics.factor_rows]
+    assert kl[1:] == [float(b.kl(a)) for a, b in zip(seen, seen[1:])]
+
+
+def test_evidence_after_a_term_raises_or_is_not_finite():
+    """
+    The running sum starts afresh after an exception, and never gives a total that is
+    not finite.
+    """
+    from autofit.graphical.expectation_propagation.factor_messages import (
+        PersistentVector,
+        RunningSum,
+    )
+
+    def term(value):
+        if value is None:
+            raise ValueError
+        return value
+
+    running = RunningSum()
+    values = PersistentVector([1.0, 2.0, 3.0])
+    assert running((values,), term) == 6.0
+    with pytest.raises(ValueError):
+        running((values.set(0, 5.0).set(2, None),), term)
+    assert running((values.set(1, 7.0),), term) == 11.0
+    assert running((values.set(1, np.float32(7.0)),), term) is None
+
+    approx = make_star(3)
+    factor = approx.factor_graph.factors[0]
+    mean_field = approx.factor_mean_field[factor].copy()
+    mean_field.log_norm = np.inf
+    messages = approx._factor_mean_field.replaced(factor, mean_field)
+    assert messages.log_evidence is None

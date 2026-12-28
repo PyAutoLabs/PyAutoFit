@@ -273,7 +273,8 @@ class RunningSum:
     ``sum`` over the terms of a sequence of which few change between calls.
 
     The terms are added in order, one by one, so the result is that of ``sum`` to the
-    last bit; what is saved is their computation.
+    last bit; what is saved is their computation. The versions of an approximation share
+    one, so it must not be used by several threads at a time.
     """
 
     def __init__(self):

@@ -31,6 +31,7 @@ are enabled:
   ``step, factor, variable, mean, std``
 - ``mean_field_evolution.png`` — per-variable mean ± std vs update.
 """
+from copy import copy
 import csv
 import logging
 from pathlib import Path
@@ -201,7 +202,9 @@ class EPDiagnostics:
             }
         )
 
-        self._previous_approx = model_approx
+        # A copy, which shares the messages: a callback may change the approximation
+        # in place, and this has to stay the version of this step.
+        self._previous_approx = copy(model_approx)
         self._step += 1
 
     def _record_variables(self, factor, model_approx) -> None:

@@ -68,6 +68,12 @@ def test_kwargs_setter_invalidates(factor):
     assert z in factor.variables
 
 
+def test_set_factor_invalidates(factor):
+    before = hash(factor)
+    factor._set_factor(lambda x, y: x - y)
+    assert hash(factor) == expected_hash(factor) != before
+
+
 def test_factor_out_setter_invalidates(factor):
     before = hash(factor)
     z = graph.Variable("z")

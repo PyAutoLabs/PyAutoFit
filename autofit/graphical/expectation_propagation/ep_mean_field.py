@@ -482,7 +482,9 @@ class EPMeanField(FactorGraph):
         was last computed for: O(degree) message operations per update of an EP run.
 
         The two are equal unless a message was changed in place other than by
-        ``update_factor_mean_field``, which only ``log_evidence`` sees.
+        ``update_factor_mean_field``, or the ``log_norm`` of a mean field it already
+        holds was set, which only ``log_evidence`` sees. Not safe to read from several
+        threads at a time.
         """
         log_evidence = self._factor_mean_field.log_evidence
         return self.log_evidence if log_evidence is None else log_evidence

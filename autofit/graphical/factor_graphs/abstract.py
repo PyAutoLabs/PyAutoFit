@@ -267,7 +267,8 @@ class AbstractNode(ABC):
         """
         The hash of ``_unique_representation``, computed once: it is linear in the
         number of variables and every factor-keyed dictionary asks for it. The
-        ``kwargs`` and ``factor_out`` setters and ``_set_factor`` forget it.
+        ``kwargs`` and ``factor_out`` setters and ``_set_factor`` forget it. Changing
+        what it is made of in any other way leaves it out of date.
         """
         # `__dict__`, as some factors forward unknown attributes in `__getattr__`.
         cached = self.__dict__.get("_hash")
