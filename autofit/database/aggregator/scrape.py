@@ -46,6 +46,8 @@ class Scraper:
             reference=self.reference,
             completed_only=completed_only,
         )
+        # The identifiers of the rows which got values of another output (``_fits``).
+        self._changed = set()
 
     def scrape(self):
         """
@@ -238,6 +240,8 @@ class Scraper:
                 if max_log_likelihood is not None or fit.max_log_likelihood is None:
                     # The fit was continued or made again. Its samples and files are
                     # replaced below, so all of the row is that of this output.
+                    if fit.max_log_likelihood != max_log_likelihood:
+                        self._changed.add(fit.id)
                     fit.is_complete = item.is_complete
                     fit.max_log_likelihood = max_log_likelihood
                     fit.instance = item.instance
@@ -283,23 +287,34 @@ class Scraper:
         Fit objects representing grid searches with child fits associated
         """
         for item in self.aggregator.grid_searches():
-            cells = [self._retrieve_model_fit(search) for search in item.children]
+            cells = [
+                self._retrieve_model_fit(search)
+                for search in item.children
+                if _is_cell_of(search, item)
+            ]
             grid_search = self._row_of_grid_search(item, cells)
-
-            if grid_search.children and not cells:
+            if grid_search is None:
                 logger.warning(
                     f"The grid search at {item.directory} has no cells, so it cannot be "
-                    f"told if it is the one in the database with its unique_tag. It is not "
-                    f"added"
+                    f"told apart from the fit in the database with the identifier "
+                    f"{item.id!r}. It is not added"
                 )
                 continue
 
-            if grid_search.is_complete and not item.is_complete:
+            is_changed = any(cell.id in self._changed for cell in cells)
+            if grid_search.is_complete and not item.is_complete and not is_changed:
                 logger.warning(
                     f"The grid search at {item.directory} is not finished, so the finished "
                     f"one in the database is kept"
                 )
             else:
+                if is_changed or not grid_search.children:
+                    # What is stored, e.g. the result, is not of these cells.
+                    grid_search.jsons = []
+                    grid_search.pickles = []
+                    grid_search.arrays = []
+                    grid_search.hdus = []
+                    grid_search.fits = []
                 grid_search.is_complete = item.is_complete
                 _add_files(grid_search, item)
 
@@ -308,14 +323,16 @@ class Scraper:
                     grid_search.children.append(cell)
             yield grid_search
 
-    def _row_of_grid_search(self, item: GridSearch, cells: List[m.Fit]) -> m.Fit:
+    def _row_of_grid_search(
+        self, item: GridSearch, cells: List[m.Fit]
+    ) -> Optional[m.Fit]:
         """
         The row of a grid search or sensitivity mapping, which is a new one if it was not
         added before.
 
         The identifier of its output is its ``unique_tag``, which other grid searches can
         have too, or which is empty. So it is found by its cells, which have rows of their
-        own.
+        own. It is ``None`` if it has no cells, and there is a row with its identifier.
 
         Parameters
         ----------
@@ -332,7 +349,10 @@ class Scraper:
         row_id = item.id
         row = self._fit_with_id(row_id)
         if row is not None:
-            if row.is_grid_search and not (cells and row.children):
+            if not cells:
+                return None
+            if row.is_grid_search and not row.children and not row.is_complete:
+                # Added when it only began, before it had cells.
                 return row
             # Of something else. The cells are only those of this grid search.
             values = [item.id, *sorted(cell.id for cell in cells)]
@@ -378,6 +398,17 @@ class _Row(NamedTuple):
     unique_tag: Optional[str] = None
     path_prefix: Optional[str] = None
     directory: Optional[Path] = None
+
+
+def _is_cell_of(item: SearchOutput, grid_search: GridSearch) -> bool:
+    """
+    Whether an output in the folder of a grid search is one of its cells, and not one of
+    another grid search in that folder.
+    """
+    for folder in item.directory.parents:
+        if (folder / ".is_grid_search").exists():
+            return folder == grid_search.directory
+    return False
 
 
 def _is_sub_fit(item: SearchOutput) -> bool:

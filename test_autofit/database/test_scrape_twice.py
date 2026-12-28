@@ -50,6 +50,11 @@ def _fit_graph(**kwargs):
     search.fit(model=graph.global_prior_model, analysis=graph)
 
 
+def _delete_cells(folder):
+    for path in list(folder.rglob("centre_*")):
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+
 def _all(session):
     """What is stored for every row, its number of children and its parent."""
     session.expire_all()
@@ -184,11 +189,91 @@ def test__grid_search_whose_cells_were_deleted(session, output_directory):
 
     shutil.rmtree(output_directory / "lens_0")
     _grid("lens_1", offset=110.0, upper_limit=20.0)
-    for path in list(output_directory.rglob("centre_*")):
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
+    _delete_cells(output_directory)
     _add(session, output_directory)
     assert _all(session) == before
     assert [json.dict for json in _grids(session)[0].jsons] == results
+
+
+@pytest.mark.parametrize("is_added_before", [True, False])
+def test__grid_search_in_the_folder_of_another(
+    session, output_directory, is_added_before
+):
+    """The cells are those of the inner one only."""
+    _grid("lens_0", unique_tag="outer")
+    _grid("lens_1", offset=110.0, upper_limit=20.0, unique_tag="inner")
+    if is_added_before:
+        _add(session, output_directory)
+    (outer,) = (output_directory / "lens_0").rglob(".is_grid_search")
+    shutil.move(output_directory / "lens_1", outer.parent / "lens_1")
+
+    for _ in range(2):
+        _add(session, output_directory)
+        cells = {
+            grid.unique_tag: {cell.path_prefix for cell in grid.children}
+            for grid in _grids(session)
+        }
+        assert cells == {"outer": {"lens_0"}, "inner": {"lens_1"}}
+        assert all(len(grid.children) == 2 for grid in _grids(session))
+
+
+def test__finished_grid_search_is_being_made_again(session, output_directory):
+    """One of its cells is new, so what is stored for the finished one is not right."""
+    _grid("lens")
+    _add(session, output_directory)
+    (grid,) = _grids(session)
+    old = grid.get_json("result")
+
+    shutil.rmtree(output_directory / "lens")
+    _grid("lens", offset=110.0)
+    cell = _first_cell(output_directory)
+    (cell.parent / ".completed").unlink()
+    shutil.rmtree(cell)
+    (new,) = cell.parent.rglob("result.json")
+    _add(session, output_directory)
+    (grid,) = _grids(session)
+    assert not grid.is_complete
+    assert grid.get_json("result") != old
+
+    new.unlink()
+    shutil.rmtree(output_directory / "lens")
+    _grid("lens", offset=210.0)
+    (cell.parent / ".completed").unlink()
+    (new,) = cell.parent.rglob("result.json")
+    new.unlink()
+    _add(session, output_directory)
+    assert "result" not in _grids(session)[0]
+
+
+@pytest.mark.parametrize("is_complete", [True, False])
+def test__another_without_cells_is_there(session, output_directory, is_complete):
+    """A finished one keeps its row. One which only began has nothing to keep."""
+    _grid("lens_0")
+    _delete_cells(output_directory)
+    if not is_complete:
+        for completed in output_directory.rglob(".completed"):
+            completed.unlink()
+    _add(session, output_directory)
+    before = _all(session)
+    assert len(before) == 1
+
+    shutil.rmtree(output_directory / "lens_0")
+    _grid("lens_1", offset=110.0, upper_limit=20.0)
+    _add(session, output_directory)
+    grids = _grids(session)
+    assert sorted(len(grid.children) for grid in grids) == [0, 2][not is_complete :]
+    assert all(row in _all(session) for row in before) is is_complete
+
+
+def test__two_without_cells(session, output_directory):
+    _grid("lens_0")
+    _grid("lens_1", offset=110.0, upper_limit=20.0)
+    _delete_cells(output_directory)
+    _add(session, output_directory / "lens_0")
+    result = _grids(session)[0].get_json("result")
+    _add(session, output_directory / "lens_1")
+    (grid,) = _grids(session)
+    assert grid.get_json("result") == result
 
 
 @pytest.mark.parametrize("graph_first", [True, False])
@@ -232,5 +317,9 @@ def test__unique_tag_which_is_the_identifier_of_a_fit(session, output_directory)
     (grid,) = _grids(session)
     assert grid.id != "tag" and len(grid.children) == 2
 
+    _add(session, output_directory)
+    assert _all(session) == before
+
+    _delete_cells(output_directory)
     _add(session, output_directory)
     assert _all(session) == before
