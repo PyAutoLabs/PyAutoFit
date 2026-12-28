@@ -225,7 +225,10 @@ class Scraper:
                     if fit.path_prefix is None and None not in (fit.name, item.name):
                         # Added before the path prefix was recorded.
                         fit.path_prefix = _path_prefix_of(item)
-                logger.warning(f"Fit already existed with identifier {fit.id}")
+                logger.warning(
+                    f"Fit already existed with identifier {fit.id}, and is updated from "
+                    f"{item.directory}"
+                )
             except sa.orm.exc.NoResultFound:
                 fit = m.Fit(
                     id=_row_id_of(item),
@@ -455,6 +458,22 @@ def _check_custom_identity(fit: _Row, item: SearchOutput):
         )
 
 
+SAMPLES_FILES = ("samples_info.json", "samples.csv")
+
+
+def _missing_samples_files(item: SearchOutput, name: str = "") -> str:
+    """
+    The end of the warning that a samples table was not loaded: which files are missing.
+    """
+    directory = item.files_path / name if name else item.files_path
+    missing = [
+        filename for filename in SAMPLES_FILES if not (directory / filename).exists()
+    ]
+    if not missing:
+        return ""
+    return f": there is no {' or '.join(missing)} in {directory}"
+
+
 def _has_samples_files(item: SearchOutput, name: str = "") -> bool:
     """
     Whether the output holds any part of a samples table: ``samples_info.json`` or
@@ -462,10 +481,7 @@ def _has_samples_files(item: SearchOutput, name: str = "") -> bool:
     search writes both or neither, so one without the other is a damaged output.
     """
     directory = item.files_path / name if name else item.files_path
-    return any(
-        (directory / filename).exists()
-        for filename in ("samples_info.json", "samples.csv")
-    )
+    return any((directory / filename).exists() for filename in SAMPLES_FILES)
 
 
 def _add_files_fit(fit: m.Fit, item: SearchOutput, is_child: bool = False):
@@ -490,13 +506,18 @@ def _add_files_fit(fit: m.Fit, item: SearchOutput, is_child: bool = False):
         try:
             fit.samples = item.samples
         except AttributeError:
-            logger.warning(f"Failed to load samples for {fit.id}")
+            logger.warning(
+                f"Failed to load samples for {fit.id}{_missing_samples_files(item)}"
+            )
 
     if _has_samples_files(item, "latent"):
         try:
             fit.latent_samples = item.latent_samples
         except AttributeError:
-            logger.warning(f"Failed to load latent variables for {fit.id}")
+            logger.warning(
+                f"Failed to load latent variables for {fit.id}"
+                f"{_missing_samples_files(item, 'latent')}"
+            )
 
     _add_files(fit, item)
 
