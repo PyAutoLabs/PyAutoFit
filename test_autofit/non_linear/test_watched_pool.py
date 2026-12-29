@@ -10,12 +10,14 @@ import multiprocessing as mp
 import os
 import signal
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import autofit as af
 from autofit.non_linear.parallel import PoolFactory
 from autofit.non_linear.parallel.process import JobError
+from autofit.non_linear.parallel.watched import WatchedPool
 
 pytestmark = pytest.mark.skipif(
     not hasattr(signal, "SIGKILL"), reason="needs POSIX signals"
@@ -254,3 +256,32 @@ def test_workers_that_retire_are_not_dead(fresh_interpreter):
     results = fresh_interpreter(_workers_that_retire, timeout=TIMEOUT)
 
     assert results == [[0, 1, 4, 9]] * 3
+
+
+@pytest.mark.parametrize("total_jobs", [0, 1, 8, 9, 100])
+@pytest.mark.parametrize("method", ["map", "starmap"])
+def test_chunks_are_those_of_the_pool_also_while_it_has_no_worker(method, total_jobs):
+    class Pool:
+        """Records the chunk size. Its two workers retire once it is watched."""
+
+        def __init__(self):
+            self._pool = [SimpleNamespace(exitcode=None) for _ in range(2)]
+
+        def _check_running(self):
+            pass
+
+        def map_async(self, func, iterable, chunksize):
+            self.chunksize = chunksize
+            return SimpleNamespace(ready=lambda: True, get=lambda: list(iterable))
+
+        starmap_async = map_async
+
+    pool = Pool()
+    watched = WatchedPool(pool)
+    pool._pool.clear()
+
+    jobs = iter(range(total_jobs))
+    assert getattr(watched, method)(None, jobs) == list(range(total_jobs))
+    # The rule of `multiprocessing.Pool` for two workers.
+    chunksize, extra = divmod(total_jobs, 2 * 4)
+    assert pool.chunksize == chunksize + bool(extra)
