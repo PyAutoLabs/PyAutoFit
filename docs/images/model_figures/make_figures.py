@@ -347,6 +347,7 @@ def write_ep(plotter, name: str, kind: str):
         format="png",
         kind=kind,
         width=WIDTH,
+        overlays=EP_OVERLAYS.get(name, ()),
     )
     print(f"wrote {name}.png")
 
@@ -497,16 +498,25 @@ def ep_state_reverted():
         ep_history=EPHistory(kl_tol=None),
         paths=False,
     )
-    optimiser.run(model_approx, max_steps=4, max_consecutive_failures=100)
+    model_approx = optimiser.run(
+        model_approx, max_steps=4, max_consecutive_failures=100
+    )
 
-    return af.EPPlotter(factor_graph, ep_history=optimiser.ep_history), "state"
+    plotter = af.EPPlotter(
+        factor_graph, ep_history=optimiser.ep_history, model_approx=model_approx
+    )
+    return plotter, "state"
 
 
 EP_FIGURES = {
     "ep_model": ep_model,
     "ep_state_stale": ep_state_stale,
     "ep_state_reverted": ep_state_reverted,
+    # The same run, with the numbers of `EP_OVERLAYS` drawn on it.
+    "ep_state_overlays": ep_state_reverted,
 }
+
+EP_OVERLAYS = {"ep_state_overlays": ("mean_std", "precision", "kl")}
 
 
 FIGURES = {

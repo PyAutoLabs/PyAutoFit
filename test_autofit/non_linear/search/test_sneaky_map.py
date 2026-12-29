@@ -1,5 +1,8 @@
 import multiprocessing as mp
+import os
 import pytest
+import signal
+import time
 import warnings
 
 # noinspection PyProtectedMember
@@ -11,6 +14,7 @@ from autonerves.conf import output_path_for_test
 from autofit.non_linear import fitness as f
 from autofit.non_linear.mock.mock_analysis import MockAnalysis
 from autofit.non_linear.parallel import SneakyPool, SneakyJob
+from autofit.non_linear.parallel.process import JobError
 
 # noinspection PyProtectedMember
 from autofit.non_linear.parallel.sneaky import _is_likelihood_function
@@ -75,8 +79,8 @@ def _fitness():
     return Fitness(model=af.Model(af.ex.Gaussian), analysis=Analysis())
 
 
-def _pool(fitness):
-    return SneakyPool(processes=1, paths=af.DirectoryPaths(name="test"), fitness=fitness)
+def _pool(fitness, processes=1):
+    return SneakyPool(processes=processes, paths=af.DirectoryPaths(name="test"), fitness=fitness)
 
 
 def _perform_fitness():
@@ -158,6 +162,128 @@ def _raising_error():
 
 def test_raising_error(fresh_interpreter):
     fresh_interpreter(_raising_error)
+
+
+def slow_if_even(args):
+    if args[0] % 2 == 0:
+        time.sleep(0.05)
+    if args[0] == 3:
+        raise MyException()
+    return args[0]
+
+
+def _ordered_results():
+    pool = _pool(_fitness(), processes=2)
+    results = list(pool.map(slow_if_even, [0, 1, 2]))
+    with pytest.raises(MyException):
+        list(pool.map(slow_if_even, [2, 3, 4, 5]))
+    # No result of the map that raised is left over for the next one.
+    return results, list(pool.map(slow_if_even, [6, 7, 8, 9, 10]))
+
+
+def test_results_in_order_of_arguments(fresh_interpreter):
+    first, second = fresh_interpreter(_ordered_results)
+
+    assert first == [0, 1, 2]
+    assert second == [6, 7, 8, 9, 10]
+
+
+class SlowIfCentreHigh(Analysis):
+    def log_likelihood_function(self, instance: af.ex.Gaussian):
+        if instance.centre > 50.0:
+            time.sleep(0.02)
+        return super().log_likelihood_function(instance)
+
+
+def _initial_points():
+    fitness = f.Fitness(
+        model=af.Model(af.ex.Gaussian),
+        analysis=SlowIfCentreHigh(),
+        fom_is_log_likelihood=True,
+    )
+    _, parameter_lists, figures_of_merit = af.InitializerPrior().samples_from_model(
+        total_points=20,
+        model=fitness.model,
+        fitness=fitness,
+        paths=af.DirectoryPaths(name="test"),
+        n_cores=2,
+    )
+    direct = [fitness(parameters) for parameters in parameter_lists]
+    return figures_of_merit, direct, len(mp.active_children())
+
+
+def test_initializer_pairs_points_with_figures_of_merit(fresh_interpreter):
+    figures_of_merit, direct, workers = fresh_interpreter(_initial_points)
+
+    assert figures_of_merit == direct
+    assert workers == 0
+
+
+def kill_worker_if_one(args):
+    if args[0] == 1:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return args[0]
+
+
+def _worker_killed():
+    pool = _pool(_fitness(), processes=2)
+    assert list(pool.map(kill_worker_if_one, [0, 2, 4])) == [0, 2, 4]
+
+    start = time.monotonic()
+    with pytest.raises(JobError, match="exit code -9"):
+        list(pool.map(kill_worker_if_one, [0, 1, 2, 3]))
+    seconds = time.monotonic() - start
+
+    pool.join()
+    return seconds, len(mp.active_children())
+
+
+def test_a_killed_worker_raises(fresh_interpreter):
+    seconds, workers = fresh_interpreter(_worker_killed, timeout=40)
+
+    assert seconds < 10.0
+    assert workers == 0
+
+
+def unpicklable_if_one(args):
+    return (lambda: None) if args[0] == 1 else args[0]
+
+
+def _unpicklable_result():
+    pool = _pool(_fitness(), processes=2)
+    with pytest.raises(JobError, match="cannot be pickled"):
+        list(pool.map(unpicklable_if_one, [0, 1, 2, 3]))
+    return list(pool.map(unpicklable_if_one, [4, 5, 6]))
+
+
+def test_a_result_that_cannot_be_pickled_raises(fresh_interpreter):
+    assert fresh_interpreter(_unpicklable_result, timeout=40) == [4, 5, 6]
+
+
+def _shut_down(method):
+    pool = _pool(_fitness(), processes=2)
+    assert list(pool.map(identity, [1, 2])) == [([1],), ([2],)]
+    assert len(mp.active_children()) == 2
+
+    getattr(pool, method)()
+    pool.join()
+
+    assert mp.active_children() == []
+    with pytest.raises(ValueError):
+        list(pool.map(identity, [1]))
+
+
+def _close():
+    _shut_down("close")
+
+
+def _terminate():
+    _shut_down("terminate")
+
+
+@pytest.mark.parametrize("function", [_close, _terminate])
+def test_shut_down(fresh_interpreter, function):
+    fresh_interpreter(function)
 
 
 @output_path_for_test()

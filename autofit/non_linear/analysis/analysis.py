@@ -346,7 +346,10 @@ class Analysis(ABC):
 
         Override to return a short string when fits of the same model and search must
         not share an output folder because of something the analysis knows and the
-        model does not (e.g. a convention its data follows). When it is not ``None``:
+        model does not (e.g. a convention its data follows, or an argument of your own
+        ``Analysis`` that changes the likelihood: the identifier leaves it out, so the
+        same model fitted with another value loads the finished fit made with the old
+        one). When it is not ``None``:
 
         - the tag is hashed into the identifier, after ``unique_tag``, so tagged and
           untagged fits (and fits with different tags) get different output folders;

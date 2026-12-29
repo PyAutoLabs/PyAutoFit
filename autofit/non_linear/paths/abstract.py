@@ -20,11 +20,16 @@ from autofit.mapper.identifier import (
     Identifier,
     IdentifierField,
 )
+from autofit.non_linear.paths.cache_files import (
+    CacheFiles,
+    read_zip_member,
+    remove_loose_copy,
+)
 from autofit.non_linear.samples.summary import SamplesSummary
 
 from autofit.text import text_util
 from autofit.tools.util import (
-    compress_type_for,
+    DAMAGED_ZIP_ERRORS,
     open_,
     write_zip_member,
     zip_directory,
@@ -68,18 +73,6 @@ def _matches_archived(info: zipfile.ZipInfo, file_path) -> bool:
     return crc == info.CRC
 
 
-def _replace_zip_member(zip_path, arcname: str, file_path):
-    """
-    Replace the member ``arcname`` of the zip at ``zip_path`` with the file at
-    ``file_path``, atomically (``write_zip_member``), keeping its compression.
-
-    Rebuilding the archive from the output directory instead (as the search
-    itself does at completion) is not an option here, because with
-    ``remove_files`` the directory holds only the file just written.
-    """
-    write_zip_member(zip_path, arcname, file_path=file_path)
-
-
 _zip_complete_cache = {}
 """
 ``zip_is_complete`` results keyed by zip path, each stored with the ``(size,
@@ -112,7 +105,7 @@ def zip_is_complete(zip_path) -> bool:
     try:
         with zipfile.ZipFile(zip_path, "r") as f:
             complete = ".completed" in f.namelist() and f.testzip() is None
-    except (zipfile.BadZipFile, OSError):
+    except (OSError, *DAMAGED_ZIP_ERRORS):
         complete = False
 
     _zip_complete_cache[zip_path] = (key, complete)
@@ -276,7 +269,7 @@ class AbstractPaths(ABC):
                     data = f.read(f"files/{ANALYSIS_TAG_FILE}.json")
                 except KeyError:
                     return NOT_RECORDED
-        except (zipfile.BadZipFile, OSError):
+        except (OSError, *DAMAGED_ZIP_ERRORS):
             return NOT_RECORDED
         return json.loads(data)["analysis_tag"]
 
@@ -295,6 +288,13 @@ class AbstractPaths(ABC):
         run, so it always holds one.
         """
         return Path(self._zip_path).exists()
+
+    def check_name(self):
+        """
+        Raise ``FitNameMismatch`` if the stored output of this identifier is that of a fit
+        with another name. An output folder has the name in its path, so only paths which
+        find their output by the identifier alone (``DatabasePaths``) have to check.
+        """
 
     def check_analysis_tag(
         self, analysis_tag: Optional[str] = NOT_RECORDED, archive: bool = False
@@ -556,6 +556,18 @@ class AbstractPaths(ABC):
             pass
         return files_path
 
+    def cache_files(self) -> Optional[CacheFiles]:
+        """
+        Where caches derived from this fit's finished result are kept (e.g. the images and
+        positions a downstream library passes to the next search), or ``None`` when the
+        fit has no output to keep them in (``NullPaths``).
+
+        It is the place as it is now and does not follow this object when its search is
+        used for another fit, so a result records it when it is made
+        (``Result.cache_files``).
+        """
+        return CacheFiles.from_paths(self)
+
     def zip_remove(self):
         """
         Copy files from the sym linked search folder then remove the sym linked folder.
@@ -601,8 +613,8 @@ class AbstractPaths(ABC):
         ``Aggregator.from_directory``, which then sees a search output with
         no ``.completed`` file. The loose copy is therefore deleted once the
         member is in the archive, along with any parent directory that
-        emptied as a result, and the cache it holds is recomputed the next
-        time it is asked for. With ``remove_files`` unset the output
+        emptied as a result, and ``read_preserved`` reads the member the next
+        time the cache is asked for. With ``remove_files`` unset the output
         directory is the primary store and the loose copy stays.
 
         Parameters
@@ -615,68 +627,58 @@ class AbstractPaths(ABC):
             return
 
         file_path = Path(file_path)
-        arcname = str(file_path.relative_to(self.output_path))
+        arcname = file_path.relative_to(self.output_path).as_posix()
 
-        replace = False
+        # Raises for a file that no zip can hold (its date is before 1980), which would
+        # be taken for a damaged zip below.
+        zipfile.ZipInfo.from_file(file_path, arcname)
 
-        with zipfile.ZipFile(self._zip_path, "a") as f:
-            try:
-                info = f.getinfo(arcname)
-            except KeyError:
-                f.write(file_path, arcname, compress_type=compress_type_for(file_path))
-                info = None
+        try:
+            with zipfile.ZipFile(self._zip_path, "r") as f:
+                try:
+                    preserved = _matches_archived(f.getinfo(arcname), file_path)
+                except KeyError:
+                    preserved = False
 
-            if info is not None and not _matches_archived(info, file_path):
-                replace = True
-
-        if replace:
-            _replace_zip_member(
-                zip_path=self._zip_path,
-                arcname=arcname,
-                file_path=file_path,
+            if not preserved:
+                # Never an append: a reader, a second writer or a crash would meet a zip
+                # without its directory, or one that lost its other members.
+                write_zip_member(self._zip_path, arcname, file_path=file_path)
+        except DAMAGED_ZIP_ERRORS as e:
+            logger.warning(
+                f"Could not add {file_path} to {self._zip_path}: {type(e).__name__}: {e}"
             )
+            return
 
         if self.remove_files:
-            self._remove_preserved_copy(file_path)
+            remove_loose_copy(file_path, Path(self.output_path))
 
-    def _remove_preserved_copy(self, file_path: Path):
+    def read_preserved(self, file_path) -> Optional[bytes]:
         """
-        Delete a file that has just been written into the search's zip, and any
-        directory between it and ``output_path`` that the deletion emptied.
+        The contents of a file ``preserve_in_zip`` keeps: from disk when it is there, else
+        from the search's ``.zip``, else ``None``.
 
-        Called only under ``remove_files``, where the zip is the search's only
-        store; see ``preserve_in_zip``.
+        Under ``remove_files`` the zip is the only store of a completed search, so its
+        caches have no copy on disk. Nothing is extracted, created or deleted. A zip that
+        cannot be read, or that another process removes meanwhile, counts as not holding
+        the file, so the caller computes the value again.
 
         Parameters
         ----------
         file_path
-            Absolute path of the loose file, which lives under ``output_path``.
+            The path of the file; must be under ``output_path``, from which its name in
+            the zip is derived.
         """
-        output_path = Path(self.output_path)
+        file_path = Path(file_path)
 
         try:
-            file_path.unlink()
-        except FileNotFoundError:
-            return
-        except OSError as e:
-            logger.debug(f"Could not remove the preserved copy at {file_path}: {e}")
-            return
+            return file_path.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
 
-        directory = file_path.parent
-        while True:
-            try:
-                directory.relative_to(output_path)
-            except ValueError:
-                # Walked above the search's own output directory.
-                return
-            try:
-                directory.rmdir()
-            except OSError:
-                # Not empty, or gone already — nothing further to prune.
-                return
-            if directory == output_path:
-                return
-            directory = directory.parent
+        return read_zip_member(
+            self._zip_path, file_path.relative_to(self.output_path).as_posix()
+        )
 
     def restore(self):
         """
@@ -696,7 +698,7 @@ class AbstractPaths(ABC):
           and the output path is keyed by this search's identifier. Readers that
           do not own the result use ``open_result``, which writes nothing.
 
-        A zip that cannot be read (``BadZipFile``, e.g. truncated by a crash
+        A zip that cannot be read (``DAMAGED_ZIP_ERRORS``, e.g. truncated by a crash
         before archives were written atomically) is renamed to
         ``<hash>.zip.corrupt_<utc>`` and logged, and the search continues as not
         complete, so one corrupt archive no longer fails every rerun.
@@ -711,7 +713,10 @@ class AbstractPaths(ABC):
         if not (output_path / ".completed").exists():
             try:
                 self._extract_zip(zip_path=zip_path, output_path=output_path)
-            except zipfile.BadZipFile as e:
+            except UnicodeEncodeError:
+                # This machine cannot write a member's name; the zip is not damaged.
+                raise
+            except DAMAGED_ZIP_ERRORS as e:
                 self._quarantine_zip(zip_path=zip_path, error=e)
                 return
             except FileNotFoundError:
@@ -790,8 +795,8 @@ class AbstractPaths(ABC):
             return
 
         logger.warning(
-            f"The result zip {zip_path} could not be read ({error}). It has been moved "
-            f"to {corrupt} and the search will run as not complete."
+            f"The result zip {zip_path} could not be read "
+            f"({type(error).__name__}: {error}). It has been moved to {corrupt} and the search will run as not complete."
         )
 
     def open_result(self):
@@ -875,6 +880,20 @@ class AbstractPaths(ABC):
 
     def remove_search_internal(self):
         raise NotImplementedError
+
+    def load_search_internal_from(self, output_path: Path):
+        """
+        As ``load_search_internal``, from the output folder of an earlier fit of this
+        search. ``None`` for paths which keep no internal state in a folder.
+        """
+        return None
+
+    def load_samples_from(self, output_path: Path, model):
+        """
+        As ``samples``, from the output folder of an earlier fit of this search, whose
+        model was ``model``. ``None`` for paths which keep no samples in a folder.
+        """
+        return None
 
     @property
     @abstractmethod

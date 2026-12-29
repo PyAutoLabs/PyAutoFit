@@ -7,7 +7,12 @@ from autofit.mapper.prior_model.abstract import AbstractPriorModel
 
 from autofit.non_linear.checkpoint import NativeFileCheckpointer
 
-from .abstract import DYNESTY_FILENAME, AbstractDynesty, prior_transform
+from .abstract import (
+    DYNESTY_FILENAME,
+    AbstractDynesty,
+    prior_transform,
+    savestate_shows_damage,
+)
 
 
 def _restore_dynamic(path):
@@ -22,7 +27,9 @@ def _restore_dynamic(path):
 class DynestyDynamic(AbstractDynesty):
     # dynesty's own checkpoint, deleted once the fit completes (the archive is
     # ``search_internal.dill``).
-    resume_state = NativeFileCheckpointer(DYNESTY_FILENAME, loader=_restore_dynamic)
+    resume_state = NativeFileCheckpointer(
+        DYNESTY_FILENAME, loader=_restore_dynamic, shows_damage=savestate_shows_damage
+    )
 
     __identifier_fields__ = (
         "bound",

@@ -9,7 +9,12 @@ from autofit.mapper.prior_model.abstract import AbstractPriorModel
 
 from autofit.non_linear.checkpoint import NativeFileCheckpointer
 
-from .abstract import DYNESTY_FILENAME, AbstractDynesty, prior_transform
+from .abstract import (
+    DYNESTY_FILENAME,
+    AbstractDynesty,
+    prior_transform,
+    savestate_shows_damage,
+)
 
 if TYPE_CHECKING:
     from autofit.database.sqlalchemy_ import sa
@@ -26,7 +31,9 @@ def _restore_static(path):
 class DynestyStatic(AbstractDynesty):
     # dynesty's own checkpoint, deleted once the fit completes (the archive is
     # ``search_internal.dill``).
-    resume_state = NativeFileCheckpointer(DYNESTY_FILENAME, loader=_restore_static)
+    resume_state = NativeFileCheckpointer(
+        DYNESTY_FILENAME, loader=_restore_static, shows_damage=savestate_shows_damage
+    )
 
     __identifier_fields__ = (
         "nlive",

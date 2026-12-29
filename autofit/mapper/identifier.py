@@ -1,8 +1,11 @@
 import inspect
 import json
+import sys
 from collections.abc import Iterable
 from hashlib import md5
 from typing import Optional
+
+import numpy as np
 
 from autonerves.class_path import get_class_path
 
@@ -87,6 +90,32 @@ def _assertion_operands(assertion) -> list:
     if hasattr(assertion, "_left"):
         return [assertion._left, assertion._right]
     return []
+
+
+def _is_concrete_jax_array(value) -> bool:
+    """
+    Whether ``value`` is a JAX array holding values, as opposed to a tracer.
+
+    A JAX array can only exist once JAX has been imported, so JAX is looked up rather
+    than imported and hashing a model never pays for (or requires) it.
+    """
+    jax = sys.modules.get("jax")
+    array_type = getattr(jax, "Array", None)
+    if array_type is None or not isinstance(value, array_type):
+        return False
+    return not isinstance(value, jax.core.Tracer)
+
+
+def _python_values_of_jax_array(array):
+    """
+    The values of a JAX array as (nested lists of) Python scalars, so that it hashes
+    like the NumPy array or Python values it equals.
+    """
+    jax = sys.modules["jax"]
+    if jax.dtypes.issubdtype(array.dtype, jax.dtypes.prng_key):
+        # A typed PRNG key refuses conversion to NumPy: use the integers it wraps.
+        array = jax.random.key_data(array)
+    return np.asarray(array).tolist()
 
 
 TAGGED_ENCODING = "autofit.identifier.analysis_tag/1"
@@ -192,7 +221,11 @@ class Identifier:
 
         if isinstance(value, Exception):
             raise value
-        if hasattr(value, "__dict__"):
+        if _is_concrete_jax_array(value):
+            # Before the __dict__ branch: a JAX array has a __dict__, which holds
+            # none of its values.
+            self.add_value_to_hash_list(_python_values_of_jax_array(value))
+        elif hasattr(value, "__dict__"):
             if hasattr(value, "__class__"):
                 self.add_value_to_hash_list(value.__class__.__name__)
             d = value.__dict__
@@ -237,7 +270,8 @@ class Identifier:
         elif isinstance(value, float):
             try:
                 value = RESOLUTION * round(value / RESOLUTION)
-            except OverflowError:
+            except (OverflowError, ValueError):
+                # inf and NaN respectively, which cannot be rounded
                 pass
 
             self.hash_list.append(str(value))
@@ -248,11 +282,34 @@ class Identifier:
                 # A 0-d NumPy array is Iterable by type but cannot be iterated:
                 # hash the scalar it holds, so it matches the equivalent Python
                 # value. NumPy scalars such as np.float64 are not Iterable and JAX
-                # arrays take the __dict__ branch above, so neither reaches here.
+                # arrays are handled above, so neither reaches here.
                 self.add_value_to_hash_list(value.item())
                 return
             for value in value:
                 self.add_value_to_hash_list(value)
+        elif isinstance(value, complex):
+            self.add_value_to_hash_list([value.real, value.imag])
+        elif isinstance(value, np.generic):
+            self._add_numpy_scalar_to_hash_list(value)
+
+    def _add_numpy_scalar_to_hash_list(self, value: np.generic):
+        """
+        Add a NumPy scalar which is not also a Python scalar (np.float32, np.int64,
+        np.bool_...; np.float64 is a float) as the Python value it equals.
+        """
+        if isinstance(value, np.longdouble):
+            # .item() of an extended precision scalar returns the scalar itself
+            scalar = float(value)
+        elif isinstance(value, np.clongdouble):
+            scalar = complex(value)
+        else:
+            scalar = value.item()
+
+        if isinstance(scalar, (float, int, complex, Iterable)):
+            self.add_value_to_hash_list(scalar)
+        else:
+            # e.g. np.datetime64, whose Python equivalent is not hashed by value
+            self.hash_list.append(str(value))
 
     def _add_assertions_to_hash_list(self, model):
         """

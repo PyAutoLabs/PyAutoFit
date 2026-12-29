@@ -1,11 +1,13 @@
+import copy
 import logging
 import numpy as np
 import os
 import time
 import warnings
+from types import SimpleNamespace
 
 from timeout_decorator import timeout
-from typing import Optional
+from typing import Callable, Optional
 
 from autonerves import conf
 from autonerves import cached_property
@@ -17,6 +19,7 @@ from autofit.text import text_util
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.jax.gradient import validate_gradient_mode
+from autofit.non_linear.compile_cache import CompiledObjectives, reuses_log_posterior
 from autofit.non_linear.jax_compile import log_on_first_compile
 from autofit.non_linear.objective import (
     BATCHED,
@@ -223,6 +226,7 @@ class Fitness:
         gradient_mode: Optional[str] = None,
         batched: bool = False,
         compile: bool = True,
+        compiled_objectives: Optional[CompiledObjectives] = None,
     ):
         """
         Interfaces with any non-linear search to fit the model to the data and return a log likelihood via
@@ -292,6 +296,10 @@ class Fitness:
         compile
             On a JAX analysis the objectives are lazily jitted (compiled on their first call). `False` is the
             debugging escape hatch: every objective then runs eagerly, op by op. Ignored on numpy.
+        compiled_objectives
+            Compiled objectives kept from earlier fits of the same analysis, given to the factor searches of
+            an EP run (`autofit.non_linear.compile_cache`). Only an objective that returns the log likelihood
+            is taken from it. `None` (default) compiles this `Fitness`'s own.
         lh_batch_size
             The likelihood batch width: how many model evaluations the search sends the batched objective at
             once, which is what drives VRAM use. Nautilus sets it to `n_batch`; `Analysis.print_vram_use`
@@ -359,6 +367,7 @@ class Fitness:
             enable_pytrees()
             register_model(self.model)
 
+        self._compiled_objectives = compiled_objectives
         self._objectives = {}
         self._call = self.objective(BATCHED if self.batched else SCALAR)
 
@@ -423,7 +432,20 @@ class Fitness:
         per-function JAX JIT compilations (one per profile method per
         decorator). Running them here moves that cost to search setup
         so every quick update during sampling is fast.
+
+        An analysis that defines neither ``fit_from`` nor its own
+        ``fit_for_visualization`` (a plain ``af.Analysis`` with only a likelihood)
+        has no fit to pre-compile, so there is nothing to warm up. An `AnalysisFactor`
+        or `FactorGraphModel` does not forward `fit_from`, so it is not warmed up either
+        and its first quick update compiles.
         """
+        if not self._has_fit_for_visualization:
+            logger.info(
+                f"No visualization warm-up: {type(self.analysis).__name__} has no "
+                "`fit_from` to compile."
+            )
+            return
+
         logger.info(
             "Warming up visualization (one-time JAX compilation)..."
         )
@@ -431,13 +453,32 @@ class Fitness:
             instance = self.model.instance_from_prior_medians()
             fit = self.analysis.fit_for_visualization(instance=instance)
             _ = fit.model_data
-        except Exception:
+        except Exception as e:
             logger.warning(
                 "Visualization warm-up failed (non-fatal); "
-                "first quick update may be slow."
+                f"first quick update may be slow. Cause: {type(e).__name__}: {e}"
             )
         else:
             logger.info("Visualization warm-up complete.")
+
+    @property
+    def _has_fit_for_visualization(self) -> bool:
+        """
+        Whether the analysis can build the fit ``_warmup_visualization`` pre-compiles:
+        the default ``Analysis.fit_for_visualization`` only delegates to ``fit_from``,
+        which not every analysis defines.
+        """
+        from autofit.non_linear.analysis.analysis import Analysis
+        from autofit.non_linear.analysis.model_analysis import ModelAnalysis
+
+        analysis = self.analysis
+        while isinstance(analysis, ModelAnalysis):
+            analysis = analysis.analysis
+
+        method = getattr(type(analysis), "fit_for_visualization", None)
+        if method is not Analysis.fit_for_visualization:
+            return True
+        return hasattr(analysis, "fit_from")
 
     def prepare_for_fork(self):
         """Run the likelihood once in this (the parent) process before a search forks workers.
@@ -628,7 +669,27 @@ class Fitness:
                     ceiling=self.log_likelihood_ceiling,
                 )
 
-        # Determine final figure of merit
+        return Fitness._figure_of_merit_from(
+            self, log_likelihood, parameters, assertions_satisfied
+        )
+
+    def _figure_of_merit_from(
+        self, log_likelihood, parameters, assertions_satisfied=None
+    ):
+        """
+        The last part of `call`: the figure of merit of a log likelihood whose invalid values
+        have been replaced.
+
+        Parameters
+        ----------
+        log_likelihood
+            The log likelihood of `parameters`.
+        parameters
+            One vector of physical parameters.
+        assertions_satisfied
+            Whether `parameters` meet the assertions of the model, as a traced value, or
+            `None` if that is not to be applied here.
+        """
         if self.fom_is_log_likelihood:
             figure_of_merit = log_likelihood
         else:
@@ -929,9 +990,10 @@ class Fitness:
 
         It is a copy of this `Fitness` with the fallback analysis swapped in and fresh objective
         caches, so it shares every figure-of-merit convention (log likelihood or posterior,
-        chi-squared, resample value, assertions, ceiling) and compiles its own objectives. Its
-        objectives are called directly, never through its `call_wrap`, so it records no history
-        and drives no quick update: the primary `Fitness` books the rescued value.
+        chi-squared, resample value, assertions, ceiling) and has its own objectives (an EP
+        factor keeps them for its next search, like those of the primary). Its objectives are
+        called directly, never through its `call_wrap`, so it records no history and drives no
+        quick update: the primary `Fitness` books the rescued value.
         """
         fallback_analysis = self._fallback_analysis()
 
@@ -939,12 +1001,12 @@ class Fitness:
             return None
 
         if self.__dict__.get("_fallback_fitness") is None:
-            import copy
-
             fallback = copy.copy(self)
             fallback.analysis = fallback_analysis
             fallback.__dict__.pop("_grad", None)
             fallback._objectives = {}
+            # `__getstate__`, which the copy goes through, leaves it out.
+            fallback._compiled_objectives = self.__dict__.get("_compiled_objectives")
             fallback._is_fallback = True
             fallback._fallback_analysis_cache = None
             fallback._fallback_fitness = None
@@ -1320,7 +1382,15 @@ class Fitness:
         # functions tied to C++ XLA state that can't roundtrip through pickle.
         # The objective cache and `_grad` are rebuilt lazily on first use after unpickle,
         # so nothing is compiled any more (`_compiled_width`).
-        for attr in ("_call", "_objectives", "_jit", "_vmap", "_grad", "_compiled_width"):
+        for attr in (
+            "_call",
+            "_objectives",
+            "_compiled_objectives",
+            "_jit",
+            "_vmap",
+            "_grad",
+            "_compiled_width",
+        ):
             state.pop(attr, None)
         # The fallback `Fitness` holds compiled objectives too, and the fallback analysis is
         # asked for again after unpickling (in each worker, or after a resume).
@@ -1437,13 +1507,127 @@ class Fitness:
         objectives = self.__dict__.setdefault("_objectives", {})
 
         if kind not in objectives:
-            objectives[kind] = jax_objective(
+            objectives[kind] = self._reused_objective(kind) or jax_objective(
                 self.call,
                 kind,
                 gradient_mode=self._resolved_gradient_mode(kind),
             )
 
         return objectives[kind]
+
+    def _reused_objective(self, kind: str):
+        """
+        The compiled objective of `kind` from the `CompiledObjectives` an EP factor search was
+        given, or `None` if there is none it may use.
+
+        A log posterior has the parameters of the priors baked in, and EP changes them at every
+        step. What is reused for it is the log likelihood, and the rest of the figure of merit,
+        which is cheap to compile, is made anew (`_with_priors`). The objective is built on
+        what `call` reads, not on this `Fitness`, so keeping it keeps neither this object nor
+        its sampler.
+        """
+        compiled_objectives = self.__dict__.get("_compiled_objectives")
+
+        if compiled_objectives is None or type(self) is not Fitness:
+            return None
+
+        if not (self.fom_is_log_likelihood or reuses_log_posterior()):
+            return None
+
+        if kind in GRAD_KINDS and not self.fom_is_log_likelihood:
+            # With the priors in a second function the last bit of the gradient can differ.
+            # EP takes no search that uses these kinds for a log posterior: they are
+            # those of the minimizers, which give no widths.
+            return None
+
+        gradient_mode = self._resolved_gradient_mode(kind)
+
+        settings = dict(
+            fom_is_log_likelihood=True,
+            convert_to_chi_squared=(
+                self.convert_to_chi_squared and self.fom_is_log_likelihood
+            ),
+            resample_figure_of_merit=self.resample_figure_of_merit,
+            log_likelihood_ceiling=self.log_likelihood_ceiling,
+            _apply_assertions_traced=(
+                self._apply_assertions_traced and self.fom_is_log_likelihood
+            ),
+        )
+
+        def build(trace):
+            # A copy, so that a later change to this step's model cannot reach it.
+            model = copy.deepcopy(self.model)
+            source = SimpleNamespace(
+                model=model,
+                analysis=self.analysis,
+                _xp=self._xp,
+                _is_jax=True,
+                _traced_assertions=model.gathered_assertions(),
+                **settings,
+            )
+
+            def call(parameters):
+                with trace():
+                    return Fitness.call(source, parameters)
+
+            return jax_objective(call, kind, gradient_mode=gradient_mode)
+
+        objective = compiled_objectives.objective(
+            key=(kind, gradient_mode, self._is_fallback, *settings.values()),
+            model=self.model,
+            analysis=self.analysis,
+            build=build,
+            same_analysis=not self._is_fallback,
+        )
+
+        if objective is None or self.fom_is_log_likelihood:
+            return objective
+
+        return self._with_priors(objective, kind)
+
+    def _with_priors(self, log_likelihood: Callable, kind: str) -> Callable:
+        """
+        The objective of `kind` for a log posterior, from the compiled objective of `kind`
+        for the log likelihood.
+
+        The priors, the factor of -2 and the assertions of this step are compiled into a
+        second function, by the same operations as in `call`
+        (`compile_cache.reuses_log_posterior`).
+
+        Parameters
+        ----------
+        log_likelihood
+            The compiled objective, which applies neither assertions nor priors.
+        kind
+            The kind of both objectives, `"scalar"` or `"batched"`.
+        """
+        import jax
+
+        def finish(value, parameters):
+            assertions_satisfied = None
+            if self._apply_assertions_traced:
+                assertions_satisfied = self.model.assertions_satisfied_from_vector(
+                    parameters, xp=self._xp, assertions=self._traced_assertions
+                )
+            return self._figure_of_merit_from(value, parameters, assertions_satisfied)
+
+        finish = jax.jit(jax.vmap(finish) if kind == BATCHED else finish)
+        one_function = jax_objective(self.call, kind)
+
+        def objective(parameters):
+            # A search that compiles its own loop (NUTS) gains nothing from the reused
+            # likelihood, and may differentiate the objective.
+            if isinstance(parameters, jax.core.Tracer):
+                return one_function(parameters)
+            return finish(log_likelihood(parameters), parameters)
+
+        def unlogged(parameters):
+            return finish(log_likelihood.__wrapped__(parameters), parameters)
+
+        # What `log_on_first_compile` offers: the objective without the compile log. The
+        # preflight traces it, which traces the reused likelihood if it has not been yet.
+        objective.__wrapped__ = unlogged
+        return objective
 
     def _resolved_gradient_mode(self, kind: str) -> str:
         """

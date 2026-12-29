@@ -38,6 +38,7 @@ from autofit.non_linear.status.states import (
     failure_class_of,
 )
 from autofit.non_linear.status.writer import SCHEMA, StatusWriter
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -160,10 +161,17 @@ class FitStatus:
         self._restore_signals = signals.install(self)
 
         if self.interval_s and self.interval_s > 0:
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._beat, name="autofit-status", daemon=True
             )
-            self._thread.start()
+            try:
+                thread.start()
+            except RuntimeError as exception:
+                # No threads on this platform (e.g. Pyodide) or none left. The record is
+                # still written at each update and transition, only not in between.
+                logger.warning(f"Status cadence not started ({exception}).")
+            else:
+                self._thread = thread
 
     def _beat(self):
         while not self._stop.wait(self.interval_s):
@@ -247,12 +255,12 @@ class FitStatus:
 
         An exception raised before ``fit`` set its model on the paths (e.g. a model
         with no free parameters) has no output path of its own and is not recorded.
-        Neither is an ``AnalysisTagMismatch``: the output belongs to a fit of another
-        analysis tag, which this refusal must leave exactly as it was.
+        Neither is an ``AnalysisTagMismatch`` or a ``FitNameMismatch``: the output belongs
+        to another fit, which this refusal must leave exactly as it was.
         """
-        from autofit.exc import AnalysisTagMismatch
+        from autofit.exc import AnalysisTagMismatch, FitNameMismatch
 
-        if isinstance(exception, AnalysisTagMismatch):
+        if isinstance(exception, (AnalysisTagMismatch, FitNameMismatch)):
             return
         if self.writer is None and (
             getattr(self.paths, "model", None) is self._model_at_entry
@@ -315,12 +323,16 @@ class FitStatus:
         archived to its ``.zip`` after completion.
         """
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        if self._restore_signals is not None:
-            self._restore_signals()
-            self._restore_signals = None
+        try:
+            if self._thread is not None:
+                self._thread.join(timeout=5)
+                self._thread = None
+        finally:
+            # Also if the exit on SIGTERM is raised here: the handlers must not outlive
+            # the fit.
+            if self._restore_signals is not None:
+                self._restore_signals()
+                self._restore_signals = None
         if self._dirty or (
             self.state in (RunState.COMPLETED, RunState.SKIPPED)
             and not self._keep_existing
@@ -352,7 +364,7 @@ class FitStatus:
             try:
                 with zipfile.ZipFile(zip_path) as f:
                     outputs["zip_complete"] = str(Product.COMPLETED) in f.namelist()
-            except (OSError, zipfile.BadZipFile):
+            except (OSError, *DAMAGED_ZIP_ERRORS):
                 outputs["zip_complete"] = False
         for candidate in (
             output_path / "files" / str(Product.DATASET_IDENTITY),

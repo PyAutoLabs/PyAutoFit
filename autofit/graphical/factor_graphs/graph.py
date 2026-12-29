@@ -1,7 +1,7 @@
 from collections import Counter, defaultdict
 from functools import reduce
 from itertools import count
-from typing import Tuple, Dict, Collection, List, Type
+from typing import Tuple, Dict, Collection, Iterable, List, Type
 
 import numpy as np
 
@@ -11,6 +11,24 @@ from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.factor_graphs.jacobians import VectorJacobianProduct
 from autofit.graphical.utils import rescale_to_artists
 from autofit.mapper.variable import Variable
+
+
+#: The most factors of a graph whose variables are put together pair by pair.
+MAX_PAIRWISE_UNION = 1000
+
+
+def _union(variables: Iterable[frozenset]) -> frozenset:
+    """
+    The variables of all factors.
+
+    The order of a set depends on how it was made, and that of the variables decides the
+    order of sums over a graph and of the rows of its output. Up to `MAX_PAIRWISE_UNION`
+    factors it is that of a union pair by pair, whose cost is quadratic in their number.
+    """
+    variables = list(variables)
+    if 0 < len(variables) <= MAX_PAIRWISE_UNION:
+        return reduce(frozenset.union, variables)
+    return frozenset().union(*variables)
 
 
 class FactorGraph(AbstractNode):
@@ -43,6 +61,17 @@ class FactorGraph(AbstractNode):
     def copy(self):
         return type(self)(self.factors)
 
+    @cached_property
+    def _variable_factors(self) -> Dict[Variable, List[Factor]]:
+        """
+        The factors that take each variable as an argument, in graph order.
+        """
+        variable_factors = defaultdict(list)
+        for factor in self._factors:
+            for variable in factor.variables:
+                variable_factors[variable].append(factor)
+        return dict(variable_factors)
+
     def related_factors(self, variable: Variable, excluded_factor=None) -> List[Factor]:
         """
         A list of factors which contain the variable.
@@ -62,9 +91,8 @@ class FactorGraph(AbstractNode):
         return sorted(
             {
                 factor
-                for factor in self._factors
-                if variable in factor.variables
-                   and (excluded_factor is None or factor != excluded_factor)
+                for factor in self._variable_factors.get(variable, ())
+                if excluded_factor is None or factor != excluded_factor
             }
         )
 
@@ -134,15 +162,11 @@ class FactorGraph(AbstractNode):
 
     @cached_property
     def all_variables(self):
-        return reduce(
-            frozenset.union, (factor.all_variables for factor in self.factors)
-        )
+        return _union(factor.all_variables for factor in self.factors)
 
     @cached_property
     def deterministic_variables(self):
-        return reduce(
-            frozenset.union, (factor.deterministic_variables for factor in self.factors)
-        )
+        return _union(factor.deterministic_variables for factor in self.factors)
 
     @cached_property
     def variables(self):

@@ -1,7 +1,11 @@
 from typing import Dict, List, Union, Optional
 
+import numpy as np
+
 from autofit.graphical.declarative.factor.analysis import AnalysisFactor
+from autofit.graphical.declarative.factor.exact import ExactModelFactor
 from autofit.graphical.declarative.factor.hierarchical import HierarchicalFactor
+from autofit.graphical.factor_graphs.factor import Factor
 
 from autofit.tools.namer import namer
 from .abstract import AbstractDeclarativeFactor
@@ -13,11 +17,34 @@ from autofit.mapper.model import ModelInstance
 from autofit.mapper.prior_model.prior_model import Model
 
 from ...non_linear.combined_result import CombinedResult
+from ...non_linear.result import AbstractResult
+from ...non_linear.status.identity import named_inputs
+
+
+def _equal_values(first, second) -> bool:
+    """
+    Whether two values given by ``dataset_identity`` are the same, comparing sequences (a
+    ``centre`` may be a tuple, a list or an array) by their elements.
+    """
+    if isinstance(first, str) or isinstance(second, str):
+        return first == second
+    return bool(np.array_equal(first, second))
+
+
+def _as_model_factor(factor):
+    """
+    A factor of a graph as `FactorGraphModel` holds it: a plain `Factor`, such as a
+    `LinearGaussianFactor`, gets the model and analysis that the others have.
+    """
+    if isinstance(factor, Factor) and not hasattr(factor, "prior_model"):
+        return ExactModelFactor(factor)
+    return factor
+
 
 class FactorGraphModel(AbstractDeclarativeFactor):
     def __init__(
         self,
-        *model_factors: Union[AbstractDeclarativeFactor, HierarchicalFactor],
+        *model_factors: Union[AbstractDeclarativeFactor, HierarchicalFactor, Factor],
         name=None,
         include_prior_factors=True,
         use_jax: Optional[bool] = None,
@@ -31,7 +58,11 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         Parameters
         ----------
         model_factors
-            Factors which are hierarchical or associated with a specific analysis
+            Factors which are hierarchical, associated with a specific analysis, or have
+            a closed form update between priors of the graph: a ``LinearGaussianFactor``
+            or a ``TruncatedNormalFactor``, for example. ``optimise`` uses the closed form
+            if the priors' messages have the family it needs, and otherwise fits the
+            factor with the optimiser it is given, with a warning.
         use_jax
             Whether the whole graph is evaluated on JAX when it is fitted as one
             analysis (``search.fit(model=graph.global_prior_model, analysis=graph)``).
@@ -46,7 +77,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             include_prior_factors=include_prior_factors,
             use_jax=use_jax,
         )
-        self._model_factors = list(model_factors)
+        self._model_factors = list(map(_as_model_factor, model_factors))
         self._name = name or namer(self.__class__.__name__)
 
     def tree_flatten(self):
@@ -165,6 +196,17 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         if disagreeing:
             from autofit import exc
 
+            exact = [
+                factor.name
+                for factor in self._flat_factors()
+                if isinstance(factor, ExactModelFactor)
+            ]
+            numpy_only = (
+                f" These factors have a closed form update and are always numpy, so the "
+                f"other factors have to be too: {', '.join(exact)}."
+                if exact
+                else ""
+            )
             raise exc.SearchException(
                 f"The FactorGraphModel {self.name} is fitted as one analysis with "
                 f"is_jax={self.is_jax}, but these factors have "
@@ -173,7 +215,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
                 f"factor's analysis with the same use_jax (and HierarchicalFactor with "
                 f"the same use_jax), or omit FactorGraphModel(use_jax=...) so the graph "
                 f"derives it from its factors. Per-factor expectation propagation "
-                f"(graph.optimise) allows mixed factors."
+                f"(graph.optimise) allows mixed factors.{numpy_only}"
             )
 
     def modify_before_fit(self, paths: AbstractPaths, model):
@@ -200,16 +242,119 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         -------
         This graph, its factors now holding their modified analyses.
         """
-        factors = self.model_factors
-        for i, factor in enumerate(factors):
-            if not isinstance(factor, (AnalysisFactor, FactorGraphModel)):
-                continue
-            child_paths = paths.for_sub_analysis(analysis_name=f"analyses/analysis_{i}")
+        for i, factor in self._indexed_analysis_factors():
+            child_paths = paths.for_sub_analysis(
+                analysis_name=self._sub_analysis_name(i)
+            )
             factor.modify_before_fit(child_paths, self._factor_model(model, i, factor))
 
         self.adopt_shared_backend()
         self.check_setup_agreement()
         return self
+
+    def prepare_for_model(self, model):
+        """
+        Let every factor finish its model-dependent setup before the graph's likelihood is
+        used outside a fit, e.g. by ``print_vram_use(model=graph.global_prior_model)``.
+
+        The pre-fit equivalent of ``modify_before_fit``: each analysis factor prepares from
+        its own model (the ``i``-th child of ``model``), then the factors with a default
+        setup adopt one shared backend and the factors must agree, as in a fit, so a graph
+        a fit would refuse raises the same ``SearchException`` here.
+        """
+        for i, factor in self._indexed_analysis_factors():
+            factor.prepare_for_model(self._factor_model(model, i, factor))
+
+        self.adopt_shared_backend()
+        self.check_backend_agreement()
+        self.check_setup_agreement()
+
+    def modify_after_fit(self, paths: AbstractPaths, model, result):
+        """
+        Forward ``modify_after_fit`` to every factor's analysis after a whole-graph fit.
+
+        Each analysis factor gets its own sub-paths and model, as in
+        ``modify_before_fit``, and its own child of ``result``, and is rebound to the
+        analysis its hook returns.
+
+        Returns
+        -------
+        This graph.
+        """
+        for i, factor in self._indexed_analysis_factors():
+            child_paths = paths.for_sub_analysis(
+                analysis_name=self._sub_analysis_name(i)
+            )
+            factor.modify_after_fit(
+                paths=child_paths,
+                model=self._factor_model(model, i, factor),
+                result=result[i],
+            )
+        return self
+
+    def dataset_identity(self) -> Optional[Dict]:
+        """
+        One record of what every factor's analysis fits, for the graph's single
+        ``files/dataset_identity.json`` (``Analysis.dataset_identity``), or ``None`` when
+        no analysis gives one.
+
+        - ``inputs`` holds every analysis' files, named ``analysis_<i>.<name>`` after the
+          folder the analysis' output is in, so equal names (each dataset's ``data``)
+          stay apart.
+        - ``object_id`` and ``centre`` are kept only when every analysis that gives one
+          gives the same: a graph of different objects is not a fit of any one of them.
+        - An id in ``external_ids`` is kept under its own name when the analyses that give
+          it agree, else once per analysis as ``analysis_<i>.<name>``.
+        """
+        identities = []
+        for i, factor in self._indexed_analysis_factors():
+            identity = factor.dataset_identity()
+            if identity:
+                identities.append((f"analysis_{i}", identity))
+
+        if not identities:
+            return None
+
+        merged = {}
+
+        for key in ("object_id", "centre"):
+            values = [
+                identity[key] for _, identity in identities if identity.get(key) is not None
+            ]
+            if values and all(_equal_values(value, values[0]) for value in values):
+                merged[key] = values[0]
+
+        inputs = {}
+        external_ids = {}
+        for name, identity in identities:
+            for key, path in named_inputs(identity.get("inputs")).items():
+                inputs[f"{name}.{key}"] = path
+            for key, value in (identity.get("external_ids") or {}).items():
+                external_ids.setdefault(key, {})[name] = value
+
+        merged["inputs"] = inputs
+        merged["external_ids"] = {}
+        for key, by_name in external_ids.items():
+            values = list(by_name.values())
+            if all(_equal_values(value, values[0]) for value in values):
+                merged["external_ids"][key] = values[0]
+            else:
+                for name, value in by_name.items():
+                    merged["external_ids"][f"{name}.{key}"] = value
+
+        return merged
+
+    def _indexed_analysis_factors(self):
+        """
+        ``(index, factor)`` of every factor that carries an analysis (hierarchical factors
+        do not). The index is the position in ``model_factors``, which counts the
+        hierarchical ones, so it names the factor's folder, model and child result.
+        """
+        return [
+            (i, factor)
+            for i, factor in enumerate(self.model_factors)
+            if isinstance(factor, (AnalysisFactor, FactorGraphModel))
+        ]
 
     def _setup_factors(self) -> List:
         """
@@ -427,11 +572,11 @@ class FactorGraphModel(AbstractDeclarativeFactor):
     def name(self):
         return self._name
 
-    def add(self, model_factor: AbstractDeclarativeFactor):
+    def add(self, model_factor: Union[AbstractDeclarativeFactor, Factor]):
         """
         Add another factor to this collection.
         """
-        self._model_factors.append(model_factor)
+        self._model_factors.append(_as_model_factor(model_factor))
 
     def fallback_analysis(self) -> Optional["FactorGraphModel"]:
         """
@@ -553,6 +698,14 @@ class FactorGraphModel(AbstractDeclarativeFactor):
     def model_factors(self):
         return self._flat_factors()
 
+    @staticmethod
+    def _sub_analysis_name(index: int) -> str:
+        """
+        The folder of factor ``index`` (its position in ``model_factors``) within the
+        fit's output.
+        """
+        return f"analyses/analysis_{index}"
+
     def make_result(
         self,
         samples_summary: SamplesSummary,
@@ -565,7 +718,9 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         Make a result from the samples summary and paths.
 
         The top level result accounts for the combined model.
-        There is one child result for each model factor.
+        There is one child result for each model factor. Every child has the fit's own
+        ``paths``, and its ``sub_analysis_name`` is the folder of its analysis within
+        them, the one ``_for_each_analysis`` writes its output to.
 
         Parameters
         ----------
@@ -586,15 +741,18 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         for index, model_factor in enumerate(self.model_factors):
             # Use the fitted submodel, which may carry replacement priors in grid cells.
             fitted_model = samples_summary.model[index]
-            child_results.append(
-                model_factor.analysis.make_result(
-                    samples_summary=samples_summary.subsamples(fitted_model),
-                    paths=paths,
-                    samples=samples.subsamples(fitted_model) if samples else None,
-                    search_internal=search_internal,
-                    analysis=model_factor,
-                )
+            child_result = model_factor.analysis.make_result(
+                samples_summary=samples_summary.subsamples(fitted_model),
+                paths=paths,
+                samples=samples.subsamples(fitted_model) if samples else None,
+                search_internal=search_internal,
+                analysis=model_factor,
             )
+            # The children share ``paths`` (the samples are the whole fit's), so each is
+            # told its own folder, where its caches are kept.
+            if isinstance(child_result, AbstractResult):
+                child_result.sub_analysis_name = self._sub_analysis_name(index)
+            child_results.append(child_result)
         return CombinedResult(
             child_results,
             samples_summary=samples_summary,
@@ -628,7 +786,9 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             enumerate(self.model_factors),
             *args,
         ):
-            child_paths = paths.for_sub_analysis(analysis_name=f"analyses/analysis_{i}")
+            child_paths = paths.for_sub_analysis(
+                analysis_name=self._sub_analysis_name(i)
+            )
             func = getattr(analysis, name)
             results.append(
                 func(
@@ -702,6 +862,19 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         """
         self._for_each_analysis("save_results", paths, result)
 
+    def save_results_combined(self, paths: AbstractPaths, result):
+        """
+        Call ``save_results_combined`` once for the whole fit, on the analysis of the
+        first factor that has one (the lead).
+
+        It gets the fit's own ``paths``, so what it writes describes the fit rather than
+        one dataset, and the lead's own child of ``result``: the hook is written for the
+        result of one analysis, whose samples are of that analysis' model.
+        """
+        for i, factor in self._indexed_analysis_factors():
+            factor.save_results_combined(paths=paths, result=result[i])
+            return
+
     def _factors_grouped_by_visualizer(self, instance):
         """
         ``(factors, instances)`` pairs grouped by each factor's analysis ``Visualizer``
@@ -716,7 +889,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         groups = {}
         for factor, single_instance in zip(self.model_factors, instance):
             analysis = getattr(factor, "analysis", factor)
-            key = getattr(type(analysis), "Visualizer", type(analysis))
+            key = getattr(analysis, "Visualizer", type(analysis))
             groups.setdefault(key, ([], []))
             groups[key][0].append(factor)
             groups[key][1].append(single_instance)

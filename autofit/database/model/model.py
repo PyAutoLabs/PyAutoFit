@@ -6,6 +6,7 @@ from typing import List, Tuple, Any, Iterable, Union, ItemsView, Type
 import numpy as np
 
 from autonerves.class_path import get_class, get_class_path
+from autonerves.dictable import from_dict, to_dict
 from ..sqlalchemy_ import sa
 from sqlalchemy.orm import declarative_base
 
@@ -213,9 +214,18 @@ class Object(Base):
             Attributes such as floats or priors that are associated
             with the real object
         """
+        from autofit.graphical.declarative.abstract import AbstractDeclarativeFactor
+
         for key, value in items:
             if isinstance(value, property) or key.startswith("__") or key == "dtype":
                 continue
+            if isinstance(value, AbstractDeclarativeFactor) and value.model_factors:
+                # The model of a graph, and every instance made from it, end with the
+                # graph itself (``GlobalPriorModel.factor``), whose factors hold the data.
+                # It is stored without them, as ``model.json`` has it, so a fit written
+                # directly to a database and one scraped from its output load the same.
+                # Code which pairs instances with datasets relies on the graph being there.
+                value = from_dict(to_dict(value))
             child = Object.from_object(value, name=key)
             self.children.append(child)
 

@@ -24,6 +24,8 @@ reverting factor        a red outline; the rejected edge is dashed red with
                         back
 converged factor        a green outline
 working / absent        the default outline
+precision overlay       the width of the edge, dotted if its share is unknown
+kl overlay              a sparkline along the bottom of the factor's card
 ======================= ====================================================
 
 There is no *observed data* node: the EP spec is read from the factor graph,
@@ -34,6 +36,8 @@ would be a claim the figure cannot support.
 matplotlib is imported inside the functions, as everywhere else in
 ``model_figure``, so ``import autofit`` stays drawing-free.
 """
+
+import math
 
 from autofit.model_figure.render import (
     PALETTE,
@@ -190,6 +194,52 @@ def _draw_node(ax, box, style):
             colour=PALETTE["red"] if box.state != "stale" else PALETTE["muted"],
             z=40,
         )
+    if box.kl_label:
+        _draw_kl(ax, box, style)
+
+
+def _precision_width(share: float) -> float:
+    """
+    The line width of the ``precision`` overlay: from a hairline for a factor that gives a
+    variable nothing (or takes precision away) to 3 points for one that gives it everything.
+    An unknown share, drawn dotted, has the width of an ordinary edge.
+    """
+    if math.isnan(share):
+        return 1.0
+    return 0.4 + 2.6 * min(max(share, 0.0), 1.0)
+
+
+def _draw_kl(ax, box, style):
+    """
+    The sparkline of the ``kl`` overlay, a dot on its last point and the number it ends at.
+    """
+    from matplotlib.lines import Line2D
+
+    from .layout import SPARK_HEIGHT
+
+    for index, line in enumerate(box.kl_lines):
+        xs, ys = zip(*line)
+        ax.add_line(
+            Line2D(
+                xs,
+                ys,
+                color=PALETTE["blue"],
+                linewidth=1.0,
+                marker="o",
+                markersize=2.6 if index == len(box.kl_lines) - 1 else 1.6,
+                markevery=[len(xs) - 1],
+                zorder=35,
+            )
+        )
+    _text(
+        ax,
+        box.kl_label_x,
+        box.kl_y + SPARK_HEIGHT / 2,
+        box.kl_label,
+        size=style.badge_size,
+        colour=PALETTE["muted"],
+        z=40,
+    )
 
 
 def _draw_edge(ax, route, boxes):
@@ -215,6 +265,12 @@ def _draw_edge(ax, route, boxes):
         and target.kind == "drawn"
     ):
         colour = _LINK_COLOURS["draw"]
+    width = 1.0 if route.kind == "reverted" else 0.8
+    if route.share is not None:
+        width = _precision_width(route.share)
+    linestyle, arrow_linestyle = (0, (2.6, 1.8)) if dashed else "solid", "dashed"
+    if route.share is not None and math.isnan(route.share):
+        linestyle = arrow_linestyle = (0, (1.0, 2.0))
     xs = [x for x, _ in route.points]
     ys = [y for _, y in route.points]
 
@@ -223,8 +279,8 @@ def _draw_edge(ax, route, boxes):
             xs[:-1] if arrow else xs,
             ys[:-1] if arrow else ys,
             color=colour,
-            linewidth=1.0 if route.kind == "reverted" else 0.8,
-            linestyle=(0, (2.6, 1.8)) if dashed else "solid",
+            linewidth=width,
+            linestyle=linestyle,
             solid_capstyle="round",
             zorder=10,
         )
@@ -238,8 +294,8 @@ def _draw_edge(ax, route, boxes):
                 (xs[-1], ys[-1]),
                 arrowstyle="-|>",
                 mutation_scale=7.0,
-                linewidth=1.0,
-                linestyle="dashed",
+                linewidth=1.0 if route.share is None else width,
+                linestyle=arrow_linestyle,
                 color=colour,
                 shrinkA=0.0,
                 shrinkB=0.0,
@@ -314,6 +370,16 @@ def draw(layout, style=None):
             style.margin,
             layout.legend_y + _line_height(style.footer_size) / 2,
             layout.legend,
+            size=style.footer_size,
+            colour=PALETTE["muted"],
+            z=90,
+        )
+    if layout.overlay_legend:
+        _text(
+            ax,
+            style.margin,
+            layout.overlay_legend_y + _line_height(style.footer_size) / 2,
+            layout.overlay_legend,
             size=style.footer_size,
             colour=PALETTE["muted"],
             z=90,

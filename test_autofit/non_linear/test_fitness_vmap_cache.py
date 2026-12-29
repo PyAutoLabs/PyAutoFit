@@ -56,7 +56,7 @@ def _batch(model, rows):
 
 
 def test_the_batched_likelihood_is_traced_once_and_cached_per_shape():
-    fitness = _make_fitness(analysis_cls=CountingAnalysis, use_jax_vmap=True)
+    fitness = _make_fitness(analysis_cls=CountingAnalysis, batched=True)
     parameters = _batch(fitness.model, 4)
 
     first = fitness._vmap(parameters)
@@ -78,7 +78,7 @@ def test_the_batched_likelihood_is_traced_once_and_cached_per_shape():
 
 
 def test_jit_of_vmap_matches_vmap_of_jit_bitwise():
-    fitness = _make_fitness(use_jax_vmap=True)
+    fitness = _make_fitness(batched=True)
 
     medians = np.array(fitness.model.physical_values_from_prior_medians)
     parameters = medians[None, :] * np.linspace(0.8, 1.2, 5)[:, None]
@@ -90,7 +90,7 @@ def test_jit_of_vmap_matches_vmap_of_jit_bitwise():
 
 
 def test_call_wrap_promotes_a_vector_to_a_batch_on_the_vmap_path():
-    fitness = _make_fitness(use_jax_vmap=True)
+    fitness = _make_fitness(batched=True)
     vector = np.array(fitness.model.physical_values_from_prior_medians)
 
     batched = np.asarray(fitness.call_wrap(vector))
@@ -100,7 +100,7 @@ def test_call_wrap_promotes_a_vector_to_a_batch_on_the_vmap_path():
 
 
 def test_vmap_survives_a_pickle_round_trip():
-    fitness = _make_fitness(use_jax_vmap=True)
+    fitness = _make_fitness(batched=True)
     parameters = _batch(fitness.model, 4)
 
     expected = np.asarray(fitness._vmap(parameters))
@@ -128,9 +128,9 @@ def test_call_wrap_compiles_once_for_every_batch_length_with_a_batch_size():
     unpadded call on the whole batch.
     """
     fitness = _make_fitness(
-        analysis_cls=CountingAnalysis, use_jax_vmap=True, batch_size=8
+        analysis_cls=CountingAnalysis, batched=True, batch_size=8
     )
-    reference = _make_fitness(use_jax_vmap=True)
+    reference = _make_fitness(batched=True)
 
     for rows in (8, 1, 5, 19, 8):
         parameters = _varied_batch(fitness.model, rows)
@@ -153,7 +153,7 @@ def test_call_wrap_compiles_once_for_every_batch_length_with_a_batch_size():
 
 
 def test_call_wrap_without_a_batch_size_compiles_per_batch_length():
-    fitness = _make_fitness(use_jax_vmap=True)
+    fitness = _make_fitness(batched=True)
 
     for rows in (4, 3):
         fitness.call_wrap(_varied_batch(fitness.model, rows))

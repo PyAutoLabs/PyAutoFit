@@ -54,14 +54,14 @@ def _jax_fitness(log_likelihood, ceiling=CEILING, **kwargs):
 
 
 def test_jit_path_rejects_a_log_likelihood_above_the_ceiling():
-    fitness = _jax_fitness(log_likelihood=OVER_CEILING, use_jax_jit=True)
+    fitness = _jax_fitness(log_likelihood=OVER_CEILING)
 
     assert fitness._call is fitness._jit
     assert float(fitness._call(jnp.array(PARAMETERS))) == fitness.resample_figure_of_merit
 
 
 def test_jit_path_passes_a_log_likelihood_below_the_ceiling():
-    fitness = _jax_fitness(log_likelihood=UNDER_CEILING, use_jax_jit=True)
+    fitness = _jax_fitness(log_likelihood=UNDER_CEILING)
 
     figure_of_merit = float(fitness._call(jnp.array(PARAMETERS)))
 
@@ -74,7 +74,7 @@ def test_vmap_path_rejects_a_log_likelihood_above_the_ceiling():
     `vmap` is the stricter check: every parameter is a tracer, so a ceiling that was not a static
     Python float would fail here even where jit-on-concrete passed.
     """
-    fitness = _jax_fitness(log_likelihood=OVER_CEILING, use_jax_vmap=True)
+    fitness = _jax_fitness(log_likelihood=OVER_CEILING, batched=True)
 
     assert fitness._call is fitness._vmap
 
@@ -85,7 +85,7 @@ def test_vmap_path_rejects_a_log_likelihood_above_the_ceiling():
 
 
 def test_vmap_path_passes_a_log_likelihood_below_the_ceiling():
-    fitness = _jax_fitness(log_likelihood=UNDER_CEILING, use_jax_vmap=True)
+    fitness = _jax_fitness(log_likelihood=UNDER_CEILING, batched=True)
 
     figures_of_merit = np.asarray(fitness._call(jnp.array([PARAMETERS, PARAMETERS])))
 
@@ -99,7 +99,7 @@ def test_disabled_ceiling_traces_and_passes_any_finite_value():
     compiled away by a Python branch), and must return the value untouched.
     """
     fitness = _jax_fitness(
-        log_likelihood=OVER_CEILING, ceiling=float("inf"), use_jax_jit=True
+        log_likelihood=OVER_CEILING, ceiling=float("inf")
     )
 
     figure_of_merit = float(fitness._call(jnp.array(PARAMETERS)))
@@ -118,7 +118,7 @@ def test_jit_path_rejects_without_warning(monkeypatch, caplog):
         fitness_module, "_log_likelihood_ceiling_warning_emitted", False
     )
 
-    fitness = _jax_fitness(log_likelihood=OVER_CEILING, use_jax_jit=True)
+    fitness = _jax_fitness(log_likelihood=OVER_CEILING)
 
     with caplog.at_level(logging.WARNING, logger=fitness_module.__name__):
         assert float(fitness._call(jnp.array(PARAMETERS))) == fitness.resample_figure_of_merit

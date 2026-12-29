@@ -63,6 +63,18 @@ def write_zip(
     return output_path
 
 
+def make_name_undecodable(zip_path):
+    """
+    Damage the first member's name in the zip's directory: the zip then raises a
+    ``UnicodeDecodeError`` as soon as it is opened, and not a ``BadZipFile``.
+    """
+    data = bytearray(Path(zip_path).read_bytes())
+    entry = data.index(b"PK\x01\x02")
+    data[entry + 9] |= 0x08  # The name is UTF-8.
+    data[entry + zipfile.sizeCentralDir] = 0xFF
+    Path(zip_path).write_bytes(bytes(data))
+
+
 def write_folder(
     root,
     prefix="dataset_0",

@@ -3,15 +3,27 @@ import logging
 import warnings
 import multiprocessing as mp
 import os
+from queue import Empty
 from typing import Iterable, Optional, Callable
 
 from autonerves import conf
 
 from autofit.non_linear.paths.abstract import AbstractPaths
+from autofit.non_linear.status.signals import exit_held
 from .context import fork_context
-from .process import AbstractJob, Process, StopCommand
+from .process import (
+    AbstractJob,
+    Process,
+    StopCommand,
+    _PickledResult,
+    dead_worker_error,
+)
 
 logger = logging.getLogger(__name__)
+
+# How long, in seconds, `SneakyPool.map` waits for a result before it checks that every
+# worker is alive. A result that arrives sooner is returned at once.
+WORKER_CHECK_INTERVAL = 1.0
 
 
 def _is_likelihood_function(function) -> bool:
@@ -169,10 +181,11 @@ class SneakyProcess(Process):
                 self.logger.debug("StopCommand found")
                 break
             try:
-                self.queue.put(job.perform(*self.job_args))
+                result = job.perform(*self.job_args)
             except Exception as e:
                 self.logger.exception(e)
-                self.queue.put(e)
+                result = e
+            self.queue.put(_PickledResult.from_result(result, job))
         self.logger.debug("terminating process {}".format(self.name))
         self.job_queue.close()
 
@@ -238,8 +251,17 @@ class SneakyPool:
             )
             for number in range(processes)
         ]
-        for process in self.processes:
-            process.start()
+        self._closed = False
+        try:
+            with exit_held():
+                for process in self.processes:
+                    process.start()
+        except BaseException:
+            # The caller does not get this pool, so nothing else stops its processes.
+            self._processes = [p for p in self._processes if p.pid is not None]
+            self.terminate()
+            self.join()
+            raise
 
     @property
     def processes(self):
@@ -250,6 +272,15 @@ class SneakyPool:
         Execute the function with the given arguments across all of the
         processes. The likelihood  argument is removed from each args in
         the args_list.
+
+        Results are yielded in the order of the args_list, like the builtin `map` and
+        `multiprocessing.Pool.map`: callers pair each result with its arguments by position.
+
+        A `JobError` is raised if a worker process dies, or if a result cannot be pickled
+        back from one.
+
+        One case can still block: a worker killed part way through sending back a result too
+        large for its pipe (about 64 KB), because the read has then started.
 
         Parameters
         ----------
@@ -262,6 +293,9 @@ class SneakyPool:
         ------
         Results from the function evaluation
         """
+        if self._closed:
+            raise ValueError("Pool not running")
+
         jobs = [
             SneakyJob(
                 function, *((args,) if not isinstance(args, Iterable) else tuple(args))
@@ -276,40 +310,118 @@ class SneakyPool:
             process = self.processes[i % len(self.processes)]
             process.job_queue.put(job)
 
-        target = len(jobs)
-        count = 0
-
-        exception = None
-
-        while count < target:
-            for process in self.processes:
-                if not process.queue.empty():
-                    item = process.queue.get()
-                    count += 1
-                    if isinstance(item, Exception):
-                        exception = item
-                    else:
-                        yield item
+        # Job i went to process i % n and each process returns its results in the order it
+        # was given its jobs, so reading the queues in the same rotation restores the order
+        # of the args_list. Every result is read before any is yielded or raised, so none is
+        # left in a queue to be mistaken for a result of the next map.
+        pickled_results = [
+            self._next_result(self.processes[i % len(self.processes)])
+            for i in range(len(jobs))
+        ]
+        results = [result.load() for result in pickled_results]
 
         logger.debug("All jobs complete")
 
-        if exception is not None:
-            raise exception
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
 
-    def __del__(self):
+        yield from results
+
+    def _next_result(self, process: SneakyProcess) -> _PickledResult:
         """
-        Called when the map goes out of scope.
+        The next result in a worker's queue, waiting for it as long as every worker is alive.
 
-        Tell each process to terminate with a StopCommand and then join
-        each process with a timeout of one second.
+        A worker that is killed (e.g. by the operating system when memory runs out) never
+        returns the job it was running nor those queued for it, so waiting on its queue
+        alone would block forever.
         """
-        logger.debug("Deconstructing SneakyMap")
+        while True:
+            try:
+                return process.queue.get(timeout=WORKER_CHECK_INTERVAL)
+            except Empty:
+                self._check_workers_alive()
 
-        logger.debug("Terminating processes...")
+    def _check_workers_alive(self):
+        """
+        Raise a `JobError`, stopping the workers which are left, if any worker has exited.
+
+        Workers only exit once the pool is closed, so one found dead during a map was
+        killed or crashed.
+        """
+        dead = [process for process in self.processes if process.exitcode is not None]
+
+        if not dead:
+            return
+
+        self.terminate()
+
+        raise dead_worker_error(dead, total=len(self.processes))
+
+    def close(self):
+        """
+        Tell each process to finish the jobs it has been given and then exit. No more jobs
+        can be mapped. Idempotent.
+        """
+        if self._closed:
+            return
+        self._closed = True
+
+        logger.debug("Closing processes...")
         for process in self.processes:
             process.job_queue.put(StopCommand)
 
+    def terminate(self):
+        """
+        Stop each process at once, without finishing the jobs it has been given.
+
+        The processes are killed rather than sent SIGTERM: during a fit they inherit its
+        Python SIGTERM handler (`autofit.non_linear.status.signals`), which does not run while
+        a process is blocked reading its job queue, so `join` could wait for it forever. Each
+        process has its own queues, which are not used again, so none is left corrupted.
+        """
+        self._closed = True
+
+        logger.debug("Terminating processes...")
+        for process in self.processes:
+            # Jobs no process will read must not block interpreter exit while the queue's
+            # feeder thread waits to flush them.
+            process.job_queue.cancel_join_thread()
+            process.kill()
+
+    def join(self):
+        """
+        Wait for each process to exit, after `close` or `terminate`.
+        """
         logger.debug("Joining processes...")
+        for process in self.processes:
+            process.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        """
+        Shut the pool down: `close` on success, `terminate` if the block raised.
+        """
+        if exc_type is None:
+            self.close()
+        else:
+            self.terminate()
+        self.join()
+
+    def __del__(self):
+        """
+        Called when the pool goes out of scope.
+
+        A fallback for a pool its owner did not shut down: tell each process to exit and
+        then join each process with a timeout of half a second.
+        """
+        if self._closed:
+            return
+
+        self.close()
+
         for process in self.processes:
             try:
                 process.join(0.5)

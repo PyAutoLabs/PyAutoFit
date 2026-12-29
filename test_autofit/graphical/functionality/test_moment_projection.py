@@ -14,7 +14,7 @@ from scipy import integrate, stats
 import autofit as af
 from autofit import graphical as graph
 from autofit.graphical.laplace.optimiser import LaplaceOptimiser
-from autofit.graphical.utils import StatusFlag
+from autofit.graphical.utils import Status, StatusFlag
 from autofit.mapper.variable import Variable
 from autofit.messages import NormalMessage
 from autofit.messages.truncated_normal import TruncatedNormalMessage
@@ -673,3 +673,198 @@ def test__transformed_inner_variable_far_from_its_start(prior, centre):
     curvature = -(log_p[i + 1] - 2 * log_p[i] + log_p[i - 1]) / step**2
     assert proj[y_].base_message.mean == pytest.approx(u[i], abs=1e-3)
     assert proj[y_].base_message.variance == pytest.approx(1 / curvature, rel=1e-3)
+
+
+# --- bounded variables that are not scales: a distant limit needs no quadrature --------
+
+
+def make_bounded_parent_approx(mu, x, s, mu_lower=0.0, x_lower=0.0):
+    """
+    The hierarchical factor N(x | mu, s) with the priors of an EP scale-collapse
+    configuration: `mu`, `x` and the scale `s`, each a (mean, std) cavity, are all
+    truncated, with upper limits 100.
+    """
+    mu_, x_, s_ = Variable("mu"), Variable("x"), Variable("s")
+
+    def f(mu, x, s):
+        return -0.5 * ((x - mu) / s) ** 2 - np.log(s) - 0.5 * np.log(2 * np.pi)
+
+    def f_jac(mu, x, s):
+        r = (x - mu) / s
+        return f(mu, x, s), (r / s, -r / s, (r**2 - 1) / s)
+
+    factor = graph.Factor(f, mu_, x_, s_, factor_jacobian=f_jac)
+    factor.scale_variables = frozenset({s_})
+    cavity = graph.MeanField(
+        {
+            v: TruncatedNormalMessage(*c, lower_limit=lower, upper_limit=100.0)
+            for v, c, lower in ((mu_, mu, mu_lower), (x_, x, x_lower), (s_, s, 0.0))
+        }
+    )
+    return graph.FactorApproximation(factor, cavity, cavity, cavity), mu_, x_, s_
+
+
+def exact_bounded_parent_moments(mu, x, s, mu_lower=0.0):
+    """
+    The tilted log normalisation, and the (mean, variance) of `mu` and `s`, of
+    `make_bounded_parent_approx` with the limits of `x` ignored: `x` integrates out in
+    closed form, then a grid over (mu, s) that respects their limits.
+    """
+
+    def grid(mean, std, lower):
+        lo, hi = max(lower, mean - 12 * std), min(100.0, mean + 12 * std)
+        edges = np.linspace(lo, hi, 4001)
+        return 0.5 * (edges[1:] + edges[:-1]), edges[1] - edges[0]
+
+    def pdf(values, mean, std, lower):
+        a, b = (lower - mean) / std, (100.0 - mean) / std
+        return stats.truncnorm.pdf(values, a, b, loc=mean, scale=std)
+
+    u, du = grid(*mu, mu_lower)
+    t, dt = grid(*s, 0.0)
+    p = (
+        pdf(u, *mu, mu_lower)[:, None]
+        * pdf(t, *s, 0.0)
+        * stats.norm.pdf(u[:, None], x[0], np.hypot(t, x[1]))
+    )
+    z = p.sum()
+    moments = []
+    for values, marginal in ((u, p.sum(axis=1)), (t, p.sum(axis=0))):
+        mean = np.sum(marginal * values) / z
+        moments.append((mean, np.sum(marginal * (values - mean) ** 2) / z))
+    return np.log(z * du * dt), *moments
+
+
+def outer_names(factor_approx):
+    from autofit.graphical.laplace.moments import (
+        distant_limit_variables,
+        split_variables,
+    )
+
+    mean_field = factor_approx.model_dist
+    distant = distant_limit_variables(factor_approx, mean_field)
+    outer, _, _ = split_variables(factor_approx, mean_field, distant)
+    return {v.name for v in outer}
+
+
+def assert_matches_exact(proj, exact, mu_, s_, abs_tol):
+    log_z, (e_mu, v_mu), (e_s, v_s) = exact
+    assert proj.log_norm == pytest.approx(log_z, abs=abs_tol)
+    assert proj[mu_].mean == pytest.approx(e_mu, abs=abs_tol)
+    assert proj[mu_].variance == pytest.approx(v_mu, rel=abs_tol)
+    assert proj[s_].mean == pytest.approx(e_s, abs=abs_tol)
+    assert proj[s_].variance == pytest.approx(v_s, rel=abs_tol)
+
+
+def test__distant_limits_leave_only_the_scale_an_outer_variable():
+    """
+    Three truncated variables exceed `moment_max_outer`, which sent this factor to the
+    mode path although the limits of `mu` (5 std away) and `x` do not matter.
+    """
+    cavities = dict(mu=(50.0, 10.0), x=(57.0, 1.0), s=(10.0, 5.0))
+    fa, mu_, x_, s_ = make_bounded_parent_approx(**cavities)
+    assert outer_names(fa) == {"s"}
+
+    proj, status = LaplaceOptimiser(projection="moments").optimise(fa)
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+    assert status.messages[0].startswith("moments: n_nodes=")
+    assert_matches_exact(
+        proj, exact_bounded_parent_moments(**cavities), mu_, s_, abs_tol=1e-4
+    )
+    for v in (mu_, x_, s_):
+        assert (proj[v].lower_limit, proj[v].upper_limit) == (0.0, 100.0)
+
+
+@pytest.mark.parametrize(
+    "n_std, outer", [(4.8, {"s"}), (4.7, {"mu", "s"}), (1.0, {"mu", "s"})]
+)
+def test__near_limit_is_still_truncated(n_std, outer):
+    """
+    A limit is distant when at most 1e-6 of the cavity lies beyond it, 4.753 std from a
+    single limit. The projection is right on both sides of that boundary, and one std
+    from the limit, where the truncation moves the answer.
+    """
+    cavities = dict(mu=(50.0, 2.0), x=(49.0, 1.0), s=(3.0, 0.5))
+    mu_lower = 50.0 - 2.0 * n_std
+    fa, mu_, _, s_ = make_bounded_parent_approx(**cavities, mu_lower=mu_lower)
+    assert outer_names(fa) == outer
+
+    proj, status = LaplaceOptimiser(projection="moments", n_quadrature=24).optimise(fa)
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+    exact = exact_bounded_parent_moments(**cavities, mu_lower=mu_lower)
+    assert_matches_exact(proj, exact, mu_, s_, abs_tol=1e-3)
+    if n_std == 1.0:
+        untruncated = exact_bounded_parent_moments(**cavities, mu_lower=0.0)
+        assert exact[1][0] - untruncated[1][0] > 0.1
+
+
+def test__factor_that_pulls_onto_a_distant_limit_is_still_truncated(caplog):
+    """
+    The limit of `mu` is 6 std from its cavity, but the factor pulls the tilted density
+    to 2 std from it, so `mu`, and not `x`, goes back to being an outer variable.
+    """
+    cavities = dict(mu=(30.0, 5.0), x=(0.5, 1.0), s=(1.0, 0.2))
+    fa, mu_, _, s_ = make_bounded_parent_approx(**cavities, x_lower=-100.0)
+    assert outer_names(fa) == {"s"}
+
+    with caplog.at_level(logging.INFO, logger="autofit.graphical.laplace"):
+        proj, status = LaplaceOptimiser(projection="moments", n_quadrature=32).optimise(
+            fa
+        )
+    assert any("inner mu reaches a limit" in r.getMessage() for r in caplog.records)
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+    assert status.messages[0].startswith("moments: n_nodes=")
+    assert_matches_exact(
+        proj, exact_bounded_parent_moments(**cavities), mu_, s_, abs_tol=1e-3
+    )
+    # with the limits ignored, E[mu] is lower
+    ignored = exact_bounded_parent_moments(**cavities, mu_lower=-100.0)
+    assert proj[mu_].mean - ignored[1][0] > 0.05
+
+
+def test__no_scale_and_only_distant_limits_keeps_quadrature():
+    """With no other outer variable, a distant bounded one still takes the moments path."""
+    fa, mu_, x_ = make_gaussian_approx()
+    assert outer_names(fa) == {"x"}
+
+
+def test__newton_polish_does_not_cross_a_limit(monkeypatch):
+    """
+    The polish of the conditional mode starts in a nearly straight tail of the
+    log-density, so its first Newton step overshoots the mode at y ~ 6 and the lower
+    limit 0. The log-density is -inf there, so the step is halved until it is inside.
+    """
+    t_, y_ = Variable("t"), Variable("y")
+    evaluated = []
+
+    def f(t, y):
+        evaluated.append(float(y))
+        return -0.5 * ((t - 1.6) / 0.2) ** 2 - 20.0 * np.sqrt(1.0 + (y - 6.0) ** 2)
+
+    def f_jac(t, y):
+        g = -20.0 * (y - 6.0) / np.sqrt(1.0 + (y - 6.0) ** 2)
+        return f(t, y), (-(t - 1.6) / 0.04, g)
+
+    factor = graph.Factor(f, t_, y_, factor_jacobian=f_jac)
+    cavity = graph.MeanField(
+        {
+            t_: TruncatedNormalMessage(1.0, 0.5, lower_limit=0.0, upper_limit=2.0),
+            y_: TruncatedNormalMessage(10.0, 2.0, lower_limit=0.0, upper_limit=100.0),
+        }
+    )
+    fa = graph.FactorApproximation(factor, cavity, cavity, cavity)
+    assert outer_names(fa) == {"t"}
+
+    optimiser = LaplaceOptimiser(projection="moments")
+    # leave the whole climb to the polish
+    monkeypatch.setattr(
+        optimiser, "optimise_state", lambda state, **_: (state, Status())
+    )
+    proj, status = optimiser.optimise_approx(fa, params={y_: 20.0})
+    assert status.flag is StatusFlag.SUCCESS, status.messages
+    assert min(evaluated) < 0.0
+
+    y = np.linspace(0.0, 20.0, 200001)
+    log_p = -0.125 * (y - 10.0) ** 2 - 20.0 * np.sqrt(1.0 + (y - 6.0) ** 2)
+    assert proj[y_].mean == pytest.approx(y[np.argmax(log_p)], abs=1e-3)
+    assert (proj[y_].lower_limit, proj[y_].upper_limit) == (0.0, 100.0)

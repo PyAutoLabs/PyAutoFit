@@ -46,6 +46,11 @@ def no_output(monkeypatch):
     monkeypatch.setattr(nest_plotters, "output_figure", lambda *args, **kwargs: None)
 
 
+def _plot_labelled(axes, label):
+    # As the real ``plot_2d``, which the figure's legend is made from.
+    axes.iloc[-1, 0].plot([0.0, 1.0], [0.0, 1.0], label=label)
+
+
 @pytest.fixture
 def routed(monkeypatch):
     """Capture which of anesthetic's two entry points each kwarg reached."""
@@ -62,6 +67,7 @@ def routed(monkeypatch):
 
     def fake_plot_2d(self, axes=None, **kwargs):
         captured["plot"].update(kwargs)
+        _plot_labelled(axes, label=kwargs["label"])
 
     monkeypatch.setattr(anesthetic, "make_2d_axes", fake_make_2d_axes)
     monkeypatch.setattr(NestedSamples, "plot_2d", fake_plot_2d)
@@ -143,6 +149,7 @@ def test__corner_anesthetic__parameter_indices_plot_that_subset(monkeypatch, rou
 
     def fake_plot_2d(self, axes=None, **kwargs):
         seen["columns"] = self.shape[1]
+        _plot_labelled(axes, label=kwargs["label"])
 
     monkeypatch.setattr(NestedSamples, "plot_2d", fake_plot_2d)
 
@@ -166,6 +173,7 @@ def test__corner_anesthetic__latent_plots_the_latent_set(monkeypatch, routed):
 
     def fake_plot_2d(self, axes=None, **kwargs):
         seen["first"] = self.to_numpy()[0, 0]
+        _plot_labelled(axes, label=kwargs["label"])
 
     monkeypatch.setattr(NestedSamples, "plot_2d", fake_plot_2d)
 

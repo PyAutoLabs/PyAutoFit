@@ -4,6 +4,8 @@ Resubmit and pending-update proposals, sized from the tasks' own measurements.
 A proposal is only ever written down: ``python -m autofit.campaign resubmit`` writes a
 ``resubmit_<stage>_<class>.json`` and prints the command that would act on it
 (``submit --proposal <file>``), which a human runs once they approve it (ruling F5).
+They add ``--no-dependency`` when the upstream array has already ended and every upstream
+output is present.
 
 Sizing, per the stage's ``retry`` policy (defaults in brackets):
 

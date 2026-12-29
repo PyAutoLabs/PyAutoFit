@@ -400,10 +400,8 @@ class Aggregator(AbstractAggregator):
         Any pickles found in the pickles file are implicitly added
         to the fit object.
 
-        Warnings
-        --------
-        If a directory is added twice then that will result in
-        duplicate entries in the database.
+        A directory can be added again, e.g. for new results in it. Those which
+        are in the database get the values of the output which is added last.
 
         Parameters
         ----------
@@ -418,6 +416,13 @@ class Aggregator(AbstractAggregator):
             to their class path.
         completed_only
             If true only searches that have completed are added
+
+        Raises
+        ------
+        AggregatorException
+            If two fits with the same settings, model and unique tag, but another name or
+            path prefix, would be added to one row, or the fits of two runs of sensitivity
+            mapping or expectation propagation with the same identifier. Nothing is added.
         """
         scraper = Scraper(
             directory,

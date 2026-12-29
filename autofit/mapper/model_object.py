@@ -300,7 +300,7 @@ class ModelObject:
             try:
                 cls_ = get_class(class_path)
                 # noinspection PyArgumentList
-                return cls_(
+                instance = cls_(
                     **{
                         key: from_dict(
                             value,
@@ -310,6 +310,10 @@ class ModelObject:
                         for key, value in d["arguments"].items()
                     }
                 )
+                # State which is not a constructor argument, written by a class's own `dict` method.
+                for key, value in d.get("attributes", {}).items():
+                    setattr(instance, key, from_dict(value, loaded_ids=loaded_ids))
+                return instance
             except (ModuleNotFoundError, AttributeError):
                 from autofit.mapper.model import ModelInstance
 

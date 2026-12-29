@@ -101,11 +101,43 @@ A corrupt file is never silently replaced by a different source of samples:
 - `NonLinearSearch.samples_from` falls back to `samples.csv` (with a WARNING) only for
   `FileNotFoundError` and `NotImplementedError` (A0b's narrowed fallback), so a
   corrupt archive surfaces as an error rather than as silently older samples.
-- On the resume path a search decides. MultiStart treats a corrupt dill as absent and
-  starts a fresh run with a warning (the state is only a resume aid). Dynesty, Nautilus
-  and NSS let their backend's error propagate, because resuming from a damaged
-  checkpoint is not safe and starting over silently would discard the run; deleting
-  the named file restarts the fit.
+- On the resume path, a damaged file is moved aside, never deleted: its
+  `search_internal/` folder is renamed `search_internal.failed_<utc>/`, a warning says so
+  and the search starts fresh (`resume_state_usable`). `FitContext` does this for every
+  search with a resume state, and Zeus and BFGS / LBFGS do it for the archive they continue
+  from.
+
+Only a short list of errors shows that a file is damaged. Any other is raised, with a note
+saying that the file was left where it is, because the file may be sound: the operating
+system could not read it, a package is not installed, a pickled class has moved, there is
+not enough memory, or JAX has no device for the arrays.
+
+| File | Errors that show damage |
+|---|---|
+| pickle, dill (`pickle_shows_damage`) | `EOFError`, `UnpicklingError` |
+| dynesty's savestate (`savestate_shows_damage`) | those, and `MemoryError` (a damaged pickle can ask for any amount of memory) |
+| HDF5: Emcee, Nautilus (`hdf5_shows_damage`) | `HDF5_PROBE_ERRORS`, unless the error has an `errno` or names one in its text (`h5py` does that for a read which fails once the file is open) |
+
+NSS's checkpoint is probed by unpickling its NumPy arrays only, so no JAX device is needed.
+
+Another job may be using the same output, so a file is only moved if it fails twice,
+`PROBE_INTERVAL` seconds apart, and has not changed in between or since. A file that is
+being written can look damaged for a moment, and a second job rerunning the same damaged
+fit must not move the new folder of the first. So the job that moves a folder first claims it,
+by creating the file `.moving_aside` in it, which only one job can do, and then checks the file
+once more. A job which finds that the folder has gone starts fresh.
+
+A job killed between the two leaves its claim, and later reruns then raise and say to delete it.
+It is not taken over automatically: two jobs could both judge it abandoned.
+
+A file that was read, but that the search then fails to resume from, is not overwritten
+either: Zeus, BFGS and LBFGS raise, and MultiStart moves a state without the entries it
+needs aside. Emcee reads its chain through `ResumableHDFBackend`, because emcee's own backend
+takes a file it cannot open for an empty one, whose chain the sampler then deletes.
+
+Nothing removes the `search_internal.failed_<utc>/` folders. If the cause persists, each
+rerun can add one: on a full disk, for example, an interrupted HDF5 write damages the file
+again, and the folders use the disk up further. Delete them by hand once they are not needed.
 
 ## Retention precedence
 

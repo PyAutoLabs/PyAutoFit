@@ -26,7 +26,8 @@ def ep_identity_from(factors: List[Factor], optimisers: Dict, updater) -> List[s
 
     ``max_steps`` and the stopping tolerances are left out, so a run can be extended. The
     data are left out, as they are for any fit: a reloaded factor search is checked against
-    them (``SearchFactorOptimiser``).
+    them (``SearchFactorOptimiser``). A factor with a closed form update has no search to
+    check, so all its settings are included.
 
     Parameters
     ----------
@@ -37,6 +38,7 @@ def ep_identity_from(factors: List[Factor], optimisers: Dict, updater) -> List[s
     updater
         The policy that controls how strongly each factor updates the mean field.
     """
+    from autofit.graphical.declarative.factor.exact import ExactModelFactor
     from autofit.graphical.declarative.factor.prior import PriorFactor
 
     numbers = {}
@@ -59,6 +61,12 @@ def ep_identity_from(factors: List[Factor], optimisers: Dict, updater) -> List[s
                 model.path_priors_tuples, key=lambda item: tuple(map(str, item[0]))
             )
             identity.extend(f"prior_{number_of(prior)}" for _, prior in paths)
+            if model.gathered_assertions():
+                # Earlier versions ignored them, so their results must not be reloaded.
+                identity.append("assertions_enforced")
+        if isinstance(factor, ExactModelFactor):
+            # Its settings and data are not in the model.
+            identity.extend(factor.identity)
         identity.extend(Identifier(optimisers[factor]).hash_list)
 
     for factor in sorted(prior_factors, key=lambda factor: number_of(factor.prior)):

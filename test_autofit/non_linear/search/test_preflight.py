@@ -15,6 +15,9 @@ No backend executes: every fit here either raises before ``_fit`` or bypasses it
 """
 
 import logging
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -293,6 +296,28 @@ def test_fp32_check_is_silent_for_numpy_and_for_x64(monkeypatch, recwarn):
     assert not [w for w in recwarn if "32-bit" in str(w.message)]
 
 
+@pytest.mark.parametrize("value, expected", [("0", False), ("False", False), (None, True)])
+def test_environment_variable_turns_x64_off_as_the_warning_says(value, expected):
+    assert "unless the environment variable JAX_ENABLE_X64 is set to 0 or False" in (
+        preflight.X64_WARNING
+    )
+
+    # A fresh process, because JAX reads the variable once.
+    env = {key: item for key, item in os.environ.items() if key != "JAX_ENABLE_X64"}
+    if value is not None:
+        env["JAX_ENABLE_X64"] = value
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import autofit, jax; print(jax.config.jax_enable_x64)"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == str(expected)
+
+
 def test_no_public_search_requires_fp64():
     from autofit.non_linear.search.registry import entries
 
@@ -455,6 +480,8 @@ def test_fit_traces_the_likelihood_once(monkeypatch, tmp_path):
         n_live=20,
         n_batch=10,
         n_like_max=100,
+        # Training Nautilus's default four networks per bound took most of this test.
+        n_networks=1,
     )
     search.fit(model=af.Model(af.ex.Gaussian), analysis=analysis)
 

@@ -118,42 +118,41 @@ class AbstractInitializer(ABC):
         parameter_lists = []
         figures_of_merit_list = []
 
-        sneaky_pool = SneakyPool(n_cores, fitness, paths)
+        with SneakyPool(n_cores, fitness, paths) as sneaky_pool:
+            logger.info(f"Generating initial samples of model using {n_cores} cores")
 
-        logger.info(f"Generating initial samples of model using {n_cores} cores")
+            while len(figures_of_merit_list) < total_points:
+                remaining_points = total_points - len(figures_of_merit_list)
+                batch_size = min(remaining_points, n_cores)
+                parameter_lists_ = []
+                unit_parameter_lists_ = []
 
-        while len(figures_of_merit_list) < total_points:
-            remaining_points = total_points - len(figures_of_merit_list)
-            batch_size = min(remaining_points, n_cores)
-            parameter_lists_ = []
-            unit_parameter_lists_ = []
+                for _ in range(batch_size):
+                    if not use_prior_medians:
+                        unit_parameter_list = self._generate_unit_parameter_list(model)
+                    else:
+                        unit_parameter_list = [0.5] * model.prior_count
 
-            for _ in range(batch_size):
-                if not use_prior_medians:
-                    unit_parameter_list = self._generate_unit_parameter_list(model)
-                else:
-                    unit_parameter_list = [0.5] * model.prior_count
+                    parameter_list = model.vector_from_unit_vector(
+                        unit_vector=unit_parameter_list
+                    )
 
-                parameter_list = model.vector_from_unit_vector(
-                    unit_vector=unit_parameter_list
-                )
+                    parameter_lists_.append(parameter_list)
+                    unit_parameter_lists_.append(unit_parameter_list)
 
-                parameter_lists_.append(parameter_list)
-                unit_parameter_lists_.append(unit_parameter_list)
-
-            for figure_of_merit, unit_parameter_list, parameter_list in zip(
-                    sneaky_pool.map(
-                        function=self.figure_of_metric,
-                        args_list=[(fitness, parameter_list) for parameter_list in parameter_lists_],
-                        log_info=False
-                    ),
-                    unit_parameter_lists_,
-                    parameter_lists_,
-            ):
-                if figure_of_merit is not None:
-                    unit_parameter_lists.append(unit_parameter_list)
-                    parameter_lists.append(parameter_list)
-                    figures_of_merit_list.append(figure_of_merit)
+                for figure_of_merit, unit_parameter_list, parameter_list in zip(
+                        sneaky_pool.map(
+                            function=self.figure_of_metric,
+                            args_list=[(fitness, parameter_list) for parameter_list in parameter_lists_],
+                            log_info=False
+                        ),
+                        unit_parameter_lists_,
+                        parameter_lists_,
+                ):
+                    if figure_of_merit is not None:
+                        unit_parameter_lists.append(unit_parameter_list)
+                        parameter_lists.append(parameter_list)
+                        figures_of_merit_list.append(figure_of_merit)
 
         if total_points > 1 and np.allclose(
                 a=figures_of_merit_list[0], b=figures_of_merit_list[1:]

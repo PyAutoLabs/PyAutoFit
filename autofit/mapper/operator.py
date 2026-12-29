@@ -171,7 +171,7 @@ class LinearOperator(ABC):
             return NotImplemented
 
     def matrixabs(self):
-        raise NotADirectoryError()
+        raise NotImplementedError()
 
 
 class InverseOperator(LinearOperator):

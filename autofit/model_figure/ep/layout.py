@@ -45,6 +45,7 @@ guarantees no two boxes overlap. If it raises,
 to 4 dp, so ``json.dumps`` of it is byte-stable for a given graph and state.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -74,6 +75,10 @@ NODE_PAD = 0.1
 
 #: Padding between a plate's frame and the boxes it encloses.
 PLATE_PAD = 0.16
+
+#: The size of a KL sparkline, in inches.
+SPARK_WIDTH = 0.9
+SPARK_HEIGHT = 0.18
 
 #: The number of ranks. Kept explicit so :func:`rank_of` cannot silently
 #: invent one.
@@ -126,6 +131,11 @@ class EPNodeBox:
     badge_offset: float = 0.0
     subtitle_y: Optional[float] = None
     note_y: Optional[float] = None
+    #: The ``kl`` overlay: runs of consecutive points, broken where an update did not land.
+    kl_lines: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
+    kl_label: Optional[str] = None
+    kl_label_x: Optional[float] = None
+    kl_y: Optional[float] = None
 
     @property
     def centre_x(self) -> float:
@@ -150,6 +160,8 @@ class EPNodeBox:
             "y": round(self.y, 4),
             "width": round(self.width, 4),
             "height": round(self.height, 4),
+            "kl_label": self.kl_label,
+            "kl_lines": [[list(point) for point in line] for line in self.kl_lines],
         }
 
 
@@ -161,6 +173,7 @@ class EPEdgeRoute:
     target_key: str
     kind: str
     points: Tuple[Tuple[float, float], ...] = ()
+    share: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -168,6 +181,7 @@ class EPEdgeRoute:
             "target_key": self.target_key,
             "kind": self.kind,
             "points": [[round(x, 4), round(y, 4)] for x, y in self.points],
+            "share": None if self.share is None else round(self.share, 4),
         }
 
 
@@ -208,6 +222,8 @@ class EPLayout:
     footer_y: float = 0.0
     fallback: bool = False
     style: Style = field(default_factory=Style)
+    overlay_legend: str = ""
+    overlay_legend_y: Optional[float] = None
 
     def box(self, key: str) -> EPNodeBox:
         for node in self.nodes:
@@ -227,6 +243,7 @@ class EPLayout:
             "legend_y": round(self.legend_y, 4),
             "footer_y": round(self.footer_y, 4),
             "fallback": self.fallback,
+            "overlay_legend": self.overlay_legend,
             "style": self.style.to_dict(),
         }
 
@@ -265,6 +282,11 @@ def _measure(node, style: Style) -> Tuple[float, float, float, float]:
         widths.append(measure_text(node.subtitle, style.badge_size)[0])
     if node.note:
         widths.append(measure_text(node.note, style.note_size)[0])
+    if node.kl_label:
+        widths.append(
+            _kl_label_offset(node, style)
+            + measure_text(node.kl_label, style.badge_size)[0]
+        )
 
     title_h = _line_height(title_size)
     height = title_h
@@ -272,6 +294,8 @@ def _measure(node, style: Style) -> Tuple[float, float, float, float]:
         height += _line_height(style.badge_size)
     if node.note:
         height += _line_height(style.note_size)
+    if node.kl_label:
+        height += SPARK_HEIGHT
 
     return (
         round(max(widths) + 2 * pad, 4),
@@ -279,6 +303,69 @@ def _measure(node, style: Style) -> Tuple[float, float, float, float]:
         round(pad + badge_offset, 4),
         title_h,
     )
+
+
+def _kl_label_offset(node, style: Style) -> float:
+    """
+    Where the label of a KL sparkline starts, from the left of the node's text.
+    """
+    return SPARK_WIDTH + 1.5 * style.inner_gap if _drawable(node.kl) else 0.0
+
+
+def _drawable(kl) -> bool:
+    return any(_log_kl(value) is not None for value in kl or ())
+
+
+def _log_kl(value) -> Optional[float]:
+    """
+    The log of a KL divergence, or ``None`` if there is none to draw. A KL divergence of
+    zero, or below it by rounding, is minus infinity: the bottom of the scale.
+    """
+    if value is None or not math.isfinite(value):
+        return None
+    return math.log10(value) if value > 0.0 else -math.inf
+
+
+class _KLScale:
+    def __init__(self, nodes):
+        """
+        The one scale every KL sparkline of the figure is drawn on, so that a factor that
+        does not converge stands out from those that do.
+        """
+        histories = [node.kl for node in nodes if node.kl]
+        finite = [
+            value
+            for value in (_log_kl(kl) for history in histories for kl in history)
+            if value is not None and value > -math.inf
+        ]
+        self.low = min(finite, default=0.0)
+        self.high = max(finite, default=0.0)
+        self.steps = max((len(history) for history in histories), default=1)
+
+    def lines(self, kl, x: float, y: float):
+        """
+        The runs of points of one sparkline whose box starts at ``(x, y)``.
+        """
+        # Room for the line width and the final dot inside the row.
+        top, bottom = y + 0.04, y + SPARK_HEIGHT - 0.03
+        span = self.high - self.low
+        runs, run = [], []
+        for index, value in enumerate(map(_log_kl, kl or ())):
+            if value is None:
+                if run:
+                    runs.append(tuple(run))
+                run = []
+                continue
+            height = (max(value, self.low) - self.low) / span if span > 0 else 0.5
+            run.append(
+                (
+                    round(x + SPARK_WIDTH * index / max(self.steps - 1, 1), 4),
+                    round(bottom - height * (bottom - top), 4),
+                )
+            )
+        if run:
+            runs.append(tuple(run))
+        return tuple(runs)
 
 
 # ----------------------------------------------------------------------------
@@ -423,6 +510,7 @@ def _route(edge, source: EPNodeBox, target: EPNodeBox) -> EPEdgeRoute:
         target_key=edge.target_key,
         kind=edge.kind,
         points=points,
+        share=edge.share,
     )
 
 
@@ -539,6 +627,7 @@ def build_ep_layout(
         )
         top += row_height + RANK_GAP
 
+    kl_scale = _KLScale(presentation.nodes)
     content = max(right - left for left, right in blocks.values())
     boxes: Dict[str, EPNodeBox] = {}
     for rank in sorted(ranks):
@@ -553,6 +642,18 @@ def build_ep_layout(
             note_y = (
                 y + height - pad - _line_height(style.note_size) if node.note else None
             )
+            kl_fields = {}
+            if node.kl_label:
+                kl_y = round(y + height - pad - SPARK_HEIGHT, 4)
+                if note_y is not None:
+                    note_y -= SPARK_HEIGHT
+                text_x = x + offset + pad
+                kl_fields = dict(
+                    kl_y=kl_y,
+                    kl_label=node.kl_label,
+                    kl_label_x=round(text_x + _kl_label_offset(node, style), 4),
+                    kl_lines=kl_scale.lines(node.kl, text_x, kl_y),
+                )
             boxes[key] = EPNodeBox(
                 key=key,
                 kind=node.kind,
@@ -572,6 +673,7 @@ def build_ep_layout(
                 badge_offset=badge_offset,
                 subtitle_y=None if subtitle_y is None else round(subtitle_y, 4),
                 note_y=None if note_y is None else round(note_y, 4),
+                **kl_fields,
             )
 
     ordered = tuple(boxes[node.key] for node in presentation.nodes)
@@ -611,6 +713,10 @@ def build_ep_layout(
     bottom += style.legend_gap
     legend_y = bottom
     bottom += _line_height(style.footer_size) + 0.04
+    overlay_legend_y = None
+    if presentation.overlay_legend:
+        overlay_legend_y = round(bottom, 4)
+        bottom += _line_height(style.footer_size) + 0.04
     footer_y = bottom
     bottom += _line_height(style.footer_size) + style.margin
 
@@ -623,6 +729,11 @@ def build_ep_layout(
         (
             measure_text(presentation.footer, style.footer_size)[0]
             if presentation.footer
+            else 0.0
+        ),
+        (
+            measure_text(presentation.overlay_legend, style.footer_size)[0]
+            if presentation.overlay_legend
             else 0.0
         ),
     )
@@ -647,4 +758,6 @@ def build_ep_layout(
         footer_y=round(footer_y, 4),
         fallback=fallback,
         style=style,
+        overlay_legend=presentation.overlay_legend,
+        overlay_legend_y=overlay_legend_y,
     )

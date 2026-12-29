@@ -19,8 +19,9 @@ process. So:
   (``check_factor_search_cores``, a deliberate refusal).
 
 ``effective_number_of_cores`` is the rule; ``PoolFactory`` applies it to a search's fit and
-builds the pools the searches use, with the same pool classes, start method and arguments
-as before (``fork_context``), so pool semantics are unchanged wherever forking is allowed.
+builds the pools the searches use, with the same start method and arguments as before
+(``fork_context``), so pool semantics are unchanged wherever forking is allowed, except that a
+worker which dies raises a ``JobError`` (``WatchedPool``, ``SneakyPool``).
 
 **``number_of_cores="auto"``.** ``resolve_number_of_cores`` turns a search's request into
 the worker count of one fit, after ``Analysis.modify_before_fit`` has resolved the
@@ -41,6 +42,7 @@ from dataclasses import dataclass, asdict
 from typing import Optional, Union
 
 from autofit import exc
+from autofit.non_linear.status.signals import exit_held
 
 from .context import fork_context
 from .resources import (
@@ -50,6 +52,7 @@ from .resources import (
     is_auto,
     validate_number_of_cores,
 )
+from .watched import WatchedPool
 
 logger = logging.getLogger(__name__)
 
@@ -558,7 +561,8 @@ class PoolFactory:
         """
         A ``fork_context().Pool`` of ``n_cores`` workers, or ``None`` when the fit runs
         on one core (no pool at all: a ``Pool(1)`` would push every likelihood call
-        through a forked worker).
+        through a forked worker). It is wrapped in a ``WatchedPool``, whose ``map`` raises
+        a ``JobError`` when a worker dies rather than waiting forever for its job.
 
         Parameters
         ----------
@@ -579,8 +583,9 @@ class PoolFactory:
         self.prepare_for_fork()
 
         getattr(self.search, "logger", logger).info("...using pool")
-        pool = fork_context().Pool(processes=n_cores, **pool_kwargs)
-        self._created.append(pool)
+        with exit_held():
+            pool = WatchedPool(fork_context().Pool(processes=n_cores, **pool_kwargs))
+            self._created.append(pool)
         return pool
 
     def sneaky(self, fitness):
@@ -598,13 +603,20 @@ class PoolFactory:
             "to each process on instantiation to avoid copying multiple "
             "times."
         )
-        pool = SneakyPool(
-            processes=self.number_of_cores,
-            paths=self.search.paths,
-            fitness=fitness,
-        )
-        self._created.append(pool)
+        with exit_held():
+            pool = SneakyPool(
+                processes=self.number_of_cores,
+                paths=self.search.paths,
+                fitness=fitness,
+            )
+            self._created.append(pool)
         return pool
+
+    def add(self, pool):
+        """
+        Shut down a pool, which was made elsewhere for this fit, with those of this factory.
+        """
+        self._created.append(pool)
 
     def close(self, failed: bool = True):
         """

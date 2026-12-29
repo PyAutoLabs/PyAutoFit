@@ -21,6 +21,8 @@ from autofit.non_linear.status import MAX_BYTES, FitStatus, StatusWriter, record
 from autofit.non_linear.paths.directory import DirectoryPaths
 from autonerves import conf
 
+from test_autofit.results.tree import make_name_undecodable
+
 CONFIG = Path(__file__).parents[2] / "config"
 
 pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
@@ -67,6 +69,16 @@ def test_completed_fit_writes_a_small_record_beside_its_output():
 
     events = [entry["event"] for entry in writer.history()]
     assert events == ["start", "completed"]
+
+
+def test_a_damaged_zip_is_recorded_as_not_complete():
+    search = _fit(name="status_damaged")
+    status = FitStatus(search)
+    status.writer = _writer(search)
+    assert status._outputs()["zip_complete"] is True
+
+    make_name_undecodable(search.paths._zip_path)
+    assert status._outputs()["zip_complete"] is False
 
 
 def test_rerun_of_a_completed_fit_is_skipped_not_a_new_attempt():
@@ -327,3 +339,79 @@ def test_sigusr1_then_sigterm_in_a_fitting_process(tmp_path, output):
         "SIGTERM",
     ]
     assert json.loads(path.read_text())["state"] == "timeout_pending"
+
+
+LOSES_THE_EXIT = """
+import signal
+
+class LosesTheExit(Slow):
+    # Compiled code which imports or calls Python can drop an exception.
+    calls = 0
+
+    def log_likelihood_function(self, instance, shared=None, xp=np):
+        self.calls += 1
+        if self.calls == 5:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.1)
+            except SystemExit:
+                pass
+        return super().log_likelihood_function(instance, shared, xp)
+
+Slow = LosesTheExit
+"""
+
+
+@needs_posix_signals
+def test_sigterm_stops_a_fit_which_loses_the_exit(tmp_path, output):
+    script = _script(tmp_path, output)
+    script.write_text(
+        script.read_text().replace("\nsearch = ", f"{LOSES_THE_EXIT}\nsearch = ", 1)
+    )
+    process = _launch(script, sleep=0.5)
+    path = _wait_for_state(output, "timeout_pending", process)
+
+    assert process.wait(timeout=60) == 143
+    history = Path(str(path) + "l").read_text().splitlines()
+    assert [json.loads(line)["event"] for line in history] == [
+        "start",
+        "timeout_pending",
+    ]
+
+
+@needs_posix_signals
+def test_handlers_are_restored_if_the_exit_comes_while_the_record_closes():
+    """Else the next fit of the script, or the script itself, would be stopped."""
+
+    class Thread:
+        def join(self, timeout=None):
+            raise SystemExit(143)
+
+    before = signal.getsignal(signal.SIGTERM)
+    status = FitStatus(_fit(), interval_s=0)
+    status.start()
+    assert signal.getsignal(signal.SIGTERM) != before
+
+    status._thread = Thread()
+    with pytest.raises(SystemExit):
+        status.close()
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_platform_without_threads_still_fits_and_records(monkeypatch):
+    """
+    Pyodide (Python in the browser) cannot start a thread. The cadence writes are lost,
+    but the fit runs and its record goes from start to completed.
+    """
+
+    class NoThread(record.threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(record.threading, "Thread", NoThread)
+
+    search = _fit(name="status_no_threads")
+    writer = _writer(search)
+
+    assert writer.read()["state"] == "completed"
+    assert [entry["event"] for entry in writer.history()] == ["start", "completed"]

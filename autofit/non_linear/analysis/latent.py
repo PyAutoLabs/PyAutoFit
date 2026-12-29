@@ -32,6 +32,7 @@ import numpy as np
 from autonerves import conf
 
 from autofit import exc
+from autofit.non_linear.compile_cache import compiled_latents
 from autofit.non_linear.jax_compile import log_on_first_compile
 from autofit.non_linear.samples.sample import Sample
 from autofit.non_linear.samples.samples import Samples
@@ -206,14 +207,24 @@ def latent_samples_from(
                 # on the vmap path must express failures as NaN (e.g.
                 # `jnp.where`), never by raising. The `jit` and numpy paths
                 # below do guard per sample.
-                batched_compute_latent = log_on_first_compile(
-                    jax.jit(jax.vmap(compute_latent_for_model)),
-                    "latent variable function (vmap)",
+                batched_compute_latent = compiled_latents(
+                    lambda compute: log_on_first_compile(
+                        jax.jit(jax.vmap(compute)), "latent variable function (vmap)"
+                    ),
+                    latent.variables,
+                    analysis,
+                    samples.model,
+                    batch_mode,
                 )
             elif batch_mode == "jit":
-                jitted_compute_latent = log_on_first_compile(
-                    jax.jit(compute_latent_for_model),
-                    "latent variable function (per-sample jit)",
+                jitted_compute_latent = compiled_latents(
+                    lambda compute: log_on_first_compile(
+                        jax.jit(compute), "latent variable function (per-sample jit)"
+                    ),
+                    latent.variables,
+                    analysis,
+                    samples.model,
+                    batch_mode,
                 )
                 n_latents = len(keys)
                 nan_tuple = tuple(jnp.nan for _ in range(n_latents))

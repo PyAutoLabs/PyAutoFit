@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import pickle
 from types import SimpleNamespace
 from typing import Optional, Sequence, TYPE_CHECKING
 
@@ -27,7 +26,11 @@ from autofit.non_linear.clipper import (
 )
 from autofit.non_linear.scaler import AbstractScaler, ScalerNone
 from autofit.non_linear.initializer import AbstractInitializer
-from autofit.non_linear.checkpoint import DillCheckpointer
+from autofit.non_linear.checkpoint import (
+    DillCheckpointer,
+    leaving_alone,
+    quarantine_search_internal,
+)
 from autofit.non_linear.samples.adapter import RawSamples
 from autofit.non_linear.search import capabilities as cap
 from autofit.non_linear.search.mle.multi_start_gradient.convergence import (
@@ -1027,41 +1030,27 @@ class AbstractMultiStartGradient(NonLinearSearch):
         optimizer, step_update = self._build_optimizer(optax=optax, jax=jax)
 
         try:
-            state = self._restored_state(
-                paths=ctx.paths, step=step, optax=optax, jnp=jnp
-            )
+            with leaving_alone(self.resume_state.path(ctx.paths)):
+                state = self._restored_state(
+                    paths=ctx.paths, step=step, optax=optax, jnp=jnp
+                )
 
             self.logger.info(
                 "Resuming MultiStartGradient search (previous samples found)."
             )
 
-        # ``EOFError``/``UnpicklingError``/``ValueError`` join the original
-        # three so that a CORRUPT ``search_internal`` starts a fresh run rather
-        # than killing this one. A dill truncated by an interrupted write is
-        # the same situation as an absent one -- there is no state to resume
-        # from -- but it raised out of this guard instead of falling into the
-        # fresh-start branch below, and it kept doing so on every rerun of the
-        # same search name, because nothing rewrites the file until a run
-        # finishes. ``save_search_internal`` is atomic now, so this is the
-        # belt to that braces: it also covers files left by older versions,
-        # killed processes and full disks.
-        except (
-            FileNotFoundError,
-            TypeError,
-            KeyError,
-            EOFError,
-            ValueError,
-            pickle.UnpicklingError,
-        ) as e:
+        # ``FitContext`` has already moved a damaged file aside, so the state is absent
+        # (``FileNotFoundError``, or a ``TypeError`` from the ``None`` of ``NullPaths``)
+        # or was read. One that was read but lacks what this search keeps in it is moved
+        # aside here, never overwritten. Any other error, e.g. JAX having no room for the
+        # arrays, says nothing against the file, so it is raised.
+        except FileNotFoundError:
+            state = None
+        except (TypeError, KeyError) as e:
+            quarantine_search_internal(ctx.paths, reason=e)
+            state = None
 
-            if not isinstance(e, FileNotFoundError):
-                self.logger.warning(
-                    f"Could not restore the previous MultiStartGradient state "
-                    f"({type(e).__name__}: {e}); starting a fresh run. This "
-                    f"usually means an earlier run was interrupted while "
-                    f"writing its output."
-                )
-
+        if state is None:
             state = self._fresh_state(
                 model=ctx.model,
                 step=step,

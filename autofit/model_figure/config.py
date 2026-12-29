@@ -8,7 +8,7 @@ the EP factor-graph figures ask the same question of the same key.
 
 from autonerves import conf
 
-__all__ = ["model_figure_enabled"]
+__all__ = ["model_figure_enabled", "ep_overlays"]
 
 
 def model_figure_enabled() -> bool:
@@ -29,3 +29,21 @@ def model_figure_enabled() -> bool:
         return bool(conf.instance["output"]["model_figure"])
     except KeyError:
         return False
+
+
+def ep_overlays() -> tuple:
+    """
+    The overlays an EP run draws on its `graph_state.png`
+    (`autofit.model_figure.ep.overlays.OVERLAYS`): the names under the `output.yaml` key
+    `model_figure_ep_overlays`, and none if it is absent or empty.
+
+    A key of its own, and not one nested under `model_figure`: `autonerves` cannot merge a
+    mapping in one config with a bool in another, and configs already hold the bool.
+    """
+    try:
+        names = conf.instance["output"]["model_figure_ep_overlays"]
+    except KeyError:
+        return ()
+    if not isinstance(names, (list, tuple)):
+        names = (names,) if names else ()
+    return tuple(names)

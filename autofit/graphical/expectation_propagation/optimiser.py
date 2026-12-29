@@ -1,15 +1,23 @@
 import logging
 import os
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, Optional, List, Set, Tuple
+from typing import Callable, Dict, Optional, List, Sequence, Set, Tuple, Union
+
+import numpy as np
 
 from autofit import exc
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.history import EPHistory
 from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.factor_graphs.graph import FactorGraph
-from autofit.graphical.mean_field import Status, MeanField, FactorApproximation
+from autofit.graphical.mean_field import (
+    INVALID_PROJECTION_MODES,
+    Status,
+    MeanField,
+    FactorApproximation,
+)
 from autofit.graphical.utils import StatusFlag, LogWarnings
 from autofit.non_linear.paths import DirectoryPaths
 from autofit.non_linear.paths.abstract import AbstractPaths
@@ -28,11 +36,39 @@ from .visualise import Visualise
 logger = logging.getLogger(__name__)
 
 
+def _check_invalid_projection(invalid_projection: str):
+    if invalid_projection not in INVALID_PROJECTION_MODES:
+        raise ValueError(
+            f"invalid_projection must be one of {INVALID_PROJECTION_MODES}, "
+            f"got {invalid_projection!r}"
+        )
+
+
 class ApproxUpdater(ABC):
     """
     Handles updating of the EPMeanField using new model distributions from
     individual factors
+
+    ``invalid_projection`` is what becomes of a variable whose new factor message is
+    invalid, e.g. of negative precision (`MeanField.update_factor_mean_field`):
+    ``"revert"`` keeps the previous message, ``"flat"`` takes a message that carries
+    no information, and ``"damp"`` halves delta for it until the message is valid.
     """
+
+    invalid_projection: str = "revert"
+
+    def start_sweep(self, sweep: int):
+        """
+        Called at the start of each sweep over the factors of the graph.
+
+        Does nothing by default; an updater whose delta depends on the sweep overrides
+        it.
+
+        Parameters
+        ----------
+        sweep
+            The index of the sweep, from 0 in every run.
+        """
 
     @abstractmethod
     def delta(self, factor: Factor, model_approx: EPMeanField):
@@ -47,7 +83,17 @@ class ApproxUpdater(ABC):
         The settings of this updater that change the result of an EP run, as strings for
         the identifier of its output folder. An updater with settings overrides this.
         """
-        return [type(self).__name__]
+        return [type(self).__name__, *self._invalid_projection_identity]
+
+    @property
+    def _invalid_projection_identity(self) -> List[str]:
+        """
+        ``invalid_projection`` for `identity_from`. The default adds nothing, so that
+        it leaves the names of existing output folders as they are.
+        """
+        if self.invalid_projection == "revert":
+            return []
+        return [f"invalid_projection_{self.invalid_projection}"]
 
     def update_model_approx(
         self,
@@ -59,12 +105,16 @@ class ApproxUpdater(ABC):
         delta = self.delta(factor=factor_approx.factor, model_approx=model_approx,)
 
         return model_approx.project_mean_field(
-            new_model_dist, factor_approx, delta=delta, status=status,
+            new_model_dist,
+            factor_approx,
+            delta=delta,
+            status=status,
+            invalid_projection=self.invalid_projection,
         )
 
 
 class SimplerUpdater(ApproxUpdater):
-    def __init__(self, delta: float = 1.0):
+    def __init__(self, delta: float = 1.0, invalid_projection: str = "revert"):
         """
         Simply set delta to a fixed value
 
@@ -72,18 +122,106 @@ class SimplerUpdater(ApproxUpdater):
         ----------
         delta
             A fixed rate at which all factors update
+        invalid_projection
+            What becomes of a variable whose new factor message is invalid:
+            ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
         """
+        _check_invalid_projection(invalid_projection)
         self._delta = delta
+        self.invalid_projection = invalid_projection
 
     def delta(self, factor, model_approx):
         return self._delta
 
     def identity_from(self, factors):
-        return [type(self).__name__, str(self._delta)]
+        return [
+            type(self).__name__,
+            str(self._delta),
+            *self._invalid_projection_identity,
+        ]
+
+
+class ScheduledUpdater(ApproxUpdater):
+    # How many sweeps of the schedule identify the output folder of a run.
+    n_identity_sweeps = 100
+
+    def __init__(
+        self,
+        schedule: Union[Callable[[int], float], Sequence[float]],
+        invalid_projection: str = "revert",
+    ):
+        """
+        Set delta by the sweep, the same for every factor. For example, damp the first
+        sweeps, in which the cavities are still far from the posterior, and then update
+        in full:
+
+            af.ScheduledUpdater([0.3, 0.6, 1.0])
+            af.ScheduledUpdater(lambda sweep: min(1.0, 0.2 * (sweep + 1)))
+
+        Parameters
+        ----------
+        schedule
+            The delta of each sweep, in [0, 1]: either a function of the index of the
+            sweep, which starts from 0 in every run, or a sequence whose last value
+            holds for all later sweeps. A function must depend on the index alone: it
+            is also called to name the output folder.
+        invalid_projection
+            What becomes of a variable whose new factor message is invalid:
+            ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
+        """
+        _check_invalid_projection(invalid_projection)
+        self.invalid_projection = invalid_projection
+
+        if not callable(schedule):
+            schedule = tuple(schedule)
+            if not schedule:
+                raise ValueError("The schedule of a ScheduledUpdater is empty")
+        self.schedule = schedule
+        self._delta: Optional[float] = None
+
+    def _delta_for(self, sweep: int) -> float:
+        if callable(self.schedule):
+            return self.schedule(sweep)
+        return self.schedule[min(sweep, len(self.schedule) - 1)]
+
+    def start_sweep(self, sweep: int):
+        delta = self._delta_for(sweep)
+        if not (np.isscalar(delta) and 0 <= delta <= 1):
+            raise ValueError(
+                f"The schedule gives a delta of {delta!r} for sweep {sweep}, "
+                f"which is not a number in [0, 1]"
+            )
+        self._delta = delta
+
+    def delta(self, factor, model_approx):
+        if self._delta is None:
+            # Used outside of a run, which has no sweeps.
+            self.start_sweep(0)
+        return self._delta
+
+    def identity_from(self, factors):
+        """
+        The deltas of the first ``n_identity_sweeps`` sweeps, as a function has no other
+        reproducible description. They do not depend on ``max_steps``, so that a run can
+        be extended. A function that is not defined for all of them is identified by
+        those before the first at which it raises.
+        """
+        deltas = []
+        for sweep in range(self.n_identity_sweeps):
+            try:
+                deltas.append(str(float(self._delta_for(sweep))))
+            except Exception:
+                break
+        return [type(self).__name__, *deltas, *self._invalid_projection_identity]
 
 
 class FactorUpdater(SimplerUpdater):
-    def __init__(self, factor_deltas: Dict[Factor, float], default=1.0):
+    def __init__(
+        self,
+        factor_deltas: Dict[Factor, float],
+        default=1.0,
+        invalid_projection: str = "revert",
+    ):
         """
         Determine how fast factors update on a factor by factor basis.
 
@@ -93,8 +231,11 @@ class FactorUpdater(SimplerUpdater):
             A dictionary dictating how fast each factor should update the mean field.
         default
             A default value for when no value is provided.
+        invalid_projection
+            What becomes of a variable whose new factor message is invalid:
+            ``"revert"`` (default), ``"flat"`` or ``"damp"``. See `ApproxUpdater`.
         """
-        super().__init__(delta=default)
+        super().__init__(delta=default, invalid_projection=invalid_projection)
         self.factor_deltas = factor_deltas
 
     def delta(self, factor, model_approx):
@@ -102,7 +243,11 @@ class FactorUpdater(SimplerUpdater):
 
     def identity_from(self, factors):
         deltas = [self.factor_deltas.get(factor, self._delta) for factor in factors]
-        return [type(self).__name__, *map(str, deltas)]
+        return [
+            type(self).__name__,
+            *map(str, deltas),
+            *self._invalid_projection_identity,
+        ]
 
 
 class DynamicUpdater(SimplerUpdater):
@@ -113,13 +258,13 @@ class DynamicUpdater(SimplerUpdater):
         is shared by many more factors than another variable and so shrinks too
         quickly.
         """
-
-        variable_message_count = model_approx.variable_message_count
-        min_value = min(variable_message_count.values())
+        min_value = model_approx.min_message_count
+        if min_value == 0:
+            raise ZeroDivisionError("A variable of the factor graph has no messages")
         return MeanField(
             {
-                variable: self._delta * (min_value / message_count)
-                for variable, message_count in variable_message_count.items()
+                variable: self._delta * (min_value / model_approx.message_count(variable))
+                for variable in factor.all_variables
             }
         )
 
@@ -171,6 +316,7 @@ def factor_step(factor_approx, optimiser, model_approx=None):
         ValueError,
         ArithmeticError,
         RuntimeError,
+        exc.FitException,
         exc.InitializerException,
         exc.ProjectionException,
     ) as e:
@@ -186,6 +332,9 @@ def factor_step(factor_approx, optimiser, model_approx=None):
         # when one factor's weighted samples project to non-finite sufficient
         # statistics: a non-finite projection of one factor's samples is a
         # failed sweep update, not a failed graph fit, and takes the same path.
+        #
+        # `FitException` is how a likelihood asks a search to resample. A Laplace fit
+        # has nothing to resample, so there it reaches this point.
         logger.exception(e)
         status = Status(
             success=False,
@@ -399,7 +548,7 @@ class EPOptimiser:
         try:
             factor_history = self.ep_history[factor]
             if factor_history.history:
-                log_evidence = factor_history.latest_update.log_evidence
+                log_evidence = factor_history.latest_update.tracked_log_evidence
                 divergence = factor_history.kl_divergence()
 
                 factor_logger.info(f"Log Evidence = {log_evidence}")
@@ -499,6 +648,18 @@ class EPOptimiser:
 
         return False
 
+    def _reset_failures(self):
+        """
+        Forget the failures of an earlier run.
+        """
+        self._consecutive_failures = {}
+        self._factors_raised = set()
+        self._factors_skipped = set()
+        self._factors_updated = set()
+        self._variables_seen = {}
+        self._variables_changed = {}
+        self._factor_sweeps = {}
+
     def _stale_factor_warnings(self) -> List[str]:
         """
         Warn about any factor whose message is still the one it started with.
@@ -562,10 +723,12 @@ class EPOptimiser:
                 f"converged."
             )
 
+        factors_by_name: Dict[str, Set[Factor]] = {}
+        for factor in self.factor_optimisers:
+            factors_by_name.setdefault(factor.name, set()).add(factor)
+
         for group in sorted(self._variables_seen):
-            members = {
-                factor for factor in self.factor_optimisers if factor.name == group
-            }
+            members = factors_by_name.get(group)
             if members and members <= stale:
                 # Every factor in the group is already reported at factor
                 # level; naming each of its variables again only repeats it.
@@ -610,7 +773,8 @@ class EPOptimiser:
         max_steps
             The maximum number of steps prior to termination. Termination may also
             occur when difference in log evidence or KL Divergence drop below a given
-            threshold for two consecutive optimisations of a given factor.
+            threshold for two consecutive optimisations of a given factor, or, if the
+            history has a `residual_tol`, when a whole sweep is converged.
         log_interval
             How steps should we wait before logging information?
         visualise_interval
@@ -636,19 +800,16 @@ class EPOptimiser:
         should_visualise = IntervalCounter(visualise_interval)
         should_output = IntervalCounter(output_interval)
 
-        self._consecutive_failures = {}
-        self._factors_raised = set()
-        self._factors_skipped = set()
-        self._factors_updated = set()
-        self._variables_seen = {}
-        self._variables_changed = {}
-        self._factor_sweeps = {}
+        self._reset_failures()
 
-        for _ in range(max_steps):
+        for sweep in range(max_steps):
+            self.updater.start_sweep(sweep)
+            self.ep_history.start_sweep(sweep)
             _should_log = should_log()
             _should_visualise = should_visualise()
             _should_output = should_output()
             for factor, optimiser in self.factor_optimisers.items():
+                start = time.perf_counter()
                 factor_approx = model_approx.factor_approximation(factor)
                 new_model_dist, status = self.factor_step(
                     factor_approx, optimiser, model_approx=model_approx,
@@ -657,7 +818,9 @@ class EPOptimiser:
                 model_approx, status = self.updater.update_model_approx(
                     new_model_dist, factor_approx, model_approx, status
                 )
-                self.diagnostics.snapshot(factor, model_approx, status)
+                seconds = time.perf_counter() - start
+                self.ep_history.add_residual(new_model_dist, factor_approx, status)
+                self.diagnostics.snapshot(factor, model_approx, status, seconds)
                 if self._check_consecutive_failures(
                     factor, status, max_consecutive_failures, raised=raised
                 ):
@@ -675,6 +838,9 @@ class EPOptimiser:
                 if self.output_path and _should_output:
                     self._output_results(model_approx)
                     self._output_diagnostics()
+                if self.ep_history.is_sweep_converged():
+                    logger.info("Terminating optimisation: the sweep is converged")
+                    break
                 continue
             break  # stop iterations
 

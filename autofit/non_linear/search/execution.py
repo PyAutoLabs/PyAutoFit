@@ -231,9 +231,16 @@ class SearchExecutionMixin:
                 ),
             )
 
+        if self._compiled_objectives is not None:
+            kwargs["compiled_objectives"] = self._compiled_objectives
+
         kwargs.update(overrides)
 
         return Fitness(**kwargs)
+
+    # The compiled likelihoods a ``Fitness`` may reuse. Set per factor search by EP
+    # (``SearchFactorOptimiser``); otherwise ``None``.
+    _compiled_objectives = None
 
     # Whether ``check_completed_fit`` runs. Set per factor search by EP
     # (``SearchFactorOptimiser``); otherwise False. Class-level for the same reason as

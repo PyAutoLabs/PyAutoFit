@@ -13,7 +13,9 @@ from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.checkpoint import (
     EMCEE_FILENAME,
     NativeFileCheckpointer,
+    hdf5_shows_damage,
     load_emcee_backend,
+    probe_emcee_backend,
 )
 from autofit.non_linear.initializer import Initializer
 from autofit.non_linear.search.abstract_search import NonLinearSearch
@@ -58,7 +60,11 @@ class Emcee(NonLinearSearch):
     # emcee's own HDF backend is both the archive and the resume state; it is kept
     # after completion because the samples cannot be rebuilt without it.
     checkpointer = NativeFileCheckpointer(
-        EMCEE_FILENAME, loader=load_emcee_backend, retain_after_completion=True
+        EMCEE_FILENAME,
+        loader=load_emcee_backend,
+        retain_after_completion=True,
+        probe=probe_emcee_backend,
+        shows_damage=hdf5_shows_damage,
     )
     resume_state = checkpointer
 
@@ -112,8 +118,7 @@ class Emcee(NonLinearSearch):
         number_of_cores
             The number of cores sampling is performed using a Python multiprocessing Pool instance: a whole
             number >= 1 (default 1), or `"auto"`, every core this process may use, resolved when the fit starts
-            (1 for a JAX analysis). Emcee stays on one core by default: its pooled path currently returns wrong
-            log likelihoods and leaves worker processes running at exit, so `"auto"` is opt-in until that is fixed.
+            (1 for a JAX analysis). Emcee stays on one core by default, so `"auto"` is opt-in.
         silence
             If True, the default print output of the non-linear search is silenced.
         session
@@ -171,10 +176,14 @@ class Emcee(NonLinearSearch):
         """
         import emcee
 
+        from .backend import ResumableHDFBackend
+
         model = ctx.model
 
         try:
-            backend = emcee.backends.HDFBackend(filename=self.backend_filename)
+            backend = ResumableHDFBackend(
+                filename=self.backend_filename, holds_chain=ctx.resume is not None
+            )
         except TypeError:
             backend = None
 
@@ -194,13 +203,15 @@ class Emcee(NonLinearSearch):
                 np.random.MT19937(ctx.rng.spawn(1)[0])
             )
 
-        try:
+        if search_internal.iteration > 0:
             state = search_internal.get_last_sample()
             samples = self.samples_from(model=model, search_internal=search_internal)
 
             total_iterations = search_internal.iteration
 
-            if samples.converged:
+            if self.auto_correlation_settings.should_stop(
+                samples=samples, total_steps=total_iterations
+            ):
                 iterations_remaining = 0
             else:
                 iterations_remaining = self.nsteps - total_iterations
@@ -209,7 +220,7 @@ class Emcee(NonLinearSearch):
                     "Resuming Emcee non-linear search (previous samples found)."
                 )
 
-        except AttributeError:
+        else:
             state, _ = ctx.start_points(search_internal.nwalkers)
 
             self.logger.info(
@@ -240,16 +251,17 @@ class Emcee(NonLinearSearch):
 
             samples = self.samples_from(model=model, search_internal=search_internal)
 
-            if self.auto_correlation_settings.check_for_convergence:
-                if (
-                    search_internal.iteration
-                    > self.auto_correlation_settings.check_size
-                ):
-                    if samples.converged:
-                        iterations_remaining = 0
+            if self.auto_correlation_settings.should_stop(
+                samples=samples, total_steps=total_iterations
+            ):
+                iterations_remaining = 0
 
             if iterations_remaining > 0:
                 ctx.update(search_internal)
+
+        # The fit shuts the pool down once this returns; a sampler kept on the result then
+        # evaluates serially rather than through a closed pool.
+        search_internal.pool = None
 
         return search_internal
 

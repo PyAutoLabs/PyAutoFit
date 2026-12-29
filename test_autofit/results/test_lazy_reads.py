@@ -5,6 +5,7 @@ extracted to disk.
 """
 import logging
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,8 @@ from autofit.aggregator.aggregator import Aggregator
 from autofit.aggregator.search_output import SearchOutput
 from autofit.aggregator.zip_member import ZipMember
 from autonerves import conf
+
+from test_autofit.results.tree import make_name_undecodable, write_folder, write_zip
 
 CONFIG = Path(__file__).parents[1] / "config"
 
@@ -155,3 +158,14 @@ def test_from_index_extracts_nothing(output, tmp_path, monkeypatch):
     )
     assert len(everything) == 3
     assert len(everything.latest_per()) == 2
+
+
+def test_completed_at_of_a_folder_beside_a_damaged_zip(output):
+    write_zip(output)
+    folder = write_folder(output)
+    make_name_undecodable(f"{folder}.zip")
+
+    mtime = (folder / ".completed").stat().st_mtime
+    expected = datetime.fromtimestamp(mtime, timezone.utc)
+    completed_at = SearchOutput(folder).completed_at
+    assert datetime.fromisoformat(completed_at) == expected.replace(microsecond=0)

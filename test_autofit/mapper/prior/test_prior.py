@@ -311,3 +311,19 @@ def test_log_gaussian_prior_log_prior_from_value():
     assert log_gaussian_prior.log_prior_from_value(value=0.5) == pytest.approx(
         expected, 1.0e-12
     )
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        af.UniformPrior(1.0, 100.0),
+        af.LogUniformPrior(1.0, 100.0),
+        af.GaussianPrior(mean=1.0, sigma=2.0),
+    ],
+)
+def test__float_of_a_prior_is_its_median(prior):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        value = float(prior)
+
+    assert value == pytest.approx(prior.value_for(0.5))

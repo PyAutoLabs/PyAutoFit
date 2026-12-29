@@ -4,12 +4,11 @@ import logging
 import time
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-import psutil
-
 from autonerves import conf
 from autonerves.test_mode import skip_latents
 
 from autofit import exc
+from autofit.non_linear.compile_cache import reuse_for_latents
 from autofit.non_linear.paths.null import NullPaths
 
 if TYPE_CHECKING:
@@ -32,7 +31,15 @@ def log_process_state():
     Each process's open files are logged at DEBUG; the total is logged at INFO when
     ``logging.total_files_open`` is enabled in the config. Called at the start of a
     fit and after every full update, to help diagnose file-handle leaks.
+
+    This is a diagnostic only, so where psutil is not installed (e.g. Pyodide, which has
+    no build of it because a browser has no processes to inspect) nothing is logged.
     """
+    try:
+        import psutil
+    except ImportError:
+        return
+
     total_files = 0
 
     for process in psutil.process_iter(attrs=["pid"]):
@@ -345,10 +352,11 @@ class SearchUpdater:
             )
             latent_samples = samples_save
 
-        latent_samples = analysis.compute_latent_samples(
-            latent_samples,
-            batch_size=fitness.latent_batch_size,
-        )
+        with reuse_for_latents(getattr(fitness, "_compiled_objectives", None)):
+            latent_samples = analysis.compute_latent_samples(
+                latent_samples,
+                batch_size=fitness.latent_batch_size,
+            )
 
         if latent_samples:
             if not conf.instance["output"]["latent_draw_via_pdf"]:

@@ -168,12 +168,15 @@ class Factor(AbstractFactor):
             if arg_names and arg_names[0] == "self":
                 arg_names = arg_names[1:]
 
-        # Make sure arg_names matches length of args
+        # Make sure arg_names matches length of args. The set makes this linear in
+        # the number of variables.
+        used_names = set(arg_names)
         for v in args[len(arg_names) :]:
             arg_name = v.name
             # Make sure arg_name is unique
-            while arg_name in arg_names:
+            while arg_name in used_names:
                 arg_name += "_"
+            used_names.add(arg_name)
             arg_names.append(arg_name)
 
         kwargs = dict(zip(arg_names, args))
@@ -208,6 +211,8 @@ class Factor(AbstractFactor):
             if k == "_cache":
                 v = {}
             setattr(result, k, deepcopy(v, memodict))
+        # The copy may wrap another function, and may have been hashed half built.
+        result._clear_cached()
         return result
 
     @property

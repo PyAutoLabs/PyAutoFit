@@ -1,5 +1,9 @@
 import importlib.util
 import json
+import multiprocessing
+import os
+import time
+from functools import partial
 
 import numpy as np
 import pytest
@@ -498,6 +502,67 @@ def test__likelihood_pool_raises_when_worker_dies(monkeypatch):
     finally:
         pool.terminate()
         pool.join()
+
+
+class _TwoArguments(Exception):
+    """
+    An exception that pickles but cannot be unpickled, as only its message is passed back to it.
+    """
+
+    def __init__(self, a, b):
+        super().__init__(f"{a} {b}")
+
+
+class _RaisesInWorkers(af.ex.Analysis):
+    def __init__(self, exception, arguments):
+        super().__init__(data=np.ones(20), noise_map=np.full(20, 0.1), use_jax=False)
+        self.exception = exception
+        self.arguments = arguments
+        self.main_pid = os.getpid()
+
+    def log_likelihood_function(self, instance, xp=np):
+        if os.getpid() != self.main_pid:
+            raise self.exception(*self.arguments)
+        return super().log_likelihood_function(instance)
+
+
+def _error_of_a_fit(exception, arguments):
+    """The type and text of the error of a two-core fit, and the workers it leaves."""
+    start = time.monotonic()
+    try:
+        af.Nautilus(name="raises_in_workers", n_live=50, number_of_cores=2).fit(
+            model=af.Model(af.ex.Gaussian),
+            analysis=_RaisesInWorkers(exception, arguments),
+        )
+    except Exception as error:
+        return (
+            type(error).__name__,
+            str(error),
+            len(multiprocessing.active_children()),
+            time.monotonic() - start,
+        )
+
+
+@requires_nautilus
+@pytest.mark.parametrize(
+    "exception, arguments, name, message",
+    [
+        (_TwoArguments, (1, 2), "JobError", "could not be unpickled"),
+        # `AsyncResult.get` raises the same type if a result is not ready yet.
+        (multiprocessing.TimeoutError, ("by a job",), "TimeoutError", "by a job"),
+    ],
+)
+def test__fit_raises_the_error_of_a_worker(
+    fresh_interpreter, exception, arguments, name, message
+):
+    error_name, text, workers, seconds = fresh_interpreter(
+        partial(_error_of_a_fit, exception, arguments), timeout=60
+    )
+
+    assert error_name == name
+    assert message in text
+    assert workers == 0
+    assert seconds < 30
 
 
 @requires_nautilus

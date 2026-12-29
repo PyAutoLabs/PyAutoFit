@@ -1,7 +1,18 @@
+import inspect
 from abc import ABC, abstractmethod
 from typing import List, Iterator
 
+from autofit.mapper.prior.abstract import Prior
+from autofit.mapper.prior_model.abstract import AbstractPriorModel
+
 from .search_output import SearchOutput
+
+
+class NoValue(Exception):
+    """
+    A search has no value for a path, e.g. because its model does not have that
+    component. No comparison with it is true.
+    """
 
 
 class AttributePredicate:
@@ -29,13 +40,49 @@ class AttributePredicate:
         """
         Recurse the search output by iterating the attributes in the path
         and getting a value for each attribute.
+
+        A path in the model, e.g. (model, gaussian, sigma), gives the value in the
+        maximum log likelihood instance, as it does when querying a database.
         """
-        value = search_output
-        for attribute in self.path:
+        if self.is_in_model:
+            return self._value_in_model(search_output)
+        return self._follow(search_output, self.path)
+
+    @property
+    def is_in_model(self) -> bool:
+        return len(self.path) > 1 and self.path[0] == "model"
+
+    @staticmethod
+    def _follow(value, path):
+        for attribute in path:
             value = getattr(
                 value,
                 attribute
             )
+        return value
+
+    def _value_in_model(self, search_output: SearchOutput):
+        """
+        The value in the maximum log likelihood instance or, for an attribute that only
+        the model has (e.g. `prior_count`), the value in the model.
+
+        Raises
+        ------
+        NoValue
+            If neither has the attribute, or if the search has no result yet and the
+            model only has a prior.
+        """
+        path = self.path[1:]
+        try:
+            return self._follow(search_output.max_log_likelihood_instance, path)
+        except AttributeError:
+            pass
+        try:
+            value = self._follow(search_output.model, path)
+        except AttributeError as e:
+            raise NoValue(".".join(self.path)) from e
+        if isinstance(value, (Prior, AbstractPriorModel)):
+            raise NoValue(".".join(self.path))
         return value
 
     def __eq__(self, value):
@@ -241,8 +288,6 @@ class ComparisonPredicate(AbstractPredicate, ABC):
             )
         return self._value
 
-
-class GreaterThanPredicate(ComparisonPredicate):
     def __call__(
             self,
             search_output: SearchOutput
@@ -255,85 +300,61 @@ class GreaterThanPredicate(ComparisonPredicate):
 
         Returns
         -------
-        True iff the value of the attribute of the search is greater than
-        the value associated with this predicate
+        True iff the comparison holds between the value of the attribute of the
+        search and the value associated with this predicate
+        """
+        try:
+            attribute = self.attribute_predicate.value_for_search_output(
+                search_output
+            )
+            value = self.value(search_output)
+        except NoValue:
+            return False
+        try:
+            return self.compare(attribute, value)
+        except TypeError:
+            # The same path can be a number in one model and a component in another.
+            if self.attribute_predicate.is_in_model:
+                return False
+            raise
+
+    @abstractmethod
+    def compare(self, attribute, value) -> bool:
+        """
+        Does the comparison hold between an attribute of a search and a value?
         """
 
-        return self.attribute_predicate.value_for_search_output(
-            search_output
-        ) > self.value(
-            search_output
-        )
+
+class GreaterThanPredicate(ComparisonPredicate):
+    def compare(self, attribute, value) -> bool:
+        return attribute > value
 
 
 class LessThanPredicate(ComparisonPredicate):
-    def __call__(
-            self,
-            search_output: SearchOutput
-    ) -> bool:
-        """
-        Parameters
-        ----------
-        search_output
-            An object representing the output of a given search.
-
-        Returns
-        -------
-        True iff the value of the attribute of the search is less than
-        the value associated with this predicate
-        """
-        return self.attribute_predicate.value_for_search_output(
-            search_output
-        ) < self.value(
-            search_output
-        )
+    def compare(self, attribute, value) -> bool:
+        return attribute < value
 
 
 class ContainsPredicate(ComparisonPredicate):
-    def __call__(
-            self,
-            search_output: SearchOutput
-    ) -> bool:
-        """
-        Parameters
-        ----------
-        search_output
-            An object representing the output of a given search.
-
-        Returns
-        -------
-        True iff the value of the attribute of the search contains
-        the value associated with this predicate
-        """
-        return self.value(
-            search_output
-        ) in self.attribute_predicate.value_for_search_output(
-            search_output
-        )
+    def compare(self, attribute, value) -> bool:
+        return value in attribute
 
 
 class EqualityPredicate(ComparisonPredicate):
-    def __call__(self, search_output):
-        """
-        Parameters
-        ----------
-        search_output
-            An object representing the output of a given search.
-
-        Returns
-        -------
-        True iff the value of the attribute of the search is equal to
-        the value associated with this predicate
-        """
+    def value(self, search_output):
         try:
-            value = self.value(
-                search_output
-            )
-        except AttributeError:
-            value = self.value
-        return self.attribute_predicate.value_for_search_output(
-            search_output
-        ) == value
+            return super().value(search_output)
+        except AttributeError as e:
+            raise NoValue from e
+
+    def compare(self, attribute, value) -> bool:
+        """
+        An attribute is equal to a class if it is an instance of exactly that class, so
+        that `aggregator.model.gaussian == Gaussian` finds the fits of a `Gaussian`.
+        """
+        if inspect.isclass(value) and type(attribute) is value:
+            return True
+        return attribute == value
 
 
 class NotPredicate(AbstractPredicate):

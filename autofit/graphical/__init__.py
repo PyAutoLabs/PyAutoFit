@@ -10,11 +10,18 @@ from .expectation_propagation.optimiser import (
     DynamicUpdater,
     EPOptimiser,
     FactorUpdater,
+    ScheduledUpdater,
     SimplerUpdater,
 )
 from .expectation_propagation import StochasticEPOptimiser
 from .factor_graphs import FactorGraph
 from .factor_graphs.factor import Factor
+from .factors import (
+    BinomialFactor,
+    LinearGaussianFactor,
+    PoissonCountFactor,
+    TruncatedNormalFactor,
+)
 from .laplace import LaplaceOptimiser, OptimisationState
 from .mean_field import FactorApproximation, MeanField
 from .utils import Status

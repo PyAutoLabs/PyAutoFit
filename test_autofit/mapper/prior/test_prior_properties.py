@@ -29,7 +29,6 @@ from scipy.integrate import quad
 
 import autofit as af
 from autofit.messages.beta import BetaMessage
-from autofit.messages.composed_transform import TransformedMessage
 from autofit.messages.gamma import GammaMessage
 from autofit.messages.normal import NormalMessage
 from autofit.messages.truncated_normal import TruncatedNormalMessage
@@ -84,21 +83,6 @@ def support_window(prior, tail=1e-11):
     return float(lo), float(hi)
 
 
-def physical_log_density(prior, x):
-    """
-    log p(x) in physical coordinates via the wrapped message.
-
-    For a ``TransformedMessage`` the generic ``logpdf`` path omits the
-    transform Jacobian (#1498), so the physical density lives on ``factor``;
-    a direct message's ``logpdf`` is already the physical density. Once #1498
-    is resolved this helper can collapse to ``message.logpdf``.
-    """
-    message = prior.message
-    if isinstance(message, TransformedMessage):
-        return float(message.factor(np.asarray(x)))
-    return float(message.logpdf(np.asarray(x)))
-
-
 # === P1: value_for is the inverse CDF ===
 
 
@@ -132,19 +116,103 @@ def test__normalised_log_prior_integrates_to_one(prior):
 
 @pytest.mark.filterwarnings("ignore")
 @pytest.mark.parametrize("prior", all_priors(), ids=prior_id)
-def test__message_physical_density_integrates_to_one(prior):
+def test__logpdf_and_pdf_integrate_to_one(prior):
     """
-    The message's physical-density path must agree that the prior is a
-    normalised distribution — the general form of the #1331-04 regression
-    (TruncatedNormalMessage pdf integrated to 2.27 through the generic path).
+    ``Prior.logpdf`` and ``Prior.pdf`` are the normalised density of the physical
+    variable — the general form of the #1331-04 regression (TruncatedNormalMessage
+    pdf integrated to 2.27 through the generic path) and of #1498 (the transform
+    Jacobian was missing for uniform, log uniform and log gaussian priors).
     """
     lo, hi = support_window(prior)
+    # Break the range at quantiles so that ``quad`` resolves the wide log supports.
+    points = [prior.value_for(unit) for unit in (0.001, 0.05, 0.3, 0.7, 0.95, 0.999)]
+    edges = [lo, *points, hi]
 
-    def pdf(x):
-        return float(np.exp(physical_log_density(prior, float(x))))
+    for pdf in (lambda x: np.exp(prior.logpdf(x)), prior.pdf):
+        integral = sum(
+            quad(pdf, a, b, epsabs=1e-10, epsrel=1e-10, limit=200)[0]
+            for a, b in zip(edges, edges[1:])
+        )
+        assert integral == pytest.approx(1.0, abs=1e-6)
 
-    integral, err = quad(pdf, lo, hi, limit=200)
-    assert integral == pytest.approx(1.0, abs=max(err, 1e-3))
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("prior", all_priors(), ids=prior_id)
+def test__logpdf_of_replaced_message_integrates_to_one(prior):
+    """
+    Expectation propagation replaces a prior's message: ``logpdf`` must then be the
+    normalised density of that message, not of the constructor arguments.
+    """
+    prior = prior.with_message(prior.message**2)
+    edges = [prior.value_for(unit) for unit in (1e-9, 0.05, 0.5, 0.95, 1.0 - 1e-9)]
+
+    integral = sum(
+        quad(lambda x: np.exp(prior.logpdf(x)), a, b, epsabs=1e-10, limit=200)[0]
+        for a, b in zip(edges, edges[1:])
+    )
+    assert integral == pytest.approx(1.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("prior", all_priors(), ids=prior_id)
+def test__logpdf_array_matches_scalar(prior):
+    xs = np.array([prior.value_for(unit) for unit in (0.1, 0.5, 0.9)])
+    expected = [prior.logpdf(float(x)) for x in xs]
+
+    assert prior.logpdf(xs) == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    assert prior.pdf(xs) == pytest.approx(np.exp(expected), rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    "prior, at_lower, at_upper",
+    [
+        (af.UniformPrior(0.0, 2.0), np.log(0.5), np.log(0.5)),
+        # The limits are large enough that a fixed 1e-14 nudge is rounded away.
+        (af.UniformPrior(1000.0, 1002.0), np.log(0.5), np.log(0.5)),
+        (
+            af.LogUniformPrior(0.01, 100.0),
+            -np.log(0.01 * np.log(1e4)),
+            -np.log(100.0 * np.log(1e4)),
+        ),
+        (af.LogGaussianPrior(0.0, 1.0), -np.inf, None),
+    ],
+    ids=["uniform", "uniform_large_limits", "log_uniform", "log_gaussian"],
+)
+def test__logpdf_at_and_beyond_the_limits(prior, at_lower, at_upper):
+    lower, upper = prior.limits
+
+    assert prior.logpdf(lower) == pytest.approx(at_lower)
+    assert prior.logpdf(lower - 1.0) == -np.inf
+    assert prior.pdf(lower - 1.0) == 0.0
+    if at_upper is not None:
+        assert prior.logpdf(upper) == pytest.approx(at_upper)
+        assert prior.logpdf(upper + 1.0) == -np.inf
+
+    xs = np.array([lower - 1.0, lower])
+    assert prior.logpdf(xs) == pytest.approx([-np.inf, at_lower])
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        af.UniformPrior(0.0, 2.0),
+        af.LogUniformPrior(0.01, 100.0),
+        af.LogGaussianPrior(1.0, 0.5),
+    ],
+    ids=prior_id,
+)
+def test__message_logpdf_keeps_the_base_space_convention(prior):
+    """
+    The expectation propagation internals evaluate ``message.logpdf``, a density of
+    the base variable. Changing that convention is a separate decision (#1500), so
+    the fix to ``Prior.logpdf`` must not leak into it.
+    """
+    message = prior.message
+    x = np.asarray(prior.value_for(0.3))
+    base, log_det = message._transform_det(x)
+
+    assert message.logpdf(x) == message.base_message.logpdf(base)
+    assert prior.logpdf(x) == pytest.approx(message.logpdf(x) + log_det)
+    assert prior.logpdf(x) == pytest.approx(prior.factor(x))
 
 
 @pytest.mark.filterwarnings("ignore")
@@ -200,7 +268,7 @@ def test__log_prior_gradient_matches_density_gradient(prior, unit):
         prior.log_prior_from_value(x + eps) - prior.log_prior_from_value(x - eps)
     ) / (2 * eps)
     grad_density = (
-        physical_log_density(prior, x + eps) - physical_log_density(prior, x - eps)
+        prior.logpdf(x + eps) - prior.logpdf(x - eps)
     ) / (2 * eps)
 
     assert np.isclose(grad_log_prior, grad_density, rtol=1e-2, atol=1e-3)

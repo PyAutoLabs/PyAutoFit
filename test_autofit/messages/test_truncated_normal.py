@@ -313,12 +313,12 @@ _NDTR_GRID = [
 
 def test__ndtr_swap_bit_identical():
     """
-    The truncated-normal KL and gradient use `scipy.special.ndtr` (via
+    The truncated-normal gradient uses `scipy.special.ndtr` (via
     `_erf_helpers._norm_cdf`) instead of `scipy.stats.norm.cdf` (#1642): the same
     Cephes routine without the `rv_continuous` wrapper. The swap must be bit
-    identical, including infinite truncation limits, for `kl` and
-    `_normal_gradient_hessian_from`, each checked against a reference evaluated with
-    `scipy.stats.norm.cdf` directly.
+    identical, including infinite truncation limits, for `_normal_gradient_hessian_from`,
+    checked against a reference evaluated with `scipy.stats.norm.cdf` directly. `kl`
+    agrees with one to rounding.
     """
     from scipy.stats import truncnorm
     from autofit.mapper.prior._erf_helpers import _norm_cdf
@@ -371,4 +371,6 @@ def test__ndtr_swap_bit_identical():
             + 0.5 * (e_zq2 - e_zp2)
         )
         kl = message.kl(other)
-        assert kl == expected_kl or (np.isnan(kl) and np.isnan(expected_kl))
+        # `kl` avoids the difference of the CDFs, which loses all accuracy in a tail
+        if Z > 1e-6:
+            assert kl == pytest.approx(expected_kl, rel=1e-8)

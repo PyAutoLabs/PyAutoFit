@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from copy import copy
 from itertools import count, chain
 from typing import (
     List,
@@ -36,6 +37,7 @@ from autofit.mapper.variable import (
 if TYPE_CHECKING:
     from autofit.graphical.mean_field import MeanField
     from autofit.graphical.expectation_propagation import EPMeanField
+    from autofit.messages.interface import MessageInterface
 
 Value = Dict[Variable, np.ndarray]
 
@@ -118,9 +120,7 @@ class AbstractNode(ABC):
 
     @kwargs.setter
     def kwargs(self, kwargs):
-        del self.variables
-        del self.name_variable_dict
-        del self.variable_name_dict
+        self._clear_cached("variables", "name_variable_dict", "variable_name_dict")
         self._kwargs = kwargs
 
     @property
@@ -141,8 +141,15 @@ class AbstractNode(ABC):
 
     @factor_out.setter
     def factor_out(self, factor_out):
-        del self.deterministic_variables
+        self._clear_cached("deterministic_variables")
         self._factor_out = factor_out
+
+    def _clear_cached(self, *names: str):
+        """
+        Forget the named cached properties, where they were computed, and the hash.
+        """
+        for name in (*names, "_hash"):
+            self.__dict__.pop(name, None)
 
     @property
     def n_args(self) -> int:
@@ -257,7 +264,32 @@ class AbstractNode(ABC):
         )
 
     def __hash__(self):
-        return hash(self._unique_representation)
+        """
+        The hash of ``_unique_representation``, computed once: it is linear in the
+        number of variables and every factor-keyed dictionary asks for it. The
+        ``kwargs`` and ``factor_out`` setters and ``_set_factor`` forget it. Changing
+        what it is made of in any other way leaves it out of date.
+        """
+        # `__dict__`, as some factors forward unknown attributes in `__getattr__`.
+        cached = self.__dict__.get("_hash")
+        if cached is None:
+            cached = self.__dict__["_hash"] = hash(self._unique_representation)
+        return cached
+
+    def __getstate__(self):
+        """
+        The state to pickle or copy, without the cached hash: string hashes (the
+        argument names) differ between processes, and a deep copy may wrap another
+        function.
+
+        The cache of evaluations is emptied. After an EP run with a `LaplaceOptimiser` it
+        holds gradients that cannot be pickled, which a later search of the whole graph
+        does when it saves its state.
+        """
+        state = {k: v for k, v in self.__dict__.items() if k != "_hash"}
+        if "_cache" in state:
+            state["_cache"] = {}
+        return state
 
     def __eq__(self, other) -> bool:
         if isinstance(other, type(self)):
@@ -330,6 +362,22 @@ class AbstractNode(ABC):
         return FlattenedNode(self, param_shapes)
 
 
+def _split_log_norm(message) -> Tuple["MessageInterface", float]:
+    """
+    A message with a `log_norm` of zero, and the total `log_norm` it had.
+    """
+    # A `TransformedMessage` has no `log_norm` of its own.
+    base = getattr(message, "base_message", message)
+    log_norm = np.sum(base.log_norm)
+    if log_norm == 0.0:
+        return message, 0.0
+    base = copy(base)
+    base.log_norm = 0.0
+    if hasattr(message, "base_message"):
+        base = message.with_base(base)
+    return base, log_norm
+
+
 class AbstractFactor(AbstractNode, ABC):
     def __lt__(self, other):
         return self.name < other.name
@@ -371,6 +419,7 @@ class AbstractFactor(AbstractNode, ABC):
         return len(self._deterministic_variables)
 
     def _set_factor(self, factor):
+        self._clear_cached()
         self._factor = factor
         self._has_exact_projection = getattr(factor, "has_exact_projection", None)
         self._calc_exact_projection = getattr(factor, "calc_exact_projection", None)
@@ -388,15 +437,30 @@ class AbstractFactor(AbstractNode, ABC):
         return False
 
     def calc_exact_projection(self, mean_field) -> "MeanField":
+        """
+        The tilted distribution (factor times cavity) projected in closed form by
+        the wrapped function's `calc_exact_projection`.
+
+        The function is given the cavity messages in the order of its arguments and
+        returns a message for each. The log of the tilted distribution's integral is
+        the sum of the `log_norm` of the messages it returns; it is moved onto the
+        `log_norm` of the mean field, where EP reads a factor's evidence.
+        """
         if self._calc_exact_projection:
             from autofit.graphical.mean_field import MeanField
 
-            projection = self._calc_exact_projection(*self.resolve_args_and_out(mean_field))
-            return MeanField(
-                nested_filter(
-                    is_variable, self.args + (self.factor_out,), projection
-                )
-            )
+            # A cavity message can carry a `log_norm` left by an earlier update, which
+            # a projection built from it would pass on.
+            cavity = {v: _split_log_norm(m)[0] for v, m in mean_field.items()}
+            projection = self._calc_exact_projection(*self.resolve_args_and_out(cavity))
+            messages = {}
+            log_norm = 0.0
+            for v, message in nested_filter(
+                is_variable, self.args + (self.factor_out,), projection
+            ):
+                messages[v], message_log_norm = _split_log_norm(message)
+                log_norm += message_log_norm
+            return MeanField(messages, log_norm=log_norm)
         else:
             raise NotImplementedError
 
@@ -440,8 +504,9 @@ class AbstractFactor(AbstractNode, ABC):
         A string containing the name of this factor with the names and
         values of each associated variable in the mean field.
         """
+        mean_field = model_approx.mean_field
         string = "\n".join(
-            f"{variable} = {model_approx.mean_field[variable].mean}"
+            f"{variable} = {mean_field[variable].mean}"
             for variable in self.variables
         )
         return f"{self.name}\n\n{string}"

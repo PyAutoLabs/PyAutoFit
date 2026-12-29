@@ -5,18 +5,26 @@ Commands
 --------
 validate <campaign.yaml>
     Check the campaign file against its site; print every problem.
-submit <campaign.yaml> [--stage S ...] [--indices SPEC] [--proposal FILE] [--dry-run]
+submit <campaign.yaml> [--stage S ...] [--indices SPEC] [--proposal FILE] [--no-dependency]
+       [--dry-run]
     Submit the stages (default: all) over the manifest (or ``--indices``, a Slurm
     array spec of campaign indices), chunk by chunk. Every array is linted against
     the GPU-partition rule first. ``--proposal`` submits an approved resubmit proposal
-    (its stage, indices and resources). ``--dry-run`` prints the batch scripts and
-    submits nothing.
+    (its stage, indices and resources). ``--no-dependency`` is described under
+    ``resubmit``. ``--dry-run`` prints the batch scripts and submits nothing.
 status <campaign.yaml>
     Collect the campaign (one accounting query, one capacity snapshot, the status
     records), write the digest files and print ``digest.md``.
 resubmit <campaign.yaml> --stage S --class C
     Write ``resubmit_<S>_<C>.json``, a proposal sized from the failed tasks' own
-    measurements (from the last ``status``), and print it. Nothing is submitted.
+    measurements (from the last ``status``), and print it. Nothing is submitted: a
+    human approves every resubmit and runs ``submit --proposal FILE``. That submit waits
+    on the upstream stage's array, as any other does. When that array has finished, been
+    cancelled or left Slurm's memory, the wait may never end: add ``--no-dependency`` to
+    submit the proposal (or ``--stage S --indices SPEC``) without it. It is refused,
+    naming the stage, unless every output of the whole upstream stage, not only of the
+    tasks being resubmitted, passes that stage's ``success`` check; an upstream stage
+    with no ``success`` check is refused too.
 retro --sacct DUMP [--workdir-prefix DIR ...] [--name-regex RE] [--stage-regex RE]
       [--other-stage NAME] [--status-root DIR] [--stage-status-root STAGE=DIR ...]
       [--site NAME] [--name NAME] [--output DIR]
@@ -88,6 +96,7 @@ def _submit(arguments) -> int:
             indices=indices,
             resources=resources,
             dry_run=arguments.dry_run,
+            no_dependency=arguments.no_dependency,
         )
     except (CampaignException, PartitionLintError) as exception:
         print(f"refused: {exception}", file=sys.stderr)
@@ -389,6 +398,11 @@ def main(argv=None) -> int:
     submit.add_argument("--stage", action="append", help="Stage to submit (repeatable).")
     submit.add_argument("--indices", help="Campaign indices, as a Slurm array spec.")
     submit.add_argument("--proposal", help="Submit an approved resubmit proposal.")
+    submit.add_argument(
+        "--no-dependency",
+        action="store_true",
+        help="Do not wait on the upstream arrays (refused unless every upstream output is present).",
+    )
     submit.add_argument("--dry-run", action="store_true", help="Print, do not submit.")
     submit.set_defaults(handler=_submit)
 

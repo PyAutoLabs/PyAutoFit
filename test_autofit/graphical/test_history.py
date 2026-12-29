@@ -51,6 +51,20 @@ def test_factor_history(good_history, result):
     assert good_history.latest_result is result
 
 
+def test_latest_result_is_last_success(factor_history):
+    first, last = af.mock.MockResult(None), af.mock.MockResult(None)
+
+    # noinspection PyTypeChecker
+    for status in (
+        g.Status(result=first),
+        g.Status(result=last),
+        g.Status(success=False),
+    ):
+        factor_history(None, status)
+
+    assert factor_history.latest_result is last
+
+
 def test_bad_history(factor_history):
     # noinspection PyTypeChecker
     factor_history(None, g.Status(success=False))

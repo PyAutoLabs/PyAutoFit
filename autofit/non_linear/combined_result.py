@@ -39,6 +39,15 @@ class CombinedResult(Result):
         )
         self.child_results = results
 
+    @property
+    def cache_files(self):
+        """
+        The first child's cache files: attributes this result does not define are read
+        from the first child (``__getattr__``), so what is cached from this result is the
+        first child's.
+        """
+        return self.child_results[0].cache_files
+
     def __getattr__(self, item: str):
         """
         Get an attribute of the first `Result` object in the list of `Result` objects.

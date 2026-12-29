@@ -101,8 +101,9 @@ class EPResult:
                 for factor in self.declarative_factor.model_factors
             }
         )
+        mean_field = self.updated_ep_mean_field.mean_field
         arguments = {
-            prior: prior.with_message(self.updated_ep_mean_field.mean_field[prior])
+            prior: prior.with_message(mean_field[prior])
             for prior in collection.priors
         }
 
@@ -147,4 +148,8 @@ class EPResult:
                 for child_factor in factor.factors
             ]
             return HierarchicalResult(results)
+        for model_factor in self.declarative_factor.model_factors:
+            # A factor with a closed form update is in the graph as an `ExactModelFactor`.
+            if getattr(model_factor, "exact_factor", None) is factor:
+                factor = model_factor
         return self.ep_history[factor].latest_result

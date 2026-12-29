@@ -2,6 +2,7 @@ import csv
 import json
 import logging
 import pickle
+import sys
 import tempfile
 import weakref
 import zipfile
@@ -33,6 +34,7 @@ from autofit.non_linear.samples.sample import samples_from_iterator
 from autonerves.dictable import from_dict
 from autofit.non_linear.samples.summary import SamplesSummary
 from autofit.non_linear.samples.util import simple_model_for_kwargs
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 from . import fit_interface
 
 # noinspection PyProtectedMember
@@ -146,6 +148,15 @@ def plain(document):
     return {k: plain(v) for k, v in document.items()}
 
 
+def _analysis_folder_key(directory: Path) -> Tuple[int, str]:
+    """
+    Sorts the folders of the analyses of a graph (``analysis_<i>``) by number. A folder
+    with another name is put after them.
+    """
+    number = directory.name.rpartition("_")[2]
+    return (int(number) if number.isdecimal() else sys.maxsize), directory.name
+
+
 class AbstractSearchOutput(ABC):
     def __init__(
         self,
@@ -197,7 +208,7 @@ class AbstractSearchOutput(ABC):
         try:
             with zipfile.ZipFile(zip_path) as f:
                 return datetime(*f.getinfo(".completed").date_time).isoformat()
-        except (OSError, KeyError, zipfile.BadZipFile):
+        except (OSError, KeyError, *DAMAGED_ZIP_ERRORS):
             pass
         if isinstance(self.directory, ZipMember):
             return None
@@ -526,6 +537,20 @@ class SearchOutput(AbstractSearchOutput, fit_interface.Fit):
             return self.samples_summary.instance
 
     @cached_property
+    def max_log_likelihood_instance(self):
+        """
+        The instance of the maximum log likelihood sample, read from the small samples
+        summary where there is one, so that a query over many searches does not load
+        every sample of each. None if the search has no samples.
+        """
+        for load in (lambda: self.samples_summary.instance, lambda: self.instance):
+            try:
+                return load()
+            except AttributeError:
+                continue
+        return None
+
+    @cached_property
     def id(self) -> str:
         """
         The unique identifier of the search.
@@ -634,9 +659,18 @@ class SearchOutput(AbstractSearchOutput, fit_interface.Fit):
     @property
     def children(self):
         """
-        A list of child analyses loaded from the analyses directory
+        A list of child analyses loaded from the analyses directory, in the order of the
+        factors of the graph.
+
+        The file system lists the folders (``analysis_<i>``) in any order. They are sorted
+        by number, as sorted by name ``analysis_10`` is before ``analysis_2``.
         """
-        return list(map(SearchOutput, self.directory.glob("analyses/*")))
+        return [
+            SearchOutput(directory)
+            for directory in sorted(
+                self.directory.glob("analyses/*"), key=_analysis_folder_key
+            )
+        ]
 
     @property
     def model_results(self) -> str:

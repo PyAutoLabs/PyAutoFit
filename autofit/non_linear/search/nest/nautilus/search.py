@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import inspect
 import math
-import multiprocessing
 import numpy as np
 import logging
 import os
@@ -23,11 +22,17 @@ from autofit.mapper.prior.vectorized import PriorVectorized
 from autofit.non_linear.checkpoint import (
     DillCheckpointer,
     NativeFileCheckpointer,
+    hdf5_shows_damage,
     probe_hdf5,
     quarantine_search_internal,
-    resume_state_usable,
 )
 from autofit.non_linear.parallel import fork_context
+from autofit.non_linear.parallel.watched import (
+    WatchedPool,
+    is_result_lost,
+    lost_result_error,
+)
+from autofit.non_linear.status.signals import exit_held
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import WEIGHTED
 from autofit.non_linear.samples.nest import SamplesNest
@@ -165,11 +170,11 @@ def _initialize_worker(likelihood):
     Set up a forked worker: the default SIGTERM action, then nautilus's own
     initializer, which stores the likelihood in a global.
 
-    `Pool.terminate` stops the workers with SIGTERM. A fit handles SIGTERM in Python
-    (`autofit.non_linear.status.signals`) and a forked worker inherits that handler,
-    which only runs between bytecodes: a signal that lands just before the worker
-    blocks waiting for its next task is not acted on, and the parent then joins that
-    worker forever instead of raising the error that stopped the fit.
+    `Pool.terminate` stops the workers with SIGTERM. A handler written in Python only
+    runs between bytecodes, so a signal that lands just before a worker blocks waiting
+    for its next task is not acted on. A forked worker already drops the handlers of the
+    fit (`autofit.non_linear.status.signals`), but gets back any that the user's script
+    had set, which this replaces too.
     """
     from nautilus.pool import initialize_worker
 
@@ -244,14 +249,19 @@ class _LikelihoodWorkerPool:
         """
         result = self._pool.map_async(func, iterable)
 
-        while True:
-            try:
-                return result.get(timeout=LIKELIHOOD_POOL_POLL_INTERVAL)
-            except multiprocessing.TimeoutError:
-                # Not done yet — which is the normal case for a long chunk of
-                # work, and also exactly what a hang looks like. Only the worker
-                # check can tell them apart.
+        # `get` with a timeout is not used to wait: it raises a `TimeoutError` if the
+        # result is not ready, but also if the likelihood raised one.
+        while not result.ready():
+            result.wait(LIKELIHOOD_POOL_POLL_INTERVAL)
+            if not result.ready():
+                # The normal case for a long chunk of work, and also exactly what a
+                # hang looks like. Only these checks can tell them apart.
                 self._check_workers_alive()
+                if is_result_lost(self._pool, result):
+                    self._pool.terminate()
+                    raise lost_result_error()
+
+        return result.get()
 
     def _check_workers_alive(self):
         """
@@ -484,7 +494,10 @@ class Nautilus(NonLinearSearch):
     # once the fit completes.
     checkpointer = DillCheckpointer(strip_attributes=("pool_l", "pool_s"))
     resume_state = NativeFileCheckpointer(
-        NAUTILUS_FILENAME, loader=_resumed_by_nautilus, probe=probe_hdf5
+        NAUTILUS_FILENAME,
+        loader=_resumed_by_nautilus,
+        probe=probe_hdf5,
+        shows_damage=hdf5_shows_damage,
     )
 
     __identifier_fields__ = (
@@ -737,12 +750,14 @@ class Nautilus(NonLinearSearch):
         # directly.
         self.check_model(model=ctx.model)
 
-        # A checkpoint that cannot be opened (e.g. truncated by a killed job) is
-        # moved aside with its search_internal folder and the search starts fresh.
-        if ctx.paths.supports_checkpointing and self.checkpoint_file is not None:
-            checkpoint_exists = resume_state_usable(ctx.paths, self.resume_state)
-        else:
-            checkpoint_exists = False
+        # `ctx.resume` is `None` when the checkpoint cannot be opened (e.g. truncated by a
+        # killed job): it was moved aside with its search_internal folder and the search
+        # starts fresh.
+        checkpoint_exists = (
+            ctx.paths.supports_checkpointing
+            and self.checkpoint_file is not None
+            and ctx.resume is not None
+        )
 
         if checkpoint_exists:
             self.logger.info(
@@ -933,13 +948,20 @@ class Nautilus(NonLinearSearch):
             if prepare_for_fork is not None:
                 prepare_for_fork()
 
-            pool_context = _LikelihoodWorkerPool(
-                fork_context().Pool(
-                    pools.number_of_cores,
-                    initializer=_initialize_worker,
-                    initargs=(fitness.call_wrap,),
+            with exit_held():
+                # A plain pool blocks forever as it is stopped if a killed worker
+                # held one of its locks, e.g. after SIGTERM to the process group.
+                worker_pool = WatchedPool(
+                    fork_context().Pool(
+                        pools.number_of_cores,
+                        initializer=_initialize_worker,
+                        initargs=(fitness.call_wrap,),
+                    )
                 )
-            )
+                # Stopped with the fit's other pools if the exit comes before the
+                # `with` below, which stops it otherwise.
+                pools.add(worker_pool)
+            pool_context = _LikelihoodWorkerPool(worker_pool)
 
         with pool_context as pool, _large_attribute_hdf5():
             search_internal = self.sampler_cls(

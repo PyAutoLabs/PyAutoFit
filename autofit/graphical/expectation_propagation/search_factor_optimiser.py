@@ -9,7 +9,11 @@ The expectation-propagation adapter of a non-linear search.
 import logging
 from typing import Tuple
 
+import numpy as np
+
 from autonerves import conf
+
+from autofit import exc
 
 from autofit.graphical.mean_field import FactorApproximation, MeanField, Status
 from autofit.graphical.expectation_propagation.factor_optimiser import (
@@ -17,6 +21,48 @@ from autofit.graphical.expectation_propagation.factor_optimiser import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+#: A search is refused if none of this many draws from the cavity meets the assertions of
+#: the model. Eight parameters in a given order are met by one in 40,000.
+N_ASSERTION_DRAWS = 1_000_000
+ASSERTION_BATCH = 20_000
+
+
+def check_assertions_can_be_met(model):
+    """
+    Raise an ``InitializerException`` if no point drawn from the priors of ``model``
+    meets its assertions.
+
+    The priors are the cavity, which the other factors can move to where the assertions
+    do not hold. A search would then draw its first points for ever.
+    """
+    assertions = model._assertions
+    if not assertions or conf.instance["general"]["test"]["exception_override"]:
+        return
+
+    rng = np.random.default_rng(0)
+    priors = model.priors_ordered_by_id
+    for _ in range(N_ASSERTION_DRAWS // ASSERTION_BATCH):
+        try:
+            # `Prior.value_for` takes only a scalar for some priors
+            arguments = {
+                prior: np.asarray(prior.message.value_for(rng.uniform(size=ASSERTION_BATCH)))
+                for prior in priors
+            }
+            is_met = np.any(
+                model.assertions_satisfied_for_arguments(arguments, assertions=assertions)
+            )
+        except Exception as e:
+            # An assertion that only takes scalars is left to the search
+            logger.debug("the assertions were not checked: %s", e)
+            return
+        if is_met:
+            return
+    raise exc.InitializerException(
+        f"None of {N_ASSERTION_DRAWS} points drawn from the cavity meets the assertions "
+        f"of the model: the other factors contradict them"
+    )
 
 
 class SearchFactorOptimiser(AbstractFactorOptimiser):
@@ -72,19 +118,24 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
         """
         from autofit.graphical.declarative.abstract import PriorFactor
         from autofit.graphical.declarative.factor.analysis import AnalysisFactor
+        from autofit.graphical.declarative.factor.exact import ExactModelFactor
         from autofit.graphical.declarative.factor.hierarchical import (
             _HierarchicalFactor,
         )
+        from autofit.non_linear.compile_cache import compiled_objectives_for
         from autofit.non_linear.parallel import check_factor_search_cores
         from autofit.non_linear.paths.sub_directory_paths import SubDirectoryPaths
 
         search = self.search
         factor = factor_approx.factor
 
-        if not isinstance(factor, (AnalysisFactor, PriorFactor, _HierarchicalFactor)):
+        if not isinstance(
+            factor, (AnalysisFactor, PriorFactor, _HierarchicalFactor, ExactModelFactor)
+        ):
             raise NotImplementedError(
                 f"Optimizer {search.__class__.__name__} can only be applied to"
-                f" AnalysisFactors, HierarchicalFactors and PriorFactors"
+                f" AnalysisFactors, HierarchicalFactors, PriorFactors"
+                f" and factors with a closed form update"
             )
 
         # A deliberate refusal, not a silent downgrade: EP never forks a factor
@@ -97,6 +148,10 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
                 for prior, message in factor_approx.cavity_dist.arguments.items()
             }
         )
+        # The new model has no assertions, and its priors keep the ids that the
+        # original ones refer to.
+        model._assertions = factor.prior_model.gathered_assertions()
+        check_assertions_can_be_met(model)
 
         analysis = factor.analysis
 
@@ -152,6 +207,10 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
             "_likelihood_checked", False
         )
 
+        # The JAX likelihood an earlier step of this factor compiled, reused by the
+        # `Fitness` of this one if nothing compiled into it has changed.
+        search._compiled_objectives = compiled_objectives_for(factor)
+
         try:
             result = search.fit(model=model, analysis=analysis)
             factor.__dict__["_likelihood_checked"] = True
@@ -160,6 +219,7 @@ class SearchFactorOptimiser(AbstractFactorOptimiser):
             search._visualize_before_fit = True
             search._ep_factor_search = False
             search._check_completed_likelihood = False
+            search._compiled_objectives = None
 
         # Record the sampler's log-evidence of this tilted-distribution fit on
         # the projected mean field — the per-factor Ẑₐ that README §5 documents
