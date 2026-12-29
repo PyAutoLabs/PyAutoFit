@@ -84,8 +84,15 @@ Everything except factor `a`:
     q^{\a}(x) = ∏_{b ≠ a} q_b(x)          η_cav,i = Σ_{b≠a} η_{bi}   (5)
 
 The code multiplies, for each variable of `a`, the messages of the other
-factors that have one on it, in factor order, so it costs the degree of
-those variables and not the size of the graph. It packages
+factors that have one on it, in factor order. For a variable with more than
+100 messages (`MAX_DIRECT_MESSAGES`, `factor_messages.py`) their natural
+parameters are summed in a tree with 8 branches at each node (`SumTree`).
+An update changes the sums on one path through it, and the cavity is the sum
+of the branches beside that path, so both cost `O(log n)` for `n` factors.
+Nothing is subtracted, so the digits of the cavity are not lost next to a
+precise message, and no error builds up from update to update. The order of
+the additions is another, so the last digits differ from those of the product
+in factor order. The code packages
 `(factor, cavity_dist, factor_dist, model_dist)` into a
 `FactorApproximation` (`mean_field.py`), where
 `model_dist = factor_dist × cavity_dist` is the current full
@@ -600,9 +607,14 @@ check for this section:
 After each factor update the history records the new `EPMeanField`. The
 marginals, the evidence and the KL divergences of the history and of
 `EPDiagnostics` are brought up to date from the variables the update touched
-(`FactorMessages`, `MeanFieldKL`), and are equal to the last bit to those of
-the whole graph. A variable shared by `n` factors still costs `n` message
-products per update of any of them.
+(`FactorMessages`, `MeanFieldKL`). They are equal to the last bit to those of
+the whole graph, or to rounding if a variable has more than 100 messages (§3.1).
+So the cost of an update does not grow with the graph: 1 to 2 ms without the fit
+of the factor, with 800 factors on one variable as with 12,800, also with
+`DynamicUpdater` and with factors that have no evidence. There are two
+exceptions. `StochasticEPOptimiser` builds the graph of each subset anew. And
+the messages on a variable are multiplied one by one, whatever their number, if
+they are of different kinds or shapes or have different limits.
 
 Termination when either:
 

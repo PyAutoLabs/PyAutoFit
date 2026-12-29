@@ -1,7 +1,7 @@
 from collections import Counter, defaultdict
 from functools import reduce
 from itertools import count
-from typing import Tuple, Dict, Collection, List, Type
+from typing import Tuple, Dict, Collection, Iterable, List, Type
 
 import numpy as np
 
@@ -11,6 +11,24 @@ from autofit.graphical.factor_graphs.factor import Factor
 from autofit.graphical.factor_graphs.jacobians import VectorJacobianProduct
 from autofit.graphical.utils import rescale_to_artists
 from autofit.mapper.variable import Variable
+
+
+#: The most factors of a graph whose variables are put together pair by pair.
+MAX_PAIRWISE_UNION = 1000
+
+
+def _union(variables: Iterable[frozenset]) -> frozenset:
+    """
+    The variables of all factors.
+
+    The order of a set depends on how it was made, and that of the variables decides the
+    order of sums over a graph and of the rows of its output. Up to `MAX_PAIRWISE_UNION`
+    factors it is that of a union pair by pair, whose cost is quadratic in their number.
+    """
+    variables = list(variables)
+    if 0 < len(variables) <= MAX_PAIRWISE_UNION:
+        return reduce(frozenset.union, variables)
+    return frozenset().union(*variables)
 
 
 class FactorGraph(AbstractNode):
@@ -144,15 +162,11 @@ class FactorGraph(AbstractNode):
 
     @cached_property
     def all_variables(self):
-        return reduce(
-            frozenset.union, (factor.all_variables for factor in self.factors)
-        )
+        return _union(factor.all_variables for factor in self.factors)
 
     @cached_property
     def deterministic_variables(self):
-        return reduce(
-            frozenset.union, (factor.deterministic_variables for factor in self.factors)
-        )
+        return _union(factor.deterministic_variables for factor in self.factors)
 
     @cached_property
     def variables(self):
