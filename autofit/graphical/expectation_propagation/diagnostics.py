@@ -43,7 +43,10 @@ from autofit.graphical.expectation_propagation.ep_mean_field import (
     _NONFINITE_EVIDENCE_CAUSES,
     EPMeanField,
 )
-from autofit.graphical.expectation_propagation.factor_messages import MeanFieldKL
+from autofit.graphical.expectation_propagation.factor_messages import (
+    ChangedEvidenceTerms,
+    MeanFieldKL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +93,7 @@ class EPDiagnostics:
         self.scale_variables: Set[str] = set()
         self._previous_approx: Optional[EPMeanField] = None
         self._mean_field_kl = MeanFieldKL()
+        self._changed_evidence_terms = ChangedEvidenceTerms()
         # Per step, the (position, mean, std) of each variable whose message the
         # update replaced: every variable at step 0, those of one factor after it.
         # `variable_rows` spells out the rest, a row per variable at every step.
@@ -160,10 +164,13 @@ class EPDiagnostics:
         # `check_evidence_nonfinite` (PyAutoFit#1713).
         if not np.isfinite(log_evidence):
             try:
-                terms = model_approx.nonfinite_evidence_terms
+                terms = model_approx.changed_nonfinite_evidence_terms(
+                    self._changed_evidence_terms
+                )
             except Exception as e:
                 logger.warning(f"EPDiagnostics: evidence term scan failed: {e}")
                 terms = {}
+                self._changed_evidence_terms = ChangedEvidenceTerms()
             for label, kind in terms.items():
                 self.evidence_nonfinite.setdefault(label, (self._step, kind))
 
