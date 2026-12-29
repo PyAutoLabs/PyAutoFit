@@ -93,6 +93,16 @@ class SearchInternalStateMixin:
         elif search_internal is not None:
             self.output_search_internal(search_internal=search_internal)
 
+    def best_of_resume_state(self, model: AbstractPriorModel):
+        """
+        The parameters and the figure of merit of the best point in the file of
+        ``resume_state``, or ``None`` if it has none or the search does not read it.
+
+        A fit with a database compares it with the figure of merit of the data it is given
+        before it resumes (``FitContext``).
+        """
+        return None
+
     def load_search_internal(self):
         """
         The search's internal state as stored in its output folder, or ``None`` when

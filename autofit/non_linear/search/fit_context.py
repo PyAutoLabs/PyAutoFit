@@ -23,14 +23,17 @@ Members filled by later phases:
 ``RawSamples`` and ``samples_from_raw`` are phase A3's samples adapter
 (``autofit/non_linear/samples/adapter.py``), re-exported here for ``run(ctx)`` searches.
 """
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
+from autonerves import conf
+from autofit import exc
 from autofit.non_linear.checkpoint import resume_state_usable
 from autofit.non_linear.samples.adapter import RawSamples, samples_from_raw
 from autofit.non_linear.search.seed import seed_sequence
 from autofit.non_linear.status import status_notify
+from autofit.non_linear.test_mode import is_test_mode
 
 
 class UpdateSchedule:
@@ -94,10 +97,49 @@ class FitContext:
         resume_state = search.resume_state
         self.resume = (
             resume_state
-            if resume_state_usable(search.paths, resume_state)
+            if resume_state_usable(
+                search.paths, resume_state, check=self._changed_likelihood
+            )
             else None
         )
         self.schedule = UpdateSchedule(search)
+
+    def _changed_likelihood(self) -> Optional[Exception]:
+        """
+        For a fit with a database, an error if the best point of its resume state has another
+        likelihood now, e.g. because the data were changed.
+
+        A stopped fit may have written nothing to the database, or the database may be new, so
+        ``Fitness.check_log_likelihood`` has no earlier result to compare with. A fit without a
+        database has one in its output folder, and is not checked here. The points of a test
+        mode run can have made-up likelihoods.
+        """
+        if (
+            getattr(self.paths, "stores_search_internal", True)
+            or is_test_mode()
+            or not conf.instance["general"]["test"]["check_likelihood_function"]
+        ):
+            return None
+
+        best = self._search.best_of_resume_state(model=self.model)
+        if best is None:
+            return None
+
+        parameters, figure_of_merit = best
+        old, new = (
+            self.fitness.log_likelihood_from(
+                figure_of_merit=value, parameters=parameters
+            )
+            # A batched objective returns an array.
+            for value in (figure_of_merit, np.ravel(self.fitness(parameters))[0])
+        )
+        if np.isclose(old, new, equal_nan=True):
+            return None
+
+        return exc.SearchException(
+            f"its best model has a log likelihood of {new} with the data and likelihood "
+            f"function of this fit, instead of {old}"
+        )
 
     def objective(self, kind: str):
         """

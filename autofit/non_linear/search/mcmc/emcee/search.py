@@ -147,6 +147,17 @@ class Emcee(NonLinearSearch):
 
         self.logger.debug("Creating Emcee Search")
 
+    def best_of_resume_state(self, model):
+        """
+        The best point of the chain in ``search_internal.hdf``, with its log posterior.
+        """
+        backend = self.resume_state.load(self.paths)
+        if not backend.initialized or backend.iteration == 0:
+            return None
+        log_posteriors = backend.get_log_prob(flat=True)
+        i = int(np.argmax(log_posteriors))
+        return backend.get_chain(flat=True)[i], float(log_posteriors[i])
+
     def progress(self, search_internal) -> Optional[Dict]:
         """
         The run's progress for the status record (``autofit.non_linear.status``): the

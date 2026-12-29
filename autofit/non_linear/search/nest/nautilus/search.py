@@ -1118,6 +1118,28 @@ class Nautilus(NonLinearSearch):
         search_internal._autofit_termination_reason = termination_reason
         return search_internal
 
+    def best_of_resume_state(self, model):
+        """
+        The best point of ``checkpoint.hdf5``, which has those of each shell in the unit cube.
+        """
+        import h5py
+
+        best = None
+        with h5py.File(self.resume_state.path(self.paths), "r") as f:
+            group = f["sampler"]
+            for name in group:
+                shell = name.removeprefix("log_l_")
+                if not shell.isdigit() or len(group[name]) == 0:
+                    continue
+                log_l = group[name][()]
+                i = int(np.argmax(log_l))
+                if best is None or log_l[i] > best[1]:
+                    best = group[f"points_{shell}"][i], float(log_l[i])
+
+        if best is None:
+            return None
+        return PriorVectorized(model=model)(best[0]), best[1]
+
     def progress(self, search_internal) -> Optional[Dict]:
         """
         The run's progress for the status record (``autofit.non_linear.status``): the

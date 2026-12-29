@@ -9,12 +9,14 @@ import numpy as np
 import pytest
 
 import autofit as af
+from autofit import database as db
+from autofit.database.sqlalchemy_ import sa
 from autofit.non_linear import checkpoint
 
 DYNESTY_STATIC = (af.DynestyStatic, dict(nlive=30, iterations_per_full_update=500))
 DYNESTY_DYNAMIC = (
     af.DynestyDynamic,
-    dict(nlive_init=30, nlive_batch=30, n_effective=200, iterations_per_full_update=500),
+    dict(nlive_init=30, n_effective=200, iterations_per_full_update=500),
 )
 NAUTILUS = (
     af.Nautilus,
@@ -43,10 +45,10 @@ class Analysis(af.ex.Analysis):
     calls = 0
     stops_after = None
 
-    def __init__(self):
+    def __init__(self, centre=25.0):
         x = np.arange(50.0)
         super().__init__(
-            data=10.0 * np.exp(-0.5 * ((x - 25.0) / 5.0) ** 2),
+            data=10.0 * np.exp(-0.5 * ((x - centre) / 5.0) ** 2),
             noise_map=np.ones(50),
             use_jax=False,
         )
@@ -61,6 +63,9 @@ class Analysis(af.ex.Analysis):
 @pytest.fixture(name="fit")
 def make_fit(monkeypatch):
     monkeypatch.delenv("PYAUTO_TEST_MODE", raising=False)
+    monkeypatch.setitem(
+        af.conf.instance["general"]["test"], "check_likelihood_function", True
+    )
     # A damaged file is looked at twice, this long apart.
     monkeypatch.setattr(checkpoint, "PROBE_INTERVAL", 0.0)
 
@@ -71,7 +76,9 @@ def make_fit(monkeypatch):
     for cls in (af.DynestyStatic, af.DynestyDynamic, af.Nautilus, af.Emcee):
         monkeypatch.setattr(cls, "plot_results", plot_results)
 
-    def fit(search_cls, settings, session, name="resume", stops_after=None):
+    def fit(
+        search_cls, settings, session, name="resume", stops_after=None, centre=25.0
+    ):
         search = search_cls(
             name=name, session=session, number_of_cores=1, seed=1, **settings
         )
@@ -86,7 +93,7 @@ def make_fit(monkeypatch):
         monkeypatch.setattr(Analysis, "calls", 0)
         monkeypatch.setattr(Analysis, "stops_after", stops_after)
         try:
-            result = search.fit(model=model, analysis=Analysis())
+            result = search.fit(model=model, analysis=Analysis(centre=centre))
         except KeyboardInterrupt:
             result = None
         return search, result, Analysis.calls
@@ -96,6 +103,11 @@ def make_fit(monkeypatch):
 
 def _checkpoint_of(search):
     return search.paths.search_internal_path / search.resume_state.filename
+
+
+def _moved_aside(search):
+    path = _checkpoint_of(search)
+    return list(path.parent.parent.glob(f"search_internal.failed_*/{path.name}"))
 
 
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
@@ -110,6 +122,55 @@ def test_a_stopped_fit_resumes(session, fit, search_cls, settings, stops_after):
 
     assert np.isfinite(result.log_likelihood)
     assert resumed_calls < 0.6 * calls
+    assert not _moved_aside(stopped)
+
+
+@pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
+@pytest.mark.parametrize("is_stopped", [True, False])
+def test_a_checkpoint_of_other_data_is_not_used(
+    session, fit, search_cls, settings, stops_after, is_stopped
+):
+    """
+    The database has no result of the first fit: it was killed, or this database is new.
+    """
+    other = sa.create_engine("sqlite://")
+    db.Base.metadata.create_all(other)
+
+    first, _, _ = fit(
+        search_cls, settings, session, stops_after=stops_after if is_stopped else None
+    )
+    content = _checkpoint_of(first).read_bytes()
+    session.rollback()
+
+    with sa.orm.Session(bind=session.get_bind() if is_stopped else other) as second:
+        _, result, _ = fit(search_cls, settings, second, centre=30.0)
+    other.dispose()
+
+    expected = Analysis(centre=30.0).log_likelihood_function(result.instance)
+    assert result.log_likelihood == pytest.approx(expected)
+    (moved,) = _moved_aside(first)
+    assert moved.read_bytes() == content
+
+
+@pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
+def test_the_best_point_of_a_checkpoint(
+    session, fit, search_cls, settings, stops_after
+):
+    """
+    Its parameters are physical, and its figure of merit is the one the search was given.
+    """
+    stopped, _, _ = fit(search_cls, settings, session, stops_after=stops_after)
+    model = stopped.paths.model
+
+    parameters, figure_of_merit = stopped.best_of_resume_state(model=model)
+
+    Analysis.stops_after = None
+    expected = Analysis().log_likelihood_function(
+        model.instance_from_vector(vector=list(parameters))
+    )
+    if search_cls is af.Emcee:
+        expected += sum(model.log_prior_list_from_vector(vector=list(parameters)))
+    assert figure_of_merit == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
@@ -125,7 +186,7 @@ def test_a_damaged_checkpoint_is_moved_aside(
     _, result, _ = fit(search_cls, settings, session)
 
     assert np.isfinite(result.log_likelihood)
-    (moved,) = path.parent.parent.glob(f"search_internal.failed_*/{path.name}")
+    (moved,) = _moved_aside(stopped)
     assert moved.read_bytes() == damaged
 
 
