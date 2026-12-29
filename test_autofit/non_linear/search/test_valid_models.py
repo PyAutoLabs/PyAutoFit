@@ -5,6 +5,8 @@ The likelihood of the toy model rises towards the edge of a disk and is flat bey
 profile is in its `ell_comps`, so nothing in the likelihood brings a search back.
 """
 
+import copy
+import pickle
 from typing import Tuple
 
 import numpy as np
@@ -135,10 +137,23 @@ class TestMultiStart:
         assert search.clipper_for_model(make_model(Plain)) is search.clipper
         assert isinstance(search.clipper, af.ClipperNone)
 
-        # A clipper which is given is always used.
+        # A clipper which is given is always used, also if it is set later.
         for clipper in (af.ClipperNone(), af.ClipperPriorBox()):
             search = af.MultiStartAdam(clipper=clipper)
             assert search.clipper_for_model(make_model()) is clipper
+
+            search = af.MultiStartAdam()
+            search.clipper = clipper
+            assert search.clipper_for_model(make_model()) is clipper
+
+        # A copy of a default search still has the default.
+        for search in (
+            copy.deepcopy(af.MultiStartAdam()),
+            pickle.loads(pickle.dumps(af.MultiStartAdam())),
+        ):
+            assert isinstance(
+                search.clipper_for_model(make_model()), af.ClipperPriorBoxJoint
+            )
 
     def test__identifier(self):
         """
@@ -236,6 +251,78 @@ class TestScipy:
         )
         assert with_penalty == best_of()
         assert with_penalty[:2] == pytest.approx([0.6, -0.7], abs=1e-3)
+
+
+@pytest.mark.parametrize("use_jax", [False, True])
+@pytest.mark.parametrize("cls", [af.LBFGS, af.BFGS])
+class TestScipyUpdates:
+    """
+    The updates during a fit do not change where it ends, also at the limit.
+    """
+
+    @staticmethod
+    def fit(cls, use_jax, every, monkeypatch, stop_at=None, name=None):
+        if use_jax:
+            pytest.importorskip("jax")
+
+        updates = []
+        perform_update = cls.perform_update
+
+        def counted(self, *args, **kwargs):
+            if kwargs.get("during_analysis"):
+                updates.append(kwargs["search_internal"].x)
+                if len(updates) == stop_at:
+                    raise KeyboardInterrupt
+                return None
+            return perform_update(self, *args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(cls, "perform_update", counted)
+            search = cls(
+                name=name,
+                initializer=af.InitializerBall(0.55, 0.65),
+                seed=1,
+                maxiter=400,
+                iterations_per_full_update=every,
+            )
+            try:
+                result = search.fit(
+                    model=make_model(), analysis=Analysis(use_jax=use_jax)
+                )
+            except KeyboardInterrupt:
+                result = None
+        return result, updates
+
+    def test__same_end_for_any_number_of_updates(self, cls, use_jax, monkeypatch):
+        expected, updates = self.fit(cls, use_jax, 400, monkeypatch)
+        expected = expected.search_internal
+        assert updates == []
+        assert expected.total_iterations < 100
+
+        for every in (1, 2, 5):
+            result, updates = self.fit(cls, use_jax, every, monkeypatch)
+            result = result.search_internal
+
+            assert result.total_iterations == expected.total_iterations
+            assert result.x.tolist() == expected.x.tolist()
+            assert len(updates) in (
+                expected.total_iterations // every,
+                expected.total_iterations // every - 1,
+            )
+            assert (magnitudes(updates) < 1.0).all()
+
+    def test__resumed_fit_ends(self, cls, use_jax, monkeypatch):
+        name = f"resume_at_the_limit_{cls.__name__}_{use_jax}"
+
+        stopped, updates = self.fit(cls, use_jax, 2, monkeypatch, stop_at=6, name=name)
+        assert stopped is None and len(updates) == 6
+
+        result, _ = self.fit(cls, use_jax, 2, monkeypatch, name=name)
+
+        assert 12 <= result.search_internal.total_iterations < 200
+        assert max(result.samples.log_likelihood_list) == pytest.approx(
+            30.0 * RADIUS, abs=0.1
+        )
 
 
 class TestBallPenalty:
@@ -369,3 +456,25 @@ class TestSamplers:
             return str(jax.make_jaxpr(jax.value_and_grad(fitness.call))(np.zeros(3)))
 
         assert computation() == computation(rejects=False)
+
+    def test__invalid_start_raises(self, make_search):
+        """
+        The start is fixed, so to draw it again for ever does not help.
+        """
+        pytest.importorskip("blackjax")
+
+        model = make_model()
+        search = make_search()
+        search.initializer = af.InitializerParamStartPoints(
+            {
+                model.pair.pair_0: 0.75,
+                model.pair.pair_1: 0.735,
+                model.other: 0.0,
+            }
+        )
+        if isinstance(search, af.SMC):
+            # With a covariance it starts at one point.
+            search._inverse_mass_matrix_spec = np.full(3, 0.01)
+
+        with pytest.raises(af.exc.FitException, match="outside the valid models"):
+            search.fit(model=model, analysis=Analysis(use_jax=True))

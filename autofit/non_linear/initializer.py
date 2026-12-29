@@ -37,7 +37,65 @@ IDENTICAL_FIGURES_OF_MERIT_MESSAGE = """
                 """
 
 
+class RejectedDraws:
+    # A warning is logged each time this many points in a row are rejected.
+    warning_interval = 1000
+
+    def __init__(self, limit: Optional[int], fitness=None):
+        """
+        Counts the points in a row which an initializer draws and cannot use, so that a
+        fit does not wait for ever, or without a message, for a point that it can start at.
+
+        Parameters
+        ----------
+        limit
+            The number of points in a row after which an ``InvalidStartException`` is raised,
+            or ``None`` for no limit.
+        fitness
+            The ``Fitness``, if there is one, which can say if a point is outside the valid models.
+        """
+        self.limit = limit
+        self.fitness = fitness
+        self.count = 0
+
+    def accept(self):
+        self.count = 0
+
+    def reject(self, parameter_list: List[float]):
+        self.count += 1
+
+        if self.limit is not None and self.count >= self.limit:
+            raise exc.InvalidStartException(
+                f"The search cannot start: its last {self.count} start points were all "
+                f"rejected. {self._reason_from(parameter_list)} The last one is "
+                f"{[float(value) for value in parameter_list]}. The initializer has fixed "
+                "start points, so to draw more does not help. Give a start point inside the "
+                "valid models, for example with a smaller `jitter` or another `seed` in "
+                "`result.start_point_from`, or use another initializer, such as "
+                "`af.InitializerPrior()`."
+            )
+
+        if self.count % self.warning_interval == 0:
+            logger.warning(
+                f"The last {self.count} initial points were all rejected, and the search "
+                f"draws more. {self._reason_from(parameter_list)} If this does not end, "
+                "check the initializer, the priors and the assertions of the model."
+            )
+
+    def _reason_from(self, parameter_list: List[float]) -> str:
+        is_valid = getattr(self.fitness, "_is_valid", None)
+        if is_valid is not None and not is_valid(parameter_list):
+            return "They are outside the valid models (a class of the model rejects them)."
+        return (
+            "The model or an assertion rejects them, or their likelihood is NaN or "
+            "below -1e98."
+        )
+
+
 class AbstractInitializer(ABC):
+    # The number of rejected points in a row at which an exception is raised. ``None`` is no
+    # limit, for the initializers which draw a new random point every time.
+    max_rejected_draws: Optional[int] = None
 
     @abstractmethod
     def _generate_unit_parameter_list(self, model):
@@ -117,6 +175,7 @@ class AbstractInitializer(ABC):
         unit_parameter_lists = []
         parameter_lists = []
         figures_of_merit_list = []
+        rejected = RejectedDraws(limit=self.max_rejected_draws, fitness=fitness)
 
         with SneakyPool(n_cores, fitness, paths) as sneaky_pool:
             logger.info(f"Generating initial samples of model using {n_cores} cores")
@@ -150,9 +209,12 @@ class AbstractInitializer(ABC):
                         parameter_lists_,
                 ):
                     if figure_of_merit is not None:
+                        rejected.accept()
                         unit_parameter_lists.append(unit_parameter_list)
                         parameter_lists.append(parameter_list)
                         figures_of_merit_list.append(figure_of_merit)
+                    else:
+                        rejected.reject(parameter_list)
 
         if total_points > 1 and np.allclose(
                 a=figures_of_merit_list[0], b=figures_of_merit_list[1:]
@@ -186,6 +248,7 @@ class AbstractInitializer(ABC):
         unit_parameter_lists = []
         parameter_lists = []
         figures_of_merit_list = []
+        rejected = RejectedDraws(limit=self.max_rejected_draws, fitness=fitness)
 
         logger.info(f"Generating initial samples of model using JAX LH Function cores")
 
@@ -203,9 +266,12 @@ class AbstractInitializer(ABC):
             figure_of_merit = self.figure_of_metric((fitness, parameter_list))
 
             if figure_of_merit is not None:
+                rejected.accept()
                 unit_parameter_lists.append(unit_parameter_list)
                 parameter_lists.append(parameter_list)
                 figures_of_merit_list.append(figure_of_merit)
+            else:
+                rejected.reject(parameter_list)
 
         if total_points > 1 and np.allclose(
                 a=figures_of_merit_list[0], b=figures_of_merit_list[1:]
@@ -243,6 +309,8 @@ class AbstractInitializer(ABC):
         unit_parameter_lists = []
         parameter_lists = []
         figure_of_merit_list = []
+        rejected = RejectedDraws(limit=self.max_rejected_draws)
+        parameter_list = []
 
         point_index = 0
 
@@ -260,8 +328,9 @@ class AbstractInitializer(ABC):
                 figure_of_merit_list.append(figure_of_merit)
                 figure_of_merit *= 10.0
                 point_index += 1
+                rejected.accept()
             except exc.FitException:
-                pass
+                rejected.reject(parameter_list)
 
         return unit_parameter_lists, parameter_lists, figure_of_merit_list
 
@@ -374,6 +443,14 @@ class InitializerParamBounds(AbstractInitializer):
 
 
 class InitializerParamStartPoints(InitializerParamBounds):
+    @property
+    def max_rejected_draws(self) -> int:
+        """
+        A new draw is the same point again, moved by 1e-8 at most, unless a parameter has no
+        value here. Each of the points is tried.
+        """
+        return max(100, len(self._point_dicts or ()))
+
     def __init__(
         self,
         parameter_dict: Dict[Prior, float],

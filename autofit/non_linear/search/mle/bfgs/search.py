@@ -122,7 +122,9 @@ class AbstractBFGS(NonLinearSearch):
 
             With or without a clipper, a model with a class that declares a ball
             (``__model_ball_constraints__``, e.g. the ``ell_comps`` disk) is kept
-            inside it by a penalty (``BallPenalty``).
+            inside it by a penalty (``BallPenalty``). This needs both parameters of
+            the pair to be free: if one is fixed there is no penalty, and the fit can
+            finish at a model which is not valid.
         """
 
         self.clipper = POINT.clipper_for(clipper)
@@ -295,7 +297,8 @@ class AbstractBFGS(NonLinearSearch):
         analysis lets scipy take finite differences of the scalar objective.
 
         If a class of the model declares a ball, scipy minimizes the objective with the
-        penalty of ``BallPenalty``, and the result of every chunk is a point in the ball.
+        penalty of ``BallPenalty``. There is then one chunk, and the updates are done between
+        its iterations. The result is always a point in the ball.
 
         Parameters
         ----------
@@ -311,9 +314,6 @@ class AbstractBFGS(NonLinearSearch):
         # immediately rather than after the first chunk of iterations.
         bounds = self._bounds_from(model=model)
 
-        pairs = model.ball_constraint_index_pairs()
-        minimize = BallPenalty(pairs).minimize if pairs else optimize.minimize
-
         # A damaged archive is moved aside, so the search starts fresh.
         resume_state_usable(ctx.paths, self.checkpointer)
 
@@ -323,11 +323,36 @@ class AbstractBFGS(NonLinearSearch):
         except FileNotFoundError:
             search_internal = None
 
+        pairs = model.ball_constraint_index_pairs()
+        minimize = (
+            BallPenalty(pairs, search_internal=search_internal).minimize
+            if pairs
+            else optimize.minimize
+        )
+
+        def archive(search_internal, total_iterations):
+            search_internal.total_iterations = total_iterations
+
+            search_internal.log_posterior_list = -0.5 * fitness(
+                parameters=search_internal.x
+            )
+
+            if self.should_plot_start_point:
+
+                search_internal.parameters_history_list = fitness.parameters_history_list
+                search_internal.log_likelihood_history_list = fitness.log_likelihood_history_list
+
+            ctx.paths.save_search_internal(
+                obj=search_internal,
+            )
+
         if search_internal is not None:
             # An archive that is read but cannot be resumed from raises: starting fresh
             # would overwrite it.
             with leaving_alone(self.checkpointer.path(ctx.paths)):
                 x0 = search_internal["x"]
+                # With a penalty the best point is not always where the search was.
+                x0 = search_internal.get("x_next", x0)
                 # Older checkpoints only recorded the last scipy chunk's nit.
                 # Preserve those checkpoints while recording the cumulative budget
                 # explicitly for all new runs; nit retains its scipy meaning.
@@ -367,6 +392,20 @@ class AbstractBFGS(NonLinearSearch):
 
             if iterations > 0:
                 options = dict(self.options)
+                updates = {}
+
+                if pairs:
+                    done_before = total_iterations
+
+                    def update(search_internal):
+                        done = done_before + search_internal.nit
+                        archive(search_internal, total_iterations=done)
+                        ctx.update(search_internal)
+                        return ctx.schedule.next_budget(done, self.maxiter)
+
+                    updates = {"update": update, "update_at": iterations}
+                    iterations = self.maxiter - total_iterations
+
                 options["maxiter"] = iterations
 
                 # ``bounds`` is ``None`` under the default ``ClipperNone``, and
@@ -394,6 +433,7 @@ class AbstractBFGS(NonLinearSearch):
                         options=options,
                         tol=self.tol,
                         bounds=bounds,
+                        **updates,
                     )
                 else:
 
@@ -404,23 +444,11 @@ class AbstractBFGS(NonLinearSearch):
                         options=options,
                         tol=self.tol,
                         bounds=bounds,
+                        **updates,
                     )
 
                 total_iterations += search_internal.nit
-                search_internal.total_iterations = total_iterations
-
-                search_internal.log_posterior_list = -0.5 * fitness(
-                    parameters=search_internal.x
-                )
-
-                if self.should_plot_start_point:
-
-                    search_internal.parameters_history_list = fitness.parameters_history_list
-                    search_internal.log_likelihood_history_list = fitness.log_likelihood_history_list
-
-                ctx.paths.save_search_internal(
-                    obj=search_internal,
-                )
+                archive(search_internal, total_iterations=total_iterations)
 
                 x0 = search_internal.x
 
