@@ -215,6 +215,7 @@ class TestScipy:
 
         assert (magnitudes(samples.parameter_lists) < 1.0).all()
         assert np.hypot(best[0], best[1]) == pytest.approx(RADIUS, abs=1e-3)
+        assert best[0] == pytest.approx(best[1], abs=0.05)
         assert max(samples.log_likelihood_list) == pytest.approx(30.0 * RADIUS, abs=0.1)
         assert isinstance(result.instance, Disk)
 
