@@ -3,7 +3,7 @@ The penalty that keeps ``BFGS`` and ``LBFGS`` inside the balls which the classes
 declare (``__model_ball_constraints__``, see :mod:`autofit.mapper.prior_model.constraint`).
 """
 
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 
@@ -23,8 +23,9 @@ class BallPenalty:
 
     The slope of the objective changes at the limit, and a trial step beyond it can end the
     search there although the best fit is inside. ``minimize`` therefore starts again, just
-    inside the ball, until this gains nothing. It does so only if a point beyond the limit was
-    evaluated, so any other fit is exactly as it is without a penalty.
+    inside the ball, until this gains nothing (at most ``max_restarts`` times in a fit). It does
+    so only if a point beyond the limit was evaluated, so any other fit is exactly as it is
+    without a penalty.
 
     ``strength`` was chosen from fits of toy figures of merit with both methods, exact and
     finite difference gradients and values of 0 to 1e6:
@@ -43,6 +44,8 @@ class BallPenalty:
     pairs
         ``(index_0, index_1, radius)`` for every ball, as
         ``AbstractPriorModel.ball_constraint_index_pairs`` returns them.
+    search_internal
+        The archived result of a search which is resumed.
     """
 
     strength = 1.0e4
@@ -55,13 +58,40 @@ class BallPenalty:
     # How far inside the ball it starts again, as a fraction of the radius.
     restart_depth = 0.01
 
-    def __init__(self, pairs):
+    def __init__(self, pairs, search_internal=None):
         self.pairs = tuple(pairs)
+
+        # The result of the best point so far.
+        self._best = None
+        # The figure of merit from which the next restart has to gain, and the restarts so far.
+        self._reference = np.inf
+        self._restarts = 0
+        # Whether a point beyond the limit was evaluated since the last restart.
         self._was_beyond = False
 
-    def minimize(self, fun: Callable, x0, options: dict, jac: bool = False, **kwargs):
+        # An archive with no state is older than the penalty, so its point can be invalid.
+        if search_internal is not None and "penalty_state" in search_internal:
+            self._best = search_internal
+            self._reference, self._restarts, self._was_beyond = (
+                search_internal.penalty_state
+            )
+
+    def minimize(
+        self,
+        fun: Callable,
+        x0,
+        options: dict,
+        jac: bool = False,
+        update: Optional[Callable] = None,
+        update_at: Optional[int] = None,
+        **kwargs,
+    ):
         """
-        ``scipy.optimize.minimize`` with the penalty.
+        ``scipy.optimize.minimize`` with the penalty, for the whole of a fit.
+
+        The fit is not run in chunks: scipy forgets its Hessian at the start of a chunk, and
+        with small chunks it then does not converge along the limit. ``update`` is called
+        between two iterations instead, which does not change the result.
 
         Parameters
         ----------
@@ -71,27 +101,40 @@ class BallPenalty:
             The starting point.
         options
             The options of the method, where ``maxiter`` is the limit for all starts together.
+        update
+            Called with the result so far after ``update_at`` iterations. It returns the
+            number of iterations until its next call.
+        update_at
+            The number of iterations before the first call of ``update``.
 
         Returns
         -------
-        The ``OptimizeResult`` of the best start. Its ``x`` is inside every ball, its ``fun``
+        The ``OptimizeResult`` of the best point. Its ``x`` is inside every ball, its ``fun``
         has no penalty and its ``nit`` is the total of all starts.
         """
         from scipy import optimize
 
         objective = self.objective_and_gradient(fun) if jac else self.objective(fun)
 
-        best = None
+        maxiter = options["maxiter"]
         total_iterations = 0
+        iterations = 0
 
-        for _ in range(self.max_restarts + 1):
-            self._was_beyond = False
+        def callback(vector):
+            nonlocal iterations, update_at
+            iterations += 1
+            if iterations == update_at and iterations < maxiter:
+                update_at += update(
+                    self._result_so_far(fun, vector, nit=iterations, jac=jac)
+                )
 
+        while True:
             result = optimize.minimize(
                 fun=objective,
                 x0=x0,
                 jac=jac or None,
-                options={**options, "maxiter": options["maxiter"] - total_iterations},
+                options={**options, "maxiter": maxiter - total_iterations},
+                callback=callback if update is not None else None,
                 **kwargs,
             )
             total_iterations += result.nit
@@ -99,21 +142,51 @@ class BallPenalty:
             result.fun -= self.value_and_grad(result.x)[0]
             result.x = self.project(result.x)
 
-            gain = np.inf if best is None else best.fun - result.fun
-            if best is None or gain > 0.0:
-                best = result
+            if self._best is None or result.fun < self._best.fun:
+                self._best = result
+
+            gain = self._reference - self._best.fun
+            self._reference = self._best.fun
 
             if (
                 not self._was_beyond
                 or not gain > self.restart_tolerance
-                or total_iterations >= options["maxiter"]
+                or self._restarts >= self.max_restarts
+                or total_iterations >= maxiter
             ):
                 break
 
-            x0 = self._inside(best.x)
+            self._restarts += 1
+            self._was_beyond = False
+            x0 = self._inside(self._best.x)
 
-        best.nit = total_iterations
-        return best
+        return self._with_state(
+            self._best, nit=total_iterations, x_next=self._best.x
+        )
+
+    def _result_so_far(self, fun: Callable, vector, nit: int, jac: bool):
+        """
+        The best point while the search is at ``vector``, where a resumed search continues.
+        """
+        from scipy import optimize
+
+        x_next = self.project(vector)
+        value = fun(x_next)
+
+        result = optimize.OptimizeResult(x=x_next, fun=value[0] if jac else value)
+        if self._best is not None and not result.fun < self._best.fun:
+            result = optimize.OptimizeResult(self._best)
+
+        return self._with_state(result, nit=nit, x_next=x_next)
+
+    def _with_state(self, result, nit: int, x_next):
+        """
+        ``result`` with what ``__init__`` and the search need to resume from it.
+        """
+        result.nit = nit
+        result.x_next = x_next
+        result.penalty_state = (self._reference, self._restarts, self._was_beyond)
+        return result
 
     def _inside(self, vector) -> np.ndarray:
         """

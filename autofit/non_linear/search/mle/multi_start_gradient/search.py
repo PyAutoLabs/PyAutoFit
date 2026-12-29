@@ -415,7 +415,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
         """
 
         self.clipper = POINT.clipper_for(clipper)
-        self._clipper_is_default = clipper is None
+        self._default_clipper = self.clipper if clipper is None else None
 
         super().__init__(
             name=name,
@@ -502,7 +502,16 @@ class AbstractMultiStartGradient(NonLinearSearch):
         self.logger.debug(f"Creating {self.optax_method} MultiStartGradient Search")
 
     # ``False`` for a search pickled before the default depended on the model.
-    _clipper_is_default = False
+    _default_clipper = None
+
+    @property
+    def _clipper_is_default(self) -> bool:
+        """
+        ``False`` also if ``clipper`` was set after the search was made.
+        """
+        return self._default_clipper is not None and (
+            self.clipper is self._default_clipper
+        )
 
     def for_model(self, model) -> AbstractMultiStartGradient:
         """
@@ -515,7 +524,6 @@ class AbstractMultiStartGradient(NonLinearSearch):
 
         search = copy.copy(self)
         search.clipper = clipper
-        search._clipper_is_default = False
         return search
 
     def clipper_for_model(self, model) -> AbstractClipper:

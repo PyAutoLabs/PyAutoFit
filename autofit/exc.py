@@ -54,6 +54,12 @@ class InitializerException(Exception):
     """
 
 
+class InvalidStartException(InitializerException, FitException):
+    """
+    Raised when an initializer with fixed start points has no point that can be fitted.
+    """
+
+
 class SamplesException(Exception):
     pass
 

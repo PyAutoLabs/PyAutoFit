@@ -367,3 +367,54 @@ def test__figure_of_metric__coerces_non_float_scalar_to_python_float():
         assert not isinstance(fom, _np.ndarray)
 
     json.dumps(figures_of_merit_list)
+
+
+class TestRejectedDraws:
+    """
+    A search does not wait for ever, without a message, for a point that it can start at.
+    """
+
+    @staticmethod
+    def draw(initializer, model, fitness, **kwargs):
+        return initializer.samples_from_model(
+            total_points=1,
+            model=model,
+            fitness=fitness,
+            paths=af.DirectoryPaths(),
+            **kwargs,
+        )
+
+    @pytest.mark.parametrize("figure_of_merit", [float("nan"), -1.0e99, None])
+    def test__fixed_start_points_raise(self, figure_of_merit):
+        model = af.Model(af.m.MockClassx2)
+        calls = []
+
+        def fitness(parameters):
+            calls.append(parameters)
+            if figure_of_merit is None:
+                raise af.exc.FitException("rejected")
+            return figure_of_merit
+
+        initializer = af.InitializerParamStartPoints({model.one: 0.5, model.two: 0.5})
+
+        with pytest.raises(af.exc.InvalidStartException, match="rejected"):
+            self.draw(initializer, model, fitness)
+        assert len(calls) == 100
+
+        # Also what the old code raised, and what EP handles.
+        assert issubclass(af.exc.InvalidStartException, af.exc.FitException)
+        assert issubclass(af.exc.InvalidStartException, af.exc.InitializerException)
+
+    def test__random_draws_go_on_with_a_warning(self, caplog):
+        model = af.Model(af.m.MockClassx2)
+        calls = []
+
+        def fitness(parameters):
+            calls.append(parameters)
+            return 1.0 if len(calls) > 2500 else -1.0e99
+
+        with caplog.at_level("WARNING"):
+            _, parameter_lists, _ = self.draw(af.InitializerPrior(), model, fitness)
+
+        assert len(calls) == 2501 and len(parameter_lists) == 1
+        assert len([r for r in caplog.records if "all rejected" in r.message]) == 2
