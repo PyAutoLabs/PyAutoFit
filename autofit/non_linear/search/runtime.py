@@ -228,7 +228,10 @@ def configure_handler(func):
             )
             handler = logging.FileHandler(self.paths.output_path / "search.log")
             root_logger.addHandler(handler)
-        except AttributeError:
+        except AttributeError as e:
+            logger.warning(
+                f"search.log is not written for this fit, because it could not be opened ({e!r})."
+            )
             return func(self, *args, **kwargs)
 
         try:

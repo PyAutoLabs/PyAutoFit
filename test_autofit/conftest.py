@@ -252,13 +252,25 @@ def make_session():
     engine.dispose()
 
 
-@pytest.fixture(autouse=True, scope="session")
-def remove_logs():
-    yield
-    for d, _, files in os.walk(directory):
+def remove_log_files():
+    """
+    Remove the log files which the tests left outside the output folders.
+
+    Those in ``test_autofit/output`` are left alone. A pytest-xdist worker does this when it has
+    no more tests, while the others still run, and would delete the ``search.log`` of their fits.
+    """
+    for d, folders, files in os.walk(directory):
+        if Path(d) == directory and "output" in folders:
+            folders.remove("output")
         for file in files:
             if file.endswith(".log"):
                 os.remove(Path(d) / file)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def remove_logs():
+    yield
+    remove_log_files()
 
 
 @pytest.fixture(autouse=True)
