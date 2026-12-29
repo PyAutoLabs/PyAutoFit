@@ -596,7 +596,9 @@ class Nautilus(NonLinearSearch):
             # a resumed run is retried, once, from scratch.
             if not checkpoint_exists:
                 raise
-            quarantine_search_internal(ctx.paths, reason=e)
+            quarantine_search_internal(
+                ctx.paths, reason=e, stored_if=self.resume_state.stored_if
+            )
 
         return self._run_sampler(ctx)
 

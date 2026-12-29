@@ -74,8 +74,7 @@ def test_a_fit_which_follows_a_stopped_one_finishes(
     session, cls, settings, first_uses_database, second_uses_database, monkeypatch
 ):
     """
-    It resumes from the checkpoint, except that ``DynestyStatic`` with a database starts again
-    (``DatabasePaths.stores_search_internal``).
+    It resumes from the checkpoint.
     """
     search, result = _fit(
         cls,

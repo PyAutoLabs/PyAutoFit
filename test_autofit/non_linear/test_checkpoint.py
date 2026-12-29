@@ -149,6 +149,23 @@ def test_database_paths_store_nothing(session):
     assert PickleCheckpointer().load(paths) is None
 
 
+def test_database_paths_find_the_file_of_a_backend(session):
+    """
+    The backend writes it into the output folder, whatever the paths.
+    """
+    paths = af.DatabasePaths(session=session, name="checkpoint_database")
+    checkpointer = NativeFileCheckpointer("x", loader=lambda p: p.read_bytes())
+    assert not checkpointer.exists(paths)
+
+    (paths.search_internal_path / "x").write_bytes(b"abc")
+
+    assert checkpointer.exists(paths)
+    assert checkpointer.load(paths) == b"abc"
+
+    checkpointer.discard(paths)
+    assert not checkpointer.exists(paths)
+
+
 def test_legacy_detection(paths):
     directory = paths.search_internal_path
 

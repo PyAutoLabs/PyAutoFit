@@ -39,10 +39,12 @@ same file at every rerun. Only an error that shows damage does this
 (``pickle_shows_damage``, ``hdf5_shows_damage``). For any other the file may be sound, so
 it is left where it is and the error is raised.
 
-Only ``DirectoryPaths`` stores anything. ``NullPaths`` (no output) and
+Only ``DirectoryPaths`` stores what autofit writes. ``NullPaths`` (no output) and
 ``DatabasePaths`` (results live in the database) make ``save`` a no-op and ``load``
 return ``None``, as their ``save_search_internal`` / ``load_search_internal`` always
-have.
+have. A file which the backend writes itself is in the output folder of a
+``DatabasePaths`` fit too, so that the fit can resume. A resume state is deleted once
+the fit has completed.
 """
 import datetime as dt
 import logging
@@ -72,12 +74,12 @@ CLAIM_FILENAME = ".moving_aside"
 PROBE_ATTEMPTS = 5
 
 
-def _directory(paths) -> Optional[Path]:
+def _directory(paths, stored_if: str = "stores_search_internal") -> Optional[Path]:
     """
-    The ``search_internal`` folder of ``paths``, or ``None`` when ``paths`` stores no
-    internal state (``NullPaths``, ``DatabasePaths``).
+    The ``search_internal`` folder of ``paths``, or ``None`` when ``paths`` does not store
+    this kind of internal state there (``Checkpointer.stored_if``).
     """
-    if paths is None or not getattr(paths, "stores_search_internal", True):
+    if paths is None or not getattr(paths, stored_if, True):
         return None
     try:
         directory = getattr(paths, "search_internal_path", None)
@@ -265,7 +267,10 @@ def _release(directory: Path):
 
 
 def quarantine_search_internal(
-    paths, reason=None, confirm: Optional[Callable[[], bool]] = None
+    paths,
+    reason=None,
+    confirm: Optional[Callable[[], bool]] = None,
+    stored_if: str = "stores_search_internal",
 ) -> Optional[Path]:
     """
     Move the ``search_internal/`` folder of ``paths`` aside to
@@ -278,8 +283,10 @@ def quarantine_search_internal(
 
     If ``confirm`` is given, the folder is first claimed, so that no other job can move or
     replace it, and is only moved if ``confirm()`` is then still true.
+
+    ``stored_if`` is that of the damaged file's strategy (``Checkpointer.stored_if``).
     """
-    directory = _directory(paths)
+    directory = _directory(paths, stored_if=stored_if)
     if directory is None or not directory.exists():
         return None
 
@@ -347,6 +354,7 @@ def resume_state_usable(paths, resume_state: "Checkpointer") -> bool:
             paths,
             reason=error,
             confirm=lambda: resume_state.version(paths) == version,
+            stored_if=resume_state.stored_if,
         ):
             return False
 
@@ -388,6 +396,9 @@ class Checkpointer:
 
     kind = "abstract"
 
+    # The attribute of ``paths`` which says whether the file is stored under them.
+    stored_if = "stores_search_internal"
+
     # Whether an error raised by the probe says that the file is damaged.
     shows_damage = staticmethod(pickle_shows_damage)
 
@@ -399,7 +410,7 @@ class Checkpointer:
         """
         The file's full path, or ``None`` when ``paths`` stores no internal state.
         """
-        directory = _directory(paths)
+        directory = _directory(paths, stored_if=self.stored_if)
         if directory is None:
             return None
         return directory / self.filename
@@ -619,6 +630,9 @@ class NativeFileCheckpointer(Checkpointer):
     """
 
     kind = "native"
+
+    # The backend writes the file wherever it can checkpoint, e.g. with a database.
+    stored_if = "supports_checkpointing"
 
     def __init__(
         self,

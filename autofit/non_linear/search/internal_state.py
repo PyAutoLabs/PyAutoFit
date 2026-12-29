@@ -69,7 +69,12 @@ class SearchInternalStateMixin:
         calls this after every chunk; their resume state is ``None``.
         """
         self.checkpointer.finalize(self.paths, search_internal)
+        self._discard_resume_state()
 
+    def _discard_resume_state(self):
+        """
+        Delete the resume state of a completed fit, unless it is also the archive.
+        """
         resume_state = self.resume_state
         if (
             resume_state is not None
@@ -81,13 +86,17 @@ class SearchInternalStateMixin:
     def finalize_search_internal(self, search_internal):
         """
         Archive ``search_internal`` (``output_search_internal``) when the search retains
-        its internal state, otherwise remove the ``search_internal`` folder.
+        its internal state, otherwise remove the ``search_internal`` folder. A database
+        fit stores no archive, so only its resume state is deleted.
 
         Run before ``.completed`` is written (``_complete_fit``), so a failure here
         leaves the fit resumable.
         """
         if not self.retains_search_internal:
             self.logger.info("Removing search internal folder.")
+            if search_internal is not None:
+                # The paths of a database fit remove nothing.
+                self._discard_resume_state()
             self.paths.remove_search_internal()
         elif search_internal is not None:
             self.output_search_internal(search_internal=search_internal)
