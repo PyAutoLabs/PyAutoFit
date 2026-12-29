@@ -70,9 +70,13 @@ def test_a_database_fit_with_several_updates_finishes(session, cls, settings):
 @pytest.mark.parametrize("cls, settings", SEARCHES)
 @pytest.mark.parametrize("first_uses_database", [True, False])
 @pytest.mark.parametrize("second_uses_database", [True, False])
-def test_a_stopped_fit_is_resumed(
+def test_a_fit_which_follows_a_stopped_one_finishes(
     session, cls, settings, first_uses_database, second_uses_database, monkeypatch
 ):
+    """
+    It resumes from the checkpoint, except that ``DynestyStatic`` with a database starts again
+    (``DatabasePaths.stores_search_internal``).
+    """
     search, result = _fit(
         cls,
         settings,

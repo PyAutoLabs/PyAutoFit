@@ -559,11 +559,17 @@ class FactorGraphModel(AbstractDeclarativeFactor):
 
     def check_is_flat(self):
         """
-        Raise if one of the factors is itself a ``FactorGraphModel``. The likelihood of such
+        Raise if one of the factors is itself a ``FactorGraphModel``, here or in a graph
+        which is the analysis of a factor. The likelihood of such
         a graph can be evaluated, but it cannot be fitted: results, output folders and
         expectation propagation are made for each factor, which must have one analysis.
         """
         from autofit import exc
+
+        for factor in self._flat_factors():
+            analysis = getattr(factor, "__dict__", {}).get("analysis")
+            if isinstance(analysis, FactorGraphModel):
+                analysis.check_is_flat()
 
         nested = [
             factor.name

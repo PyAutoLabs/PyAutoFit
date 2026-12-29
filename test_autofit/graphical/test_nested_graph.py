@@ -68,6 +68,30 @@ def test_a_graph_added_later_is_refused(factors):
         _search().fit(model=graph.global_prior_model, analysis=graph)
 
 
+def test_a_nested_graph_which_is_the_analysis_of_a_factor_is_refused(nested, factors):
+    graph = af.FactorGraphModel(
+        af.AnalysisFactor(prior_model=nested.global_prior_model, analysis=nested),
+        factors[0],
+        use_jax=False,
+    )
+
+    with pytest.raises(exc.SearchException, match="outer cannot be fitted"):
+        _search().fit(model=graph.global_prior_model, analysis=graph)
+
+
+def test_a_flat_graph_which_is_the_analysis_of_a_factor_is_fitted(factors):
+    flat = af.FactorGraphModel(*factors[:2], use_jax=False)
+    graph = af.FactorGraphModel(
+        af.AnalysisFactor(prior_model=flat.global_prior_model, analysis=flat),
+        factors[2],
+        use_jax=False,
+    )
+
+    result = _search().fit(model=graph.global_prior_model, analysis=graph)
+
+    assert len(result) == 2
+
+
 def test_expectation_propagation_is_refused(nested):
     with pytest.raises(exc.SearchException, match="cannot be fitted"):
         nested.optimise(af.LaplaceOptimiser())
