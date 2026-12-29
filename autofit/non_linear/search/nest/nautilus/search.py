@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import multiprocessing
 import numpy as np
 import logging
 import os
@@ -23,7 +22,11 @@ from autofit.non_linear.checkpoint import (
     quarantine_search_internal,
 )
 from autofit.non_linear.parallel import fork_context
-from autofit.non_linear.parallel.watched import WatchedPool
+from autofit.non_linear.parallel.watched import (
+    WatchedPool,
+    is_result_lost,
+    lost_result_error,
+)
 from autofit.non_linear.status.signals import exit_held
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import WEIGHTED
@@ -197,14 +200,20 @@ class _LikelihoodWorkerPool:
 
         result = self._pool.map_async(likelihood_worker, iterable)
 
-        while True:
-            try:
-                return result.get(timeout=LIKELIHOOD_POOL_POLL_INTERVAL)
-            except multiprocessing.TimeoutError:
-                # Not done yet — which is the normal case for a long chunk of
-                # likelihood evaluations, and also exactly what a hang looks
-                # like. Only the worker check can tell them apart.
+        # `get` with a timeout is not used to wait: it raises a `TimeoutError` if the
+        # result is not ready, but also if the likelihood raised one.
+        while not result.ready():
+            result.wait(LIKELIHOOD_POOL_POLL_INTERVAL)
+            if not result.ready():
+                # The normal case for a long chunk of likelihood evaluations, and
+                # also exactly what a hang looks like. Only these checks can tell
+                # them apart.
                 self._check_workers_alive()
+                if is_result_lost(self._pool, result):
+                    self._pool.terminate()
+                    raise lost_result_error()
+
+        return result.get()
 
     def _check_workers_alive(self):
         """

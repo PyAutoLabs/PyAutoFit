@@ -13,6 +13,28 @@ WORKER_CHECK_INTERVAL = 1.0
 TERMINATE_TIMEOUT = 2.0
 
 
+def is_result_lost(pool, result) -> bool:
+    """
+    Whether the thread which receives the results of a `multiprocessing.Pool` has ended, so
+    that `result` can never arrive. It ends if a result, or the exception a job raised, cannot
+    be unpickled.
+    """
+    receiver = getattr(pool, "_result_handler", None)
+    return receiver is not None and not receiver.is_alive() and not result.ready()
+
+
+def lost_result_error() -> JobError:
+    """
+    The `JobError` for a pool whose results can no longer be received (`is_result_lost`).
+    """
+    return JobError(
+        "A worker process of the pool returned a result, or raised an exception, that "
+        "could not be unpickled, so the pool cannot continue. The error that unpickling "
+        "raised is usually printed above. number_of_cores=1 uses no worker processes and shows "
+        "the underlying error."
+    )
+
+
 class WatchedPool:
     def __init__(self, pool):
         """
@@ -105,19 +127,11 @@ class WatchedPool:
 
     def _check_results_received(self, result):
         """
-        Stop the pool and raise a `JobError` if the thread which receives its results has
-        ended, so that `result` can never arrive.
+        Stop the pool and raise a `JobError` if `result` can never arrive.
         """
-        receiver = getattr(self.pool, "_result_handler", None)
-        if receiver is None or receiver.is_alive() or result.ready():
-            return
-        self.terminate()
-        raise JobError(
-            "A worker process of the pool returned a result, or raised an exception, that "
-            "could not be unpickled, so the pool cannot continue. The error that unpickling "
-            "raised was printed above. number_of_cores=1 uses no worker processes and shows "
-            "the underlying error."
-        )
+        if is_result_lost(self.pool, result):
+            self.terminate()
+            raise lost_result_error()
 
     def close(self):
         """
