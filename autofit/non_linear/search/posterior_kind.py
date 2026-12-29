@@ -297,7 +297,9 @@ class PointDefaults(PosteriorDefaults):
     def clipper_for(clipper=None):
         """
         The search's clipper, the no-op ``ClipperNone`` by default: enforcing prior
-        support changes where a search converges, so it is opt-in.
+        support changes where a search converges, so it is opt-in. The multi-start
+        gradient searches have another default for a model which declares a ball
+        (``AbstractMultiStartGradient.clipper_for_model``).
         """
         from autofit.non_linear.clipper import ClipperNone
 

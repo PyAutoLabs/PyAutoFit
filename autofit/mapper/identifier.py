@@ -155,6 +155,18 @@ def identifier_from_description(description: str) -> str:
     return md5(".".join(description.split("\n")).encode("utf-8")).hexdigest()
 
 
+def settings_for_model(search, model):
+    """
+    The search with the settings it fits ``model`` with, which are those to hash. A search
+    has a ``for_model`` method if the default of a setting depends on the model
+    (``AbstractMultiStartGradient.for_model``). Any other object is returned as it is.
+    """
+    for_model = getattr(type(search), "for_model", None)
+    if for_model is None or model is None:
+        return search
+    return for_model(search, model)
+
+
 class Identifier:
     def __init__(self, obj, analysis_tag: Optional[str] = None):
         """

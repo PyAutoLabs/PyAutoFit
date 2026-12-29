@@ -185,12 +185,12 @@ def test__pickled_fitness_still_rejects():
         (af.BFGS, False),
         (af.LBFGS, False),
         (af.MultiStartAdam, False),
-        (af.BlackJAXNUTS, False),
-        (af.SMC, False),
+        (af.BlackJAXNUTS, True),
+        (af.SMC, True),
     ],
 )
-def test__searches_that_use_a_gradient_do_not_apply_it(search_cls, rejects):
-    # What those searches should do with an invalid point is a separate decision.
+def test__minimizers_that_follow_the_gradient_do_not_apply_it(search_cls, rejects):
+    # They keep their points valid themselves (`search/test_valid_models.py`).
     search = search_cls()
     fitness = search.make_fitness(analysis=Analysis(use_jax=True), model=_model())
 

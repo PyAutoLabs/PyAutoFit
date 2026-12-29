@@ -19,6 +19,7 @@ from autofit.mapper.identifier import (
     CUSTOM_IDENTIFIER_FILE,
     Identifier,
     IdentifierField,
+    settings_for_model,
 )
 from autofit.non_linear.paths.cache_files import (
     CacheFiles,
@@ -428,6 +429,14 @@ class AbstractPaths(ABC):
         return self._non_linear_name
 
     @property
+    def search_for_model(self):
+        """
+        The search with the settings it fits this model with, which the identifier and
+        ``search.json`` describe (``settings_for_model``).
+        """
+        return settings_for_model(self.search, self.model)
+
+    @property
     def _identifier(self):
         if self.__custom_identifier is not None:
             return self.__custom_identifier
@@ -437,7 +446,7 @@ class AbstractPaths(ABC):
                     "Generating identifier without both model and search having been set."
                 )
 
-            identifier_list = [self.search, self.model]
+            identifier_list = [self.search_for_model, self.model]
 
             if self.unique_tag is not None:
                 identifier_list.append(self.unique_tag)

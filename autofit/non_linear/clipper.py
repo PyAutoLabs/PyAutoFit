@@ -119,8 +119,9 @@ class AbstractClipper(ABC):
     model's priors.
 
     Subclasses are pluggable per-search, exactly like
-    :class:`~autofit.non_linear.initializer.AbstractInitializer`, and the default
-    is :class:`ClipperNone` so that behaviour is unchanged until a user opts in.
+    :class:`~autofit.non_linear.initializer.AbstractInitializer`. The default is
+    :class:`ClipperNone`, except that the multi-start gradient searches use
+    :class:`ClipperPriorBoxJoint` for a model with a class that declares a ball.
     """
 
     @abstractmethod
@@ -188,7 +189,8 @@ class AbstractClipper(ABC):
 
 class ClipperNone(AbstractClipper):
     """
-    The no-op clipper, and **the default**.
+    The no-op clipper, and the default (see :class:`AbstractClipper` for the
+    exception).
 
     Bounds are ``±inf`` and ``project`` is the identity, so a search configured
     with this is bit-identical to one with no clipper concept at all. Searches
@@ -682,6 +684,9 @@ class ClipperPriorBoxJoint(ClipperPriorBox):
                 xp.ones_like(r),
             )
 
+            # The minimum, because a parameter linked between two components is in
+            # two balls: the ball which shrinks it more is inside the other one.
+            #
             # Built by broadcasting a one-hot selector rather than by scattering
             # into `factor`, so the same code runs under numpy and under a JAX
             # trace (where arrays are immutable) with no `.at` and no
@@ -690,7 +695,9 @@ class ClipperPriorBoxJoint(ClipperPriorBox):
                 selector = xp.asarray(
                     np.arange(projected.shape[-1]) == index,
                 )
-                factor = xp.where(selector, pair_factor[..., None], factor)
+                factor = xp.where(
+                    selector, xp.minimum(factor, pair_factor[..., None]), factor
+                )
                 shrunk = shrunk | selector
 
         projected_ball = projected * factor

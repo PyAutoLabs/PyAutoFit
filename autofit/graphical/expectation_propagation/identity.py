@@ -9,7 +9,7 @@ import json
 from typing import Dict, List, Optional
 
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.mapper.identifier import Identifier
+from autofit.mapper.identifier import Identifier, settings_for_model
 
 
 def ep_identity_from(factors: List[Factor], optimisers: Dict, updater) -> List[str]:
@@ -67,7 +67,8 @@ def ep_identity_from(factors: List[Factor], optimisers: Dict, updater) -> List[s
         if isinstance(factor, ExactModelFactor):
             # Its settings and data are not in the model.
             identity.extend(factor.identity)
-        identity.extend(Identifier(optimisers[factor]).hash_list)
+        optimiser = settings_for_model(optimisers[factor], model)
+        identity.extend(Identifier(optimiser).hash_list)
 
     for factor in sorted(prior_factors, key=lambda factor: number_of(factor.prior)):
         identity.extend([type(factor).__name__, f"prior_{number_of(factor.prior)}"])
