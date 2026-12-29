@@ -1,5 +1,5 @@
 """
-The searches which follow a gradient do not finish at a model that its class declares invalid.
+The searches which use a gradient do not finish at a model that its class declares invalid.
 
 The likelihood of the toy model rises towards the edge of a disk and is flat beyond it, as that of an elliptical
 profile is in its `ell_comps`, so nothing in the likelihood brings a search back.
@@ -328,3 +328,43 @@ class TestBallPenalty:
             assert (result.fun, result.nit) == (0.0, 9)
         else:
             assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "make_search",
+    [
+        lambda: af.BlackJAXNUTS(num_warmup=200, num_samples=300, seed=1),
+        lambda: af.SMC(num_particles=200, num_mcmc_steps=10, seed=1),
+    ],
+    ids=["nuts", "smc"],
+)
+class TestSamplers:
+    def test__store_no_sample_beyond_the_limit(self, make_search):
+        pytest.importorskip("blackjax")
+
+        result = make_search().fit(
+            model=make_model(), analysis=Analysis(use_jax=True)
+        )
+        samples = result.samples
+        values = magnitudes(samples.parameter_lists)
+        weights = np.asarray(samples.weight_list)
+
+        assert weights[values >= 1.0].sum() == 0.0
+        # The posterior is near the limit, so that the chains reach it.
+        assert values[weights > 0.0].max() > 0.95
+        assert isinstance(result.instance, Disk)
+
+    def test__model_that_declares_nothing_has_the_same_computation(self, make_search):
+        jax = pytest.importorskip("jax")
+        pytest.importorskip("blackjax")
+
+        def computation(rejects=None):
+            fitness = make_search().make_fitness(
+                analysis=Analysis(use_jax=True), model=make_model(Plain)
+            )
+            if rejects is not None:
+                assert fitness.reject_invalid_models is not rejects
+                fitness.reject_invalid_models = rejects
+            return str(jax.make_jaxpr(jax.value_and_grad(fitness.call))(np.zeros(3)))
+
+        assert computation() == computation(rejects=False)

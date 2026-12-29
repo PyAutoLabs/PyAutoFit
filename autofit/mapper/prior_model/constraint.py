@@ -100,8 +100,10 @@ is separate from ``__model_constraint__``, whose threshold is the one that suits
 optimizer (``0.999`` above).
 
 :class:`~autofit.non_linear.fitness.Fitness` returns the resample figure of merit for
-a point where it is ``False``. The searches that differentiate the likelihood do not
-apply it, because a rejection has no gradient.
+a point where it is ``False``. The minimizers that follow the gradient (``BFGS``,
+``LBFGS`` and the multi-start searches) do not apply it, because a rejection has no
+gradient. They stay inside the balls that the class declares instead: declare the disk as
+a ball too, or those searches can finish at an invalid model.
 """
 
 import numpy as np

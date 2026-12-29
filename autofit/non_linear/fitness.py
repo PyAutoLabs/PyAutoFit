@@ -322,8 +322,8 @@ class Fitness:
         reject_invalid_models
             Whether a JAX analysis returns the resample figure of merit for parameters that a class of the
             model declares invalid with `__model_valid__` (`autofit.mapper.prior_model.constraint`). NumPy
-            always rejects them, because the class raises. `False` for the searches that differentiate the
-            likelihood.
+            always rejects them, because the class raises. `False` for the minimizers that follow the
+            gradient of the likelihood, which keep their points valid themselves.
         lh_batch_size
             The likelihood batch width: how many model evaluations the search sends the batched objective at
             once, which is what drives VRAM use. Nautilus sets it to `n_batch`; `Analysis.print_vram_use`
