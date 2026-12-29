@@ -133,7 +133,9 @@ class FitContext:
             # A batched objective returns an array.
             for value in (figure_of_merit, np.ravel(self.fitness(parameters))[0])
         )
-        if np.isclose(old, new, equal_nan=True):
+        # The absolute tolerance is for a likelihood near 0, whose rounding error can be larger
+        # than the relative one. A false alarm would throw the progress of the fit away.
+        if np.isclose(old, new, atol=1.0e-3, equal_nan=True):
             return None
 
         return exc.SearchException(
