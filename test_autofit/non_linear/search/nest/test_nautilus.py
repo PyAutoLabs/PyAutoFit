@@ -908,6 +908,10 @@ def _sampler_pool_after_a_worker_dies(phase):
     """
     Run nautilus on two workers which kill themselves on their first training or
     drawing job; returns the exception and the seconds it took.
+
+    The pool is a `WatchedPool`, as in a fit. `multiprocessing.Pool.terminate` can block
+    forever here: it joins the thread which sends the jobs, and that thread can be stuck
+    sending a large one (a bound with its networks) which no worker is left to read.
     """
     import os
     import signal
@@ -918,6 +922,7 @@ def _sampler_pool_after_a_worker_dies(phase):
     from nautilus.pool import initialize_worker
 
     from autofit.non_linear.parallel import fork_context
+    from autofit.non_linear.parallel.watched import WatchedPool
     from autofit.non_linear.search.nest.nautilus import search as nautilus_search
 
     nautilus_search.LIKELIHOOD_POOL_POLL_INTERVAL = 0.1
@@ -936,8 +941,10 @@ def _sampler_pool_after_a_worker_dies(phase):
     else:
         NautilusBound.reset = dies_in_worker(NautilusBound.reset)
 
-    pool = fork_context().Pool(
-        2, initializer=initialize_worker, initargs=(_corner_likelihood,)
+    pool = WatchedPool(
+        fork_context().Pool(
+            2, initializer=initialize_worker, initargs=(_corner_likelihood,)
+        )
     )
     start = time.time()
 
