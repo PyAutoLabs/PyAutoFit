@@ -256,7 +256,8 @@ def log_fit_start(search, analysis):
 
 def restore_output(search, analysis):
     """
-    Point ``search.paths`` at this fit's output and make it resumable: set the
+    Refuse a graph which holds another graph (``preflight.check_graph_is_flat``), then
+    point ``search.paths`` at this fit's output and make it resumable: set the
     identifier's ``unique_tag`` and ``analysis_tag`` (``Analysis.identifier_tag``),
     refuse an output recorded with another analysis tag
     (``AbstractPaths.check_analysis_tag``) or a database row of another name
@@ -270,6 +271,9 @@ def restore_output(search, analysis):
     refused resume or reload leaves it untouched.
     """
     from autofit.non_linear.analysis import identifier_tag_of
+    from autofit.non_linear.search.preflight import check_graph_is_flat
+
+    check_graph_is_flat(analysis)
 
     search.paths.unique_tag = search.unique_tag
     search.paths.analysis_tag = identifier_tag_of(analysis)

@@ -303,10 +303,6 @@ class NonLinearSearch(
         """The body of ``fit``, inside its status record (``status_recorded``)."""
         self.check_model(model=model)
 
-        from autofit.non_linear.search import preflight
-
-        preflight.check_graph_is_flat(analysis)
-
         # Per-fit (`resolve_fit_parallel`); cleared so a reuse never reports a stale count.
         self._parallel_summary = self._parallel_resolution = None
 
