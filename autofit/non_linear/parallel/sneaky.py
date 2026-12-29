@@ -9,6 +9,7 @@ from typing import Iterable, Optional, Callable
 from autonerves import conf
 
 from autofit.non_linear.paths.abstract import AbstractPaths
+from autofit.non_linear.status.signals import exit_held
 from .context import fork_context
 from .process import (
     AbstractJob,
@@ -251,8 +252,16 @@ class SneakyPool:
             for number in range(processes)
         ]
         self._closed = False
-        for process in self.processes:
-            process.start()
+        try:
+            with exit_held():
+                for process in self.processes:
+                    process.start()
+        except BaseException:
+            # The caller does not get this pool, so nothing else stops its processes.
+            self._processes = [p for p in self._processes if p.pid is not None]
+            self.terminate()
+            self.join()
+            raise
 
     @property
     def processes(self):

@@ -286,6 +286,31 @@ def test_nothing_is_raised_after_the_fit(exit_is_repeated_fast):
     assert threading.active_count() == n_threads
 
 
+@needs_usr1
+def test_the_exit_is_held_until_the_end_of_a_block(exit_is_repeated_fast):
+    status = FakeStatus()
+    restore = signals.install(status)
+    done = []
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            with signals.exit_held():
+                with signals.exit_held():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    # Nor is it repeated here.
+                    _run_python(0.2)
+                done.append("inner block")
+            done.append("after the blocks")
+    finally:
+        restore()
+    assert exit_info.value.code == 143
+    assert done == ["inner block"]
+    assert status.signals == ["SIGTERM"]
+
+    with signals.exit_held():
+        done.append("without a signal")
+    assert done == ["inner block", "without a signal"]
+
+
 def test_exceptions_which_are_each_others_context(monkeypatch):
     first, second = KeyError(), ValueError()
     first.__context__, second.__context__ = second, first
