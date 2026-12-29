@@ -305,9 +305,9 @@ def test_graph_inside_a_graph_cannot_be_fitted(output_directory):
     outer.add(inner)
 
     search = af.Drawer(name="graph_inside_a_graph", total_draws=5)
-    with pytest.raises(af.exc.SearchException, match=r"itself \(inner\)"):
+    with pytest.raises(af.exc.SearchException, match=r"another FactorGraphModel \(inner\)"):
         search.fit(model=outer.global_prior_model, analysis=outer)
     assert not list(search.paths.output_path.rglob("*.json"))
 
-    with pytest.raises(af.exc.SearchException, match=r"itself \(inner\)"):
+    with pytest.raises(af.exc.SearchException, match=r"another FactorGraphModel \(inner\)"):
         outer.optimise(af.LaplaceOptimiser())

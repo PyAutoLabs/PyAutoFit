@@ -174,37 +174,6 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             f"{listing}. Every analysis in the graph must return the same tag."
         )
 
-    def check_not_nested(self):
-        """
-        Raise ``SearchException`` if a factor of this graph is a graph itself.
-
-        The likelihood of such a graph can be evaluated, but it cannot be fitted: the
-        output, the results and expectation propagation have one entry for each factor,
-        which has to have an analysis or a closed form update.
-        """
-        nested = [
-            factor.name
-            for factor in self._flat_factors()
-            if isinstance(factor, FactorGraphModel)
-        ]
-        if nested:
-            from autofit import exc
-
-            raise exc.SearchException(
-                f"The FactorGraphModel {self.name} has a factor which is a "
-                f"FactorGraphModel itself ({', '.join(nested)}), which cannot be fitted. "
-                f"Give the factors of the inner graph to one graph instead: "
-                f"FactorGraphModel(*inner_factors, *other_factors)."
-            )
-
-    @property
-    def graph(self):
-        """
-        The complete graph made by combining all factors and priors
-        """
-        self.check_not_nested()
-        return super().graph
-
     def factors_disagreeing_on_backend(self) -> List[str]:
         """
         The names of the factors whose ``is_jax`` differs from the graph's.
@@ -273,7 +242,7 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         -------
         This graph, its factors now holding their modified analyses.
         """
-        self.check_not_nested()
+        self.check_is_flat()
 
         for i, factor in self._indexed_analysis_factors():
             child_paths = paths.for_sub_analysis(
