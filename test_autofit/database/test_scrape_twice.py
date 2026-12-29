@@ -144,11 +144,11 @@ def test__grid_search_which_was_made_again(session, output_directory):
     assert all(cell.max_log_likelihood > 20.0 for cell in grid.children)
 
 
-def test__grid_search_which_was_not_finished(session, output_directory):
+def test__grid_search_which_was_not_finished(session, output_directory, tmp_path):
     """The cell and the end of the grid search are added to its row."""
     _grid("lens")
     cell = _first_cell(output_directory)
-    kept = output_directory.parent / "kept"
+    kept = tmp_path / "kept"
     shutil.move(cell, kept)
     completed = cell.parent / ".completed"
     completed.unlink()

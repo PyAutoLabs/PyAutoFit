@@ -247,7 +247,8 @@ def test_search_samples_the_cavity(name, monkeypatch):
     SUPPORTED[name](monkeypatch, name, cls)
 
     with pytest.raises(_Seen) as info:
-        cls().optimise(factor_approx)
+        # Seeded, or a start point further out than the limit below is drawn now and then.
+        cls(seed=1).optimise(factor_approx)
     seen = info.value
 
     units = np.random.default_rng(1).uniform(0.02, 0.98, size=(20, len(cavity)))

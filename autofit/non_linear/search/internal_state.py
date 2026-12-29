@@ -63,7 +63,7 @@ class SearchInternalStateMixin:
         """
         Archive ``search_internal`` through the search's ``checkpointer`` and, once a
         fit has completed, discard its resume state (there is nothing left to
-        resume).
+        resume). With a database there is no archive, so the resume state is kept.
 
         ``_fit`` of the searches that archive mid-run (BlackJAX NUTS, SMC) also
         calls this after every chunk; their resume state is ``None``.
@@ -73,6 +73,7 @@ class SearchInternalStateMixin:
         resume_state = self.resume_state
         if (
             resume_state is not None
+            and getattr(self.paths, "stores_search_internal", True)
             and not resume_state.retain_after_completion
             and resume_state.filename != self.checkpointer.filename
         ):

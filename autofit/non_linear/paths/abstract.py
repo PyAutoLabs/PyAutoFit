@@ -129,8 +129,9 @@ class AbstractPaths(ABC):
     stores_search_internal = True
     """
     Whether the search's internal state (``autofit.non_linear.checkpoint``) is
-    stored on disk under ``search_internal/``. ``NullPaths`` (no output) and
-    ``DatabasePaths`` (results live in the database) store none.
+    stored on disk under ``search_internal/`` by autofit. ``NullPaths`` (no output) and
+    ``DatabasePaths`` (results live in the database) store none. The checkpoint files
+    of the backends are not part of this (``supports_checkpointing``).
     """
 
     has_timer = True
@@ -142,7 +143,8 @@ class AbstractPaths(ABC):
     supports_checkpointing = True
     """
     Whether a backend may write and resume from its own checkpoint file under these
-    paths (Dynesty, Nautilus). ``NullPaths`` (no output) does not.
+    paths (Dynesty, Nautilus, Emcee). ``NullPaths`` (no output) does not.
+    ``DatabasePaths`` does: the file is in the output folder.
     """
 
     def __init__(

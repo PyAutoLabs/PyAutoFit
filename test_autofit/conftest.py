@@ -36,15 +36,15 @@ def _output_directory() -> Path:
     """
     The output folder fits write to during the tests.
 
-    Serially it is ``test_autofit/output``. Under pytest-xdist each worker gets its own
-    ``test_autofit/output/xdist_<worker>`` (git-ignored with the rest of ``output``), because the
-    autouse ``do_remove_output`` empties the output folder after every test and, if the
-    folder were shared, would delete another worker's fit mid-write (PyAutoFit#1833).
+    Every run, and every worker of pytest-xdist in it, has its own folder in
+    ``test_autofit/output`` (which is git-ignored). The autouse ``do_remove_output`` empties the
+    folder after every test and, if it were shared, would delete another worker's fit mid-write
+    (PyAutoFit#1833), or that of another run in the same checkout.
     """
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    if worker == "master":
-        return directory / "output"
-    return directory / "output" / f"xdist_{worker}"
+    # In the environment, so that the workers and the fresh interpreters of a run have the same.
+    run = os.environ.setdefault("PYAUTOFIT_TEST_RUN", str(os.getpid()))
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    return directory / "output" / f"{run}_{worker}"
 
 
 output_directory_path = _output_directory()
@@ -196,9 +196,15 @@ def make_test_directory():
 @pytest.fixture(name="output_directory", scope="session")
 def make_output_directory():
     output_directory_path.mkdir(parents=True, exist_ok=True)
+    for path in output_directory_path.parent.iterdir():
+        # Left by a run which was killed. The folder of a run changes with every test.
+        try:
+            if path.is_dir() and time.time() - path.stat().st_mtime > 24 * 60 * 60:
+                shutil.rmtree(path, ignore_errors=True)
+        except FileNotFoundError:
+            pass
     yield output_directory_path
-    if output_directory_path != directory / "output":
-        shutil.rmtree(output_directory_path, ignore_errors=True)
+    shutil.rmtree(output_directory_path, ignore_errors=True)
 
 
 @pytest.fixture(name="remove_output", scope="session")
@@ -252,13 +258,25 @@ def make_session():
     engine.dispose()
 
 
-@pytest.fixture(autouse=True, scope="session")
-def remove_logs():
-    yield
-    for d, _, files in os.walk(directory):
+def remove_log_files():
+    """
+    Remove the log files which the tests left outside the output folders.
+
+    Those in ``test_autofit/output`` are left alone. A pytest-xdist worker does this when it has
+    no more tests, while the others still run, and would delete the ``search.log`` of their fits.
+    """
+    for d, folders, files in os.walk(directory):
+        if Path(d) == directory and "output" in folders:
+            folders.remove("output")
         for file in files:
             if file.endswith(".log"):
                 os.remove(Path(d) / file)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def remove_logs():
+    yield
+    remove_log_files()
 
 
 @pytest.fixture(autouse=True)
