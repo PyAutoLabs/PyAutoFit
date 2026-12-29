@@ -211,7 +211,7 @@ def test_an_analysis_without_data_contributes_no_observed_row():
 # -- the factor graph is read once ------------------------------------------
 
 
-def test_the_factor_graph_is_read_exactly_once():
+def test_the_factor_graph_is_read_exactly_once(monkeypatch):
     """
     ``FactorGraphModel.graph`` rebuilds and renames its ``PriorFactor``s on every
     access, so a second read would silently change the names the figure quotes.
@@ -226,11 +226,8 @@ def test_the_factor_graph_is_read_exactly_once():
         reads.append(self)
         return inherited.fget(self)
 
-    type(graph_model).graph = property(_counting)
-    try:
-        spec = GraphSpec.from_model(model)
-    finally:
-        del type(graph_model).graph
+    monkeypatch.setattr(type(graph_model), "graph", property(_counting))
+    spec = GraphSpec.from_model(model)
 
     assert len(reads) == 1
     assert len(spec.draws) == 3

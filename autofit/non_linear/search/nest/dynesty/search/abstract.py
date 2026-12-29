@@ -14,6 +14,7 @@ import warnings
 from autofit import exc
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.checkpoint import pickle_shows_damage
+from autofit.non_linear.fitness import Fitness
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import WEIGHTED
 from autofit.non_linear.samples.nest import SamplesNest
@@ -647,6 +648,27 @@ class AbstractDynesty(NonLinearSearch, ABC):
             return True
 
         return bool(total_iterations == iterations_after_run)
+
+    @staticmethod
+    def give_paths(search_internal, fitness):
+        """
+        Give the paths of this fit to the fitness of a sampler which was restored from a
+        checkpoint. The checkpoint holds the paths of the fit which wrote it, which can be a
+        fit with a database when this one has none, and which never have a database session.
+        """
+        for sampler in (
+            search_internal,
+            # Those which the dynamic sampler uses for the baseline and for a batch.
+            getattr(search_internal, "sampler", None),
+            getattr(search_internal, "batch_sampler", None),
+        ):
+            wrapper = getattr(
+                getattr(sampler, "loglikelihood", None), "loglikelihood", None
+            )
+            # With a pool it is a function of the pool, which holds this fit's fitness.
+            restored = getattr(wrapper, "func", None)
+            if isinstance(restored, Fitness):
+                restored.paths = fitness.paths
 
     def write_uses_pool(self, uses_pool: bool) -> str:
         """
