@@ -674,6 +674,24 @@ class TestJointBall:
         assert mask[0]
         assert mask[1]
 
+    @pytest.mark.parametrize("vector", [[0.9, 0.9, 0.0], [0.9, 0.0, 0.9], [0.9, 0.9, 0.7]])
+    def test__a_parameter_linked_between_two_balls(self, vector):
+        """The point is in both balls, whichever of them it was outside."""
+        a, b = _ball_model(), _ball_model()
+        a.intensity = b.intensity = 1.0
+        b.ell_comps.ell_comps_0 = a.ell_comps.ell_comps_0
+        model = af.Collection(a=a, b=b)
+
+        pairs = model.ball_constraint_index_pairs()
+        assert [pair[:2] for pair in pairs] == [(0, 1), (0, 2)]
+
+        projected, _ = ClipperPriorBoxJoint().project(
+            vector=np.array(vector), model=model
+        )
+        for index_0, index_1, radius in pairs:
+            magnitude = np.hypot(projected[index_0], projected[index_1])
+            assert magnitude <= radius * (1.0 + 1e-12)
+
     def test__a_model_declaring_no_ball_is_the_plain_box_clipper(self):
         """The subclass is opt-in on BOTH sides: nothing happens to a model whose
         classes declare no geometry, so it can be configured globally."""

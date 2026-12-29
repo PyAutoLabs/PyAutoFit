@@ -40,6 +40,9 @@ BlackJAXNUTS           yes        none: a ``-inf`` log posterior is a           
                                   dead lane -- a different mechanism
 =====================  =========  ==============================================  ========
 
+A model with a class that declares a ball (``__model_ball_constraints__``) is a separate
+matter: MultiStart then clips to the box and the ball by default (``test_valid_models.py``).
+
 The defaults are not changed here (that is phase 3 of the prior-support work); the
 tests below pin the mechanisms the table relies on.
 """

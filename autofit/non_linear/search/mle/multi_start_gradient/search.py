@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import inspect
 from types import SimpleNamespace
 from typing import Optional, Sequence, TYPE_CHECKING
@@ -212,10 +213,11 @@ class AbstractMultiStartGradient(NonLinearSearch):
             at full cost with its output discarded, for the rest of the run.
             ``ClipperPriorBox`` projects such a lane back inside instead.
 
-            Default ``ClipperNone`` — a no-op, so behaviour is unchanged. Turning
-            enforcement on moves where the search converges and would shift every
-            stored multi-start benchmark, so the default flip is deliberately a
-            separate, re-baselined change.
+            The default depends on the model. If a class of the model declares a
+            ball (``__model_ball_constraints__``, e.g. the ``ell_comps`` disk), it
+            is ``ClipperPriorBoxJoint``: without it a start can go to, and finish
+            at, a model which is not valid. For any other model it is
+            ``ClipperNone``, a no-op. Pass ``ClipperNone()`` to turn it off.
 
             ``ClipperPriorBoxJoint`` additionally projects onto the balls the
             model's classes declare (the ``ell_comps`` disk being the canonical
@@ -226,7 +228,9 @@ class AbstractMultiStartGradient(NonLinearSearch):
             pair a ``log`` / ``logit`` kind or two unequal scales touch is not a
             disk at all and raises. That check runs once against the model at
             the start of ``run`` — not at construction, where there is no model
-            to ask — and always before the first likelihood evaluation.
+            to ask — and always before the first likelihood evaluation. If the
+            clipper is only the default, the fit runs without it and a warning is
+            logged instead.
         scaler
             A per-parameter step scale derived from the priors, applied as a
             change of variables so the rule steps in ``phi = theta / scale`` while
@@ -411,6 +415,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
         """
 
         self.clipper = POINT.clipper_for(clipper)
+        self._clipper_is_default = clipper is None
 
         super().__init__(
             name=name,
@@ -495,6 +500,59 @@ class AbstractMultiStartGradient(NonLinearSearch):
         self.iterations_per_log = int(iterations_per_log)
 
         self.logger.debug(f"Creating {self.optax_method} MultiStartGradient Search")
+
+    # ``False`` for a search pickled before the default depended on the model.
+    _clipper_is_default = False
+
+    def for_model(self, model) -> AbstractMultiStartGradient:
+        """
+        This search with the clipper it fits ``model`` with. It is a copy if that is not
+        its own, so that a search can fit models of both kinds.
+        """
+        clipper = self.clipper_for_model(model)
+        if clipper is self.clipper:
+            return self
+
+        search = copy.copy(self)
+        search.clipper = clipper
+        search._clipper_is_default = False
+        return search
+
+    def clipper_for_model(self, model) -> AbstractClipper:
+        """
+        The clipper given to this search, or by default ``ClipperPriorBoxJoint`` for a model
+        with a class that declares a ball.
+
+        The default is not used if the ``scaler`` or ``bijector`` changes a ball into another
+        shape, which cannot be projected onto (``_step_functions`` then logs a warning).
+        """
+        if not self._clipper_is_default or not model.ball_constraint_index_pairs():
+            return self.clipper
+
+        clipper = ClipperPriorBoxJoint()
+
+        try:
+            self._check_balls(clipper, model)
+        except ValueError:
+            return self.clipper
+
+        return clipper
+
+    def _check_balls(self, clipper, model):
+        """
+        Raise a ``ValueError`` if a ball which the model declares is not a ball in the
+        coordinates of the ``scaler`` or ``bijector``.
+        """
+        scale = bijector = None
+        if not isinstance(self.scaler, ScalerNone):
+            scale = self.scaler.scale_from_model(model=model)
+        elif not isinstance(self.bijector, BijectorNone):
+            bijector = copy.copy(self.bijector)
+            bijector.from_model(model=model)
+
+        clipper.pairs_in_stepped_coordinates(
+            pairs=model.ball_constraint_index_pairs(), scale=scale, bijector=bijector
+        )
 
     def _resolved_gradient_mode(self, analysis) -> str:
         """
@@ -1095,7 +1153,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
         Returns
         -------
         A namespace of ``gradient_mode``, ``has_scaler``, ``has_bijector``,
-        ``has_clipper``, ``scale``, ``scale_jnp``, ``value_and_grad``,
+        ``has_clipper``, ``clipper``, ``scale``, ``scale_jnp``, ``value_and_grad``,
         ``to_physical`` and ``batched_value_and_grad``.
         """
         analysis = fitness.analysis
@@ -1165,7 +1223,19 @@ class AbstractMultiStartGradient(NonLinearSearch):
         # Same short-circuit shape as ``has_constraint``: the default clipper is a
         # no-op, and testing for it here keeps the projection out of the step loop
         # entirely rather than applying an identity every step.
-        has_clipper = not isinstance(self.clipper, ClipperNone)
+        clipper = self.clipper_for_model(model)
+        has_clipper = not isinstance(clipper, ClipperNone)
+
+        if (
+            self._clipper_is_default
+            and not has_clipper
+            and model.ball_constraint_index_pairs()
+        ):
+            self.logger.warning(
+                "The starts of this fit can go to a model which is not valid. They are "
+                "normally moved back, but not with this scaler or bijector, which gives "
+                "the two parameters of a pair a different scale."
+            )
 
         # Per-parameter step scaling (see ``autofit.non_linear.scaler``). The
         # step loop runs in ``phi = theta / scale``; everything OUTSIDE it —
@@ -1202,10 +1272,10 @@ class AbstractMultiStartGradient(NonLinearSearch):
         # Its return value is discarded: the step loop calls `clipper.project`,
         # which re-derives the same restated pairs itself. What is wanted here
         # is only the raise.
-        if isinstance(self.clipper, ClipperPriorBoxJoint) and (
+        if isinstance(clipper, ClipperPriorBoxJoint) and (
             has_scaler or has_bijector
         ):
-            self.clipper.pairs_in_stepped_coordinates(
+            clipper.pairs_in_stepped_coordinates(
                 pairs=model.ball_constraint_index_pairs(),
                 scale=scale if has_scaler else None,
                 bijector=self.bijector if has_bijector else None,
@@ -1275,6 +1345,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
             has_scaler=has_scaler,
             has_bijector=has_bijector,
             has_clipper=has_clipper,
+            clipper=clipper,
             scale=scale,
             scale_jnp=scale_jnp,
             value_and_grad=_value_and_grad,
@@ -1427,6 +1498,11 @@ class AbstractMultiStartGradient(NonLinearSearch):
             value_and_grad_single=jax.jit(_value_and_grad),
             jnp=jnp,
         )
+
+        # A start can be drawn outside a ball. The step loop projects after a step, so
+        # the first evaluation of such a start would be of an invalid model.
+        if step.has_clipper:
+            params, _ = step.clipper.project(vector=params, model=model, xp=jnp)
 
         best_params = np.asarray(params[0])
 
@@ -1724,7 +1800,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
                 # batch every step and reintroduce floating-point drift into
                 # coordinates the clipper had just placed exactly on a bound.
                 if has_clipper:
-                    params, clipped_mask = self.clipper.project(
+                    params, clipped_mask = step.clipper.project(
                         vector=params,
                         model=model,
                         xp=jnp,
@@ -2237,7 +2313,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
             # resumed run reports the whole run's clipping and not just the
             # current process's share — the same reasoning as the ``.get``
             # defaults above.
-            "clipper": type(self.clipper).__name__,
+            "clipper": type(self.clipper_for_model(model)).__name__,
             # Per-parameter step scaling (PyAutoFit#1483), recorded by NAME for
             # the same reasons as the clipper. It is recorded ALWAYS, including
             # the ``ScalerNone`` default, because neither knob enters the search

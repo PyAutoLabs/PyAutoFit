@@ -1153,6 +1153,7 @@ class AbstractPriorModel(AbstractModel):
             tuples = [(("",), self)] + tuples
         return tuples
 
+    @frozen_cache
     def ball_constraint_index_pairs(self):
         """
         The ``(index_0, index_1, radius)`` triples describing every pair of this
@@ -1170,7 +1171,9 @@ class AbstractPriorModel(AbstractModel):
         composed, never on the parameter values, so it is resolved once and
         cached (following :attr:`parameterization`'s convention of an
         underscore-prefixed ``__dict__`` key, which the pytree-flattening and
-        ``ModelInstance`` construction paths both skip). A search resolves it
+        ``ModelInstance`` construction paths both skip). The cache is only used
+        while every path of the model has the prior it had, because an index
+        changes when a prior is replaced or fixed. A search resolves it
         outside its step loop and traces only the arithmetic.
 
         A declared ball is **skipped**, rather than raising, in two cases, both
@@ -1190,9 +1193,11 @@ class AbstractPriorModel(AbstractModel):
         de-duplicated (two components sharing the same linked priors describe one
         ball, not two). Empty when nothing in the model declares one.
         """
+        layout = tuple((path, prior.id) for path, prior in self.path_priors_tuples)
+
         cached = self.__dict__.get("_ball_constraint_index_pairs_cache")
-        if cached is not None:
-            return cached
+        if cached and cached[0] == layout:
+            return cached[1]
 
         from autofit.mapper.prior.tuple_prior import TuplePrior
         from autofit.mapper.prior_model.constraint import ball_constraints_for
@@ -1262,7 +1267,7 @@ class AbstractPriorModel(AbstractModel):
                     pairs.append((indices[0], indices[1], radius))
 
         pairs = tuple(sorted(set(pairs)))
-        self.__dict__["_ball_constraint_index_pairs_cache"] = pairs
+        self.__dict__["_ball_constraint_index_pairs_cache"] = (layout, pairs)
         return pairs
 
     def model_constraint_from_vector(self, vector, xp=np):

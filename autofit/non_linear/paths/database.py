@@ -522,7 +522,7 @@ class DatabasePaths(AbstractPaths):
         self.fit.model = self.model
         if info:
             self.save_json("info", info)
-        self.save_json("search", to_dict(self.search))
+        self.save_json("search", to_dict(self.search_for_model))
         self.save_json("model", to_dict(self.model))
         self.save_analysis_tag()
 

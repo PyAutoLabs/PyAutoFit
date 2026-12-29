@@ -438,7 +438,7 @@ class DirectoryPaths(AbstractPaths):
         if info:
             self.save_json("info", info)
 
-        self.save_json("search", to_dict(self.search))
+        self.save_json("search", to_dict(self.search_for_model))
         try:
             info_start = self.search.initializer.info_from_model(model=self.model)
             self._save_model_start_point(info=info_start)
