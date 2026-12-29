@@ -183,15 +183,16 @@ Per output kind:
 |---|---|---|
 | `DirectoryPaths` (and `SubDirectoryPaths`) | the strategy's file under `files/search_internal/` | the strategy, then the legacy probe |
 | zipped output | restored from the `.zip` by `paths.restore()` | as `DirectoryPaths` |
-| `DatabasePaths` | no-op (results live in the database), except that Emcee's HDF file is written by its backend and kept | `None` |
+| `DatabasePaths` | no-op (results live in the database) | `None` |
 | `NullPaths` | no-op | `None` |
 | summary-only output (no `search_internal/`, e.g. `output.search_internal: false`) | n/a | `FileNotFoundError`, so `samples_from` and `Result.samples` use `samples.csv` |
 
-The resume state is separate. A fit with a database keeps the file its backend writes
-(`NativeFileCheckpointer`: Dynesty, Nautilus, NSS, Emcee) in the output folder while it runs,
-so a stopped fit resumes and a damaged file is moved aside, as without a database. The file is
-deleted when the fit completes, except Emcee's. MultiStart's resume state is written by autofit,
-so with a database it has none and a stopped fit starts again.
+The resume state is separate. The backends of Dynesty, Nautilus and Emcee write their own file
+into the output folder of a fit with a database too, so a stopped fit resumes and a damaged file
+is moved aside, as without a database. The file is kept when the fit completes, as there is no
+archive to replace it (`general.output.remove_files: true` deletes it with the rest of the
+folder). The resume states of NSS and MultiStart are written by autofit, so with a database they
+have none and a stopped fit starts again.
 
 The aggregator never reads the archive: it rebuilds samples from `samples.csv` and
 `samples_info.json["class_path"]`, which A3 leaves unchanged (the golden fixtures in

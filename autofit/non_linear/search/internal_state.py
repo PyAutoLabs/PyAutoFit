@@ -63,21 +63,17 @@ class SearchInternalStateMixin:
         """
         Archive ``search_internal`` through the search's ``checkpointer`` and, once a
         fit has completed, discard its resume state (there is nothing left to
-        resume).
+        resume). With a database there is no archive, so the resume state is kept.
 
         ``_fit`` of the searches that archive mid-run (BlackJAX NUTS, SMC) also
         calls this after every chunk; their resume state is ``None``.
         """
         self.checkpointer.finalize(self.paths, search_internal)
-        self._discard_resume_state()
 
-    def _discard_resume_state(self):
-        """
-        Delete the resume state of a completed fit, unless it is also the archive.
-        """
         resume_state = self.resume_state
         if (
             resume_state is not None
+            and getattr(self.paths, "stores_search_internal", True)
             and not resume_state.retain_after_completion
             and resume_state.filename != self.checkpointer.filename
         ):
@@ -86,17 +82,13 @@ class SearchInternalStateMixin:
     def finalize_search_internal(self, search_internal):
         """
         Archive ``search_internal`` (``output_search_internal``) when the search retains
-        its internal state, otherwise remove the ``search_internal`` folder. A database
-        fit stores no archive, so only its resume state is deleted.
+        its internal state, otherwise remove the ``search_internal`` folder.
 
         Run before ``.completed`` is written (``_complete_fit``), so a failure here
         leaves the fit resumable.
         """
         if not self.retains_search_internal:
             self.logger.info("Removing search internal folder.")
-            if search_internal is not None:
-                # The paths of a database fit remove nothing.
-                self._discard_resume_state()
             self.paths.remove_search_internal()
         elif search_internal is not None:
             self.output_search_internal(search_internal=search_internal)

@@ -43,8 +43,7 @@ Only ``DirectoryPaths`` stores what autofit writes. ``NullPaths`` (no output) an
 ``DatabasePaths`` (results live in the database) make ``save`` a no-op and ``load``
 return ``None``, as their ``save_search_internal`` / ``load_search_internal`` always
 have. A file which the backend writes itself is in the output folder of a
-``DatabasePaths`` fit too, so that the fit can resume. A resume state is deleted once
-the fit has completed.
+``DatabasePaths`` fit too, so that the fit can resume.
 """
 import datetime as dt
 import logging
@@ -627,12 +626,11 @@ class NativeFileCheckpointer(Checkpointer):
     shows_damage
         Whether an error the probe raises says that the file is damaged; defaults to
         ``pickle_shows_damage``. Given as ``hdf5_shows_damage`` for an HDF5 file.
+    stored_if
+        See ``Checkpointer.stored_if``. Given when autofit writes the file (NSS).
     """
 
     kind = "native"
-
-    # The backend writes the file wherever it can checkpoint, e.g. with a database.
-    stored_if = "supports_checkpointing"
 
     def __init__(
         self,
@@ -641,6 +639,7 @@ class NativeFileCheckpointer(Checkpointer):
         retain_after_completion: bool = False,
         probe: Optional[Callable[[Path], Any]] = None,
         shows_damage: Callable[[Exception], bool] = pickle_shows_damage,
+        stored_if: str = "supports_checkpointing",
     ):
         super().__init__(
             filename=filename, retain_after_completion=retain_after_completion
@@ -648,6 +647,8 @@ class NativeFileCheckpointer(Checkpointer):
         self.loader = loader
         self.prober = probe
         self.shows_damage = shows_damage
+        # The backend writes its file wherever it can checkpoint, e.g. with a database.
+        self.stored_if = stored_if
 
     def _probe(self, path: Path):
         if self.prober is not None:

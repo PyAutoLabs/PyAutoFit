@@ -143,8 +143,8 @@ class AbstractPaths(ABC):
     supports_checkpointing = True
     """
     Whether a backend may write and resume from its own checkpoint file under these
-    paths (Dynesty, Nautilus, NSS, Emcee). ``NullPaths`` (no output) does not.
-    ``DatabasePaths`` does: the file is in the output folder until the fit completes.
+    paths (Dynesty, Nautilus, Emcee). ``NullPaths`` (no output) does not.
+    ``DatabasePaths`` does: the file is in the output folder.
     """
 
     def __init__(

@@ -129,15 +129,8 @@ def test_a_damaged_checkpoint_is_moved_aside(
     assert moved.read_bytes() == damaged
 
 
-@pytest.mark.parametrize("is_kept", [True, False])
-def test_a_finished_fit_leaves_no_checkpoint(session, fit, is_kept, monkeypatch):
-    """
-    With and without the ``output.search_internal`` setting, which is about the archive. A
-    database has none.
-    """
-    monkeypatch.setattr(af.DynestyStatic, "retains_search_internal", is_kept)
+@pytest.mark.parametrize("search_cls", [af.NSS, af.MultiStartAdam])
+def test_nothing_is_stored_for_a_resume_state_which_autofit_writes(session, search_cls):
+    paths = af.DatabasePaths(session=session, name="resume")
 
-    search, _, _ = fit(*DYNESTY_STATIC, session)
-
-    assert not _checkpoint_of(search).exists()
-    assert not list(search.paths.output_path.rglob("search_internal.dill"))
+    assert search_cls.resume_state.path(paths) is None
