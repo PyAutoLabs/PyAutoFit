@@ -274,16 +274,19 @@ def test_the_exit_is_not_raised_again_while_the_fit_shuts_down(exit_is_repeated_
 
 @needs_usr1
 def test_nothing_is_raised_after_the_fit(exit_is_repeated_fast):
-    n_threads = threading.active_count()
+    def is_exit_repeated():
+        return "autofit-exit" in [thread.name for thread in threading.enumerate()]
+
     restore = signals.install(FakeStatus())
     try:
         with pytest.raises(SystemExit):
             os.kill(os.getpid(), signal.SIGTERM)
             _run_python(5.0)
+        assert is_exit_repeated()
     finally:
         restore()
     _run_python(0.2)
-    assert threading.active_count() == n_threads
+    assert not is_exit_repeated()
 
 
 @needs_usr1
