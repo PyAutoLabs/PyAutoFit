@@ -30,7 +30,7 @@ def lost_result_error() -> JobError:
     return JobError(
         "A worker process of the pool returned a result, or raised an exception, that "
         "could not be unpickled, so the pool cannot continue. The error that unpickling "
-        "raised was printed above. number_of_cores=1 uses no worker processes and shows "
+        "raised is usually printed above. number_of_cores=1 uses no worker processes and shows "
         "the underlying error."
     )
 
