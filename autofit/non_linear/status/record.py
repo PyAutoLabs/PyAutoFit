@@ -323,12 +323,16 @@ class FitStatus:
         archived to its ``.zip`` after completion.
         """
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        if self._restore_signals is not None:
-            self._restore_signals()
-            self._restore_signals = None
+        try:
+            if self._thread is not None:
+                self._thread.join(timeout=5)
+                self._thread = None
+        finally:
+            # Also if the exit on SIGTERM is raised here: the handlers must not outlive
+            # the fit.
+            if self._restore_signals is not None:
+                self._restore_signals()
+                self._restore_signals = None
         if self._dirty or (
             self.state in (RunState.COMPLETED, RunState.SKIPPED)
             and not self._keep_existing

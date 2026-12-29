@@ -69,10 +69,11 @@ def _is_exiting() -> bool:
     Whether the interrupted code handles a ``SystemExit``, e.g. in a ``finally`` block, or
     another exception which was raised there.
     """
-    exception = sys.exc_info()[1]
-    while exception is not None:
+    exception, seen = sys.exc_info()[1], set()
+    while exception is not None and id(exception) not in seen:
         if isinstance(exception, SystemExit):
             return True
+        seen.add(id(exception))
         exception = exception.__context__
     return False
 

@@ -286,6 +286,13 @@ def test_nothing_is_raised_after_the_fit(exit_is_repeated_fast):
     assert threading.active_count() == n_threads
 
 
+def test_exceptions_which_are_each_others_context(monkeypatch):
+    first, second = KeyError(), ValueError()
+    first.__context__, second.__context__ = second, first
+    monkeypatch.setattr(signals.sys, "exc_info", lambda: (KeyError, first, None))
+    assert not signals._is_exiting()
+
+
 def test_no_handlers_outside_the_main_thread():
     installed = []
 

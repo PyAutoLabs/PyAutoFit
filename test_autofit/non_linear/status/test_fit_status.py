@@ -379,6 +379,25 @@ def test_sigterm_stops_a_fit_which_loses_the_exit(tmp_path, output):
     ]
 
 
+@needs_posix_signals
+def test_handlers_are_restored_if_the_exit_comes_while_the_record_closes():
+    """Else the next fit of the script, or the script itself, would be stopped."""
+
+    class Thread:
+        def join(self, timeout=None):
+            raise SystemExit(143)
+
+    before = signal.getsignal(signal.SIGTERM)
+    status = FitStatus(_fit(), interval_s=0)
+    status.start()
+    assert signal.getsignal(signal.SIGTERM) != before
+
+    status._thread = Thread()
+    with pytest.raises(SystemExit):
+        status.close()
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
 def test_a_platform_without_threads_still_fits_and_records(monkeypatch):
     """
     Pyodide (Python in the browser) cannot start a thread. The cadence writes are lost,
