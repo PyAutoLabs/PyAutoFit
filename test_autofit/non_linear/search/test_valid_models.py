@@ -13,6 +13,7 @@ import pytest
 import autofit as af
 from autofit.mapper.identifier import Identifier
 from autofit.mapper.prior.tuple_prior import TuplePrior
+from autofit.non_linear.search.mle.bfgs.penalty import BallPenalty
 
 RADIUS = 0.999
 
@@ -190,3 +191,102 @@ class TestMultiStart:
         assert isinstance(
             search.clipper_for_model(make_model()), af.ClipperPriorBoxJoint
         )
+
+
+def make_scipy_search(cls, start, **kwargs):
+    """
+    A search which starts at `start` for the first parameter of the pair, in unit values.
+    """
+    return cls(initializer=af.InitializerBall(start - 0.01, start + 0.01), **kwargs)
+
+
+@pytest.mark.parametrize("use_jax", [False, True])
+@pytest.mark.parametrize("cls", [af.LBFGS, af.BFGS])
+class TestScipy:
+    def test__finishes_at_a_valid_model(self, cls, use_jax):
+        if use_jax:
+            pytest.importorskip("jax")
+
+        result = make_scipy_search(cls, 0.6).fit(
+            model=make_model(), analysis=Analysis(use_jax=use_jax)
+        )
+        samples = result.samples
+        best = samples.max_log_likelihood(as_instance=False)
+
+        assert (magnitudes(samples.parameter_lists) < 1.0).all()
+        assert np.hypot(best[0], best[1]) == pytest.approx(RADIUS, abs=1e-3)
+        assert best[0] == pytest.approx(best[1], abs=0.05)
+        assert max(samples.log_likelihood_list) == pytest.approx(30.0 * RADIUS, abs=0.1)
+        assert isinstance(result.instance, Disk)
+
+    def test__best_fit_inside_the_disk_is_unchanged(self, cls, use_jax, monkeypatch):
+        if use_jax:
+            pytest.importorskip("jax")
+
+        def best_of():
+            result = make_scipy_search(cls, 0.6, seed=1).fit(
+                model=make_model(),
+                analysis=Analysis(centre=(0.6, -0.7), use_jax=use_jax),
+            )
+            return result.search_internal.x.tolist()
+
+        with_penalty = best_of()
+        monkeypatch.setattr(
+            af.AbstractPriorModel, "ball_constraint_index_pairs", lambda self: ()
+        )
+        assert with_penalty == best_of()
+        assert with_penalty[:2] == pytest.approx([0.6, -0.7], abs=1e-3)
+
+
+class TestBallPenalty:
+    # Two balls which share a parameter, and one of another radius.
+    pairs = ((0, 1, RADIUS), (0, 2, RADIUS), (3, 4, 0.5))
+
+    @staticmethod
+    def quadratic(vector):
+        centre = np.array([2.0, -1.0, 0.5, 0.1, 3.0])
+        return float(((vector - centre) ** 2).sum()), 2.0 * (vector - centre)
+
+    def make_vectors(self):
+        vectors = np.random.default_rng(1).uniform(-1.5, 1.5, (50, 5))
+        vectors[0] = 0.0
+        vectors[1] = [RADIUS, 0.0, 0.0, 0.5, 0.0]
+        vectors[2] = [1.0, 0.0, 0.0, 0.0, 0.0]
+        vectors[3] = 1.0e6
+        return vectors
+
+    def test__gradient(self):
+        optimize = pytest.importorskip("scipy.optimize")
+        penalty = BallPenalty(self.pairs)
+
+        objective = penalty.objective(lambda vector: self.quadratic(vector)[0])
+        both = penalty.objective_and_gradient(self.quadratic)
+
+        for vector in self.make_vectors():
+            value, gradient = both(vector)
+            assert np.isfinite(value) and np.isfinite(gradient).all()
+            assert value == objective(vector)
+
+        for vector in self.make_vectors()[4:]:
+            numerical = optimize.approx_fprime(vector, objective, 1e-7)
+            np.testing.assert_allclose(both(vector)[1], numerical, rtol=1e-3, atol=0.05)
+
+    def test__point_inside_is_unchanged(self):
+        penalty = BallPenalty(self.pairs)
+        vector = np.array([0.7, 0.7, -0.7, 0.3, 0.3])
+
+        assert penalty.project(vector).tolist() == vector.tolist()
+        value, gradient = penalty.objective_and_gradient(self.quadratic)(vector)
+        assert value == self.quadratic(vector)[0]
+        assert gradient.tolist() == self.quadratic(vector)[1].tolist()
+
+    def test__projected_point_is_valid_and_not_worse(self):
+        penalty = BallPenalty(self.pairs)
+        objective = penalty.objective(lambda vector: self.quadratic(vector)[0])
+
+        for vector in self.make_vectors():
+            projected = penalty.project(vector)
+            for index_0, index_1, radius in self.pairs:
+                magnitude = np.hypot(projected[index_0], projected[index_1])
+                assert magnitude <= radius * (1.0 + 1e-12)
+            assert objective(projected) <= objective(vector) + 1e-9

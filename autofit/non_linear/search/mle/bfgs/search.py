@@ -20,6 +20,7 @@ from autofit.non_linear.clipper import (
 from autofit.non_linear.initializer import AbstractInitializer
 from autofit.non_linear.samples.adapter import RawSamples
 from autofit.non_linear.search import capabilities as cap
+from autofit.non_linear.search.mle.bfgs.penalty import BallPenalty
 
 import numpy as np
 
@@ -118,6 +119,10 @@ class AbstractBFGS(NonLinearSearch):
             Default ``ClipperNone``, under which no ``bounds=`` is passed at all
             and behaviour is unchanged. Only bound-supporting methods accept a
             real clipper; see ``_bounds_from``.
+
+            With or without a clipper, a model with a class that declares a ball
+            (``__model_ball_constraints__``, e.g. the ``ell_comps`` disk) is kept
+            inside it by a penalty (``BallPenalty``).
         """
 
         self.clipper = POINT.clipper_for(clipper)
@@ -175,11 +180,9 @@ class AbstractBFGS(NonLinearSearch):
         A :class:`~autofit.non_linear.clipper.ClipperPriorBoxJoint` on a model that
         actually declares a ball is rejected rather than degraded to its box. A
         ball is not expressible as a ``scipy.optimize.Bounds`` at all -- no
-        per-coordinate interval can exclude the corners of a square -- so silently
-        handing scipy the box alone would give the caller an
-        unconstrained-in-the-corners fit from a clipper they chose precisely to
-        constrain them, which is the same class of silent wrong answer the
-        ``_BOUND_SUPPORTING_METHODS`` check below exists to prevent.
+        per-coordinate interval can exclude the corners of a square. These searches
+        keep a fit inside a ball with a penalty instead, whatever the clipper
+        (``BallPenalty``), so the caller is told to ask for the box only.
 
         The refusal is keyed on the *model*, not on the clipper's type, because
         the joint clipper is a strict no-op on a model whose classes declare no
@@ -201,9 +204,9 @@ class AbstractBFGS(NonLinearSearch):
                 f"A {type(self.clipper).__name__} was passed to "
                 f"{type(self).__name__}, which enforces its bounds through "
                 "scipy, together with a model declaring a ball constraint. A "
-                "ball cannot be expressed as a `scipy.optimize.Bounds` -- only "
-                "the box could be passed on, silently dropping the ball this "
-                "clipper exists for. Use ClipperPriorBox here, or a search that "
+                "ball cannot be expressed as a `scipy.optimize.Bounds`. This "
+                "search keeps the fit inside the ball with a penalty, for any "
+                "clipper. Use ClipperPriorBox here for the box, or a search that "
                 "projects its own steps (e.g. af.MultiStartAdam)."
             )
 
@@ -291,6 +294,9 @@ class AbstractBFGS(NonLinearSearch):
         gives scipy the exact gradient of the ``"value_and_grad"`` objective; a numpy
         analysis lets scipy take finite differences of the scalar objective.
 
+        If a class of the model declares a ball, scipy minimizes the objective with the
+        penalty of ``BallPenalty``, and the result of a chunk is a point in the ball.
+
         Parameters
         ----------
         ctx
@@ -304,6 +310,11 @@ class AbstractBFGS(NonLinearSearch):
         # Resolved once, before any stepping: an unsupported method should fail
         # immediately rather than after the first chunk of iterations.
         bounds = self._bounds_from(model=model)
+
+        # ``None`` for a model which declares no ball, whose fit is then as it was before
+        # there was a penalty.
+        pairs = model.ball_constraint_index_pairs()
+        penalty = BallPenalty(pairs) if pairs else None
 
         # A damaged archive is moved aside, so the search starts fresh.
         resume_state_usable(ctx.paths, self.checkpointer)
@@ -377,8 +388,10 @@ class AbstractBFGS(NonLinearSearch):
                     # call per step: no finite differences (which cost n_params + 1
                     # likelihood calls per gradient). The host-side wrapper books every
                     # call as `call_wrap` does, so history and quick updates still fire.
+                    fun = fitness.call_wrap_value_and_grad
+
                     search_internal = optimize.minimize(
-                        fun=fitness.call_wrap_value_and_grad,
+                        fun=fun if penalty is None else penalty.objective_and_gradient(fun),
                         jac=True,
                         x0=x0,
                         method=self.method,
@@ -388,8 +401,10 @@ class AbstractBFGS(NonLinearSearch):
                     )
                 else:
 
+                    fun = fitness.__call__
+
                     search_internal = optimize.minimize(
-                        fun=fitness.__call__,
+                        fun=fun if penalty is None else penalty.objective(fun),
                         x0=x0,
                         method=self.method,
                         options=options,
@@ -399,6 +414,10 @@ class AbstractBFGS(NonLinearSearch):
 
                 total_iterations += search_internal.nit
                 search_internal.total_iterations = total_iterations
+
+                if penalty is not None:
+                    # The point at which the likelihood was evaluated.
+                    search_internal.x = penalty.project(search_internal.x)
 
                 search_internal.log_posterior_list = -0.5 * fitness(
                     parameters=search_internal.x
