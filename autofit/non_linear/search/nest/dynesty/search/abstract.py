@@ -749,6 +749,19 @@ class AbstractDynesty(NonLinearSearch, ABC):
     ):
         raise NotImplementedError()
 
+    @staticmethod
+    def set_fitness_paths(search_internal, fitness):
+        """
+        Give the likelihood function inside a sampler restored from a checkpoint the paths
+        of this fit. The pickled ones have no database session, and are those of the fit
+        which wrote the checkpoint: a fit without a session may continue one that had it.
+
+        With a pool the sampler calls the ``fitness`` of this fit, not a restored one.
+        """
+        restored = getattr(search_internal.loglikelihood.loglikelihood, "func", None)
+        if isinstance(restored, type(fitness)):
+            restored.paths = fitness.paths
+
     def check_pool(self, uses_pool: bool, pool):
         if (uses_pool and pool is None) or (not uses_pool and pool is not None):
             raise exc.SearchException(

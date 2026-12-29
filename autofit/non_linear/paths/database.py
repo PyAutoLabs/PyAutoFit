@@ -255,7 +255,8 @@ class DatabasePaths(AbstractPaths):
 
     def __getstate__(self):
         d = self.__dict__.copy()
-        del d["session"]
+        # Paths which were unpickled, e.g. with the checkpoint of a search, have none.
+        d.pop("session", None)
         return d
 
     @conditional_output
