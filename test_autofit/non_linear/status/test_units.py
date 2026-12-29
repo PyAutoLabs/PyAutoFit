@@ -6,6 +6,8 @@ import json
 import os
 import signal
 import sys
+import threading
+import time
 
 import pytest
 
@@ -215,9 +217,76 @@ def test_sigterm_records_then_exits_143():
     assert signal.getsignal(signal.SIGTERM) == before
 
 
-def test_no_handlers_outside_the_main_thread():
-    import threading
+def _run_python(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pass
 
+
+@pytest.fixture(name="exit_is_repeated_fast")
+def make_exit_is_repeated_fast(monkeypatch):
+    monkeypatch.setattr(signals, "EXIT_REPEAT_S", 0.02)
+
+
+@needs_usr1
+def test_a_lost_exit_is_raised_again(exit_is_repeated_fast):
+    status = FakeStatus()
+    restore = signals.install(status)
+    n_lost = 0
+    try:
+        for _ in range(3):
+            try:
+                if n_lost == 0:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                _run_python(5.0)
+            except SystemExit as exit_info:
+                assert exit_info.code == 143
+                n_lost += 1
+    finally:
+        restore()
+
+    assert n_lost == 3
+    # It is one signal, recorded once.
+    assert status.signals == ["SIGTERM"]
+
+
+@needs_usr1
+def test_the_exit_is_not_raised_again_while_the_fit_shuts_down(exit_is_repeated_fast):
+    """Also not if the shutdown handles an exception of its own."""
+    restore = signals.install(FakeStatus())
+    is_shut_down = False
+    try:
+        with pytest.raises(SystemExit):
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                _run_python(5.0)
+            finally:
+                _run_python(0.2)
+                try:
+                    raise KeyError
+                except KeyError:
+                    _run_python(0.2)
+                is_shut_down = True
+    finally:
+        restore()
+    assert is_shut_down
+
+
+@needs_usr1
+def test_nothing_is_raised_after_the_fit(exit_is_repeated_fast):
+    n_threads = threading.active_count()
+    restore = signals.install(FakeStatus())
+    try:
+        with pytest.raises(SystemExit):
+            os.kill(os.getpid(), signal.SIGTERM)
+            _run_python(5.0)
+    finally:
+        restore()
+    _run_python(0.2)
+    assert threading.active_count() == n_threads
+
+
+def test_no_handlers_outside_the_main_thread():
     installed = []
 
     def target():
