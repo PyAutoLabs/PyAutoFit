@@ -215,6 +215,11 @@ class SearchExecutionMixin:
             iterations_per_quick_update=self.iterations_per_quick_update,
             background_quick_update=self.quick_update_background,
             live_visual_update=self.live_visual_update,
+            # A rejection has no gradient, so a search that differentiates the likelihood
+            # does not apply the validity tests of the model classes.
+            reject_invalid_models=not (
+                self.gradient == cap.Gradient.USES or self._differentiates_on_jax
+            ),
         )
 
         if target is not None:
@@ -237,6 +242,10 @@ class SearchExecutionMixin:
         kwargs.update(overrides)
 
         return Fitness(**kwargs)
+
+    # Whether the backend differentiates a JAX likelihood although its ``gradient``
+    # capability, which describes the search on any analysis, is "none" (``BFGS``).
+    _differentiates_on_jax = False
 
     # The compiled likelihoods a ``Fitness`` may reuse. Set per factor search by EP
     # (``SearchFactorOptimiser``); otherwise ``None``.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Dict, Optional, TYPE_CHECKING, Union
 
 import numpy as np
@@ -24,6 +25,21 @@ if TYPE_CHECKING:
     from autofit.database.sqlalchemy_ import sa
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _root_logger_restored():
+    """
+    Put the handlers and level of the root logger back afterwards. Zeus replaces them
+    with its own when a sampler is made, for the whole process.
+    """
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    try:
+        yield
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
 
 
 class Zeus(NonLinearSearch):
@@ -221,11 +237,12 @@ class Zeus(NonLinearSearch):
                     )
 
         else:
-            search_internal = zeus.EnsembleSampler(
-                nwalkers=self.nwalkers,
-                ndim=model.prior_count,
-                logprob_fn=ctx.fitness.call_wrap,
-            )
+            with _root_logger_restored():
+                search_internal = zeus.EnsembleSampler(
+                    nwalkers=self.nwalkers,
+                    ndim=model.prior_count,
+                    logprob_fn=ctx.fitness.call_wrap,
+                )
 
             search_internal.ncall_total = 0
 

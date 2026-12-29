@@ -58,6 +58,9 @@ class AbstractBFGS(NonLinearSearch):
     # ``-inf``. Normalising it is the A3 objective adapter's job, not A1's.
     invalid_value = float("inf")
 
+    # A JAX likelihood is minimized through its "value_and_grad" objective.
+    _differentiates_on_jax = True
+
     __identifier_fields__ = ("clipper",)
 
     method = None

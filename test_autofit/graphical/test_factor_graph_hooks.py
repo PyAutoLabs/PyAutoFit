@@ -285,3 +285,29 @@ def test__identifier_and_folders_are_unchanged(output_directory):
     assert sorted(
         path.name for path in (Path(result.paths.output_path) / "analyses").iterdir()
     ) == ["analysis_0", "analysis_1"]
+
+
+def test_graph_inside_a_graph_cannot_be_fitted(output_directory):
+    """The error says so before anything is fitted or written."""
+
+    class Analysis(af.Analysis):
+        def __init__(self):
+            super().__init__(use_jax=False)
+
+        def log_likelihood_function(self, instance):
+            raise AssertionError("fitted")
+
+    def factor():
+        return af.AnalysisFactor(prior_model=af.Model(af.ex.Gaussian), analysis=Analysis())
+
+    inner = af.FactorGraphModel(factor(), factor(), name="inner")
+    outer = af.FactorGraphModel(factor(), name="outer")
+    outer.add(inner)
+
+    search = af.Drawer(name="graph_inside_a_graph", total_draws=5)
+    with pytest.raises(af.exc.SearchException, match=r"itself \(inner\)"):
+        search.fit(model=outer.global_prior_model, analysis=outer)
+    assert not list(search.paths.output_path.rglob("*.json"))
+
+    with pytest.raises(af.exc.SearchException, match=r"itself \(inner\)"):
+        outer.optimise(af.LaplaceOptimiser())

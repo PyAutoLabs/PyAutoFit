@@ -258,7 +258,7 @@ def restore_output(search, analysis):
     """
     Refuse a graph which holds another graph (``preflight.check_graph_is_flat``), then
     point ``search.paths`` at this fit's output and make it resumable: set the
-    identifier's ``unique_tag`` and ``analysis_tag`` (``Analysis.identifier_tag``),
+    identifier's ``search``, ``unique_tag`` and ``analysis_tag`` (``Analysis.identifier_tag``),
     refuse an output recorded with another analysis tag
     (``AbstractPaths.check_analysis_tag``) or a database row of another name
     (``AbstractPaths.check_name``), ``restore`` a zipped output, then check the restored
@@ -275,6 +275,8 @@ def restore_output(search, analysis):
 
     check_graph_is_flat(analysis)
 
+    # A grid search of this search has put itself here (``GridSearch.fit``).
+    search.paths.search = search
     search.paths.unique_tag = search.unique_tag
     search.paths.analysis_tag = identifier_tag_of(analysis)
     search.paths.check_name()

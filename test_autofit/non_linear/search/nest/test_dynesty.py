@@ -1,3 +1,4 @@
+import pickle
 import sys
 
 import numpy as np
@@ -439,3 +440,72 @@ def test__fit__real_dynesty_converges_in_a_single_run_nested(
 
     assert len(calls) == 1
     assert True not in updates
+
+
+class _QuickUpdateAnalysis(af.Analysis):
+    # Of the class, as a checkpoint has a copy of the analysis.
+    quick_update_paths = []
+
+    def __init__(self):
+        super().__init__(use_jax=False)
+
+    def log_likelihood_function(self, instance):
+        return -0.5 * ((instance.centre - 5.0) / 0.1) ** 2
+
+    def perform_quick_update(self, paths, instance):
+        self.quick_update_paths.append(paths)
+
+
+@pytest.mark.parametrize(
+    "search_cls, kwargs",
+    [
+        (af.DynestyStatic, {"nlive": 30}),
+        (af.DynestyDynamic, {"nlive_init": 30, "n_effective": 50}),
+    ],
+)
+def test__checkpoint_of_a_database_fit(
+    session, output_directory, monkeypatch, search_cls, kwargs
+):
+    """
+    A fit continues from its checkpoint after every full update, and that of a fit with a
+    session is left in the output folder, where one without a session continues it.
+    The paths in the checkpoint have no session.
+    """
+    monkeypatch.setenv("PYAUTO_SKIP_VISUALIZATION", "1")
+    monkeypatch.setitem(
+        af.conf.instance["general"]["output"], "remove_files", False
+    )
+    model = af.Model(
+        af.ex.Gaussian,
+        centre=af.UniformPrior(lower_limit=0.0, upper_limit=10.0),
+        normalization=1.0,
+        sigma=1.0,
+    )
+
+    for session_ in (session, None):
+        _QuickUpdateAnalysis.quick_update_paths.clear()
+        search = search_cls(
+            name=f"checkpoint_of_{search_cls.__name__}",
+            session=session_,
+            iterations_per_full_update=100,
+            iterations_per_quick_update=50,
+            number_of_cores=1,
+            **kwargs,
+        )
+        result = search.fit(model=model, analysis=_QuickUpdateAnalysis())
+
+        assert result.instance.centre == pytest.approx(5.0, abs=0.1)
+        quick_update_paths = _QuickUpdateAnalysis.quick_update_paths
+        assert all(paths is search.paths for paths in quick_update_paths)
+        if session_ is not None:
+            # More than before the first full update
+            assert len(quick_update_paths) > 2
+            assert (search.paths.search_internal_path / "savestate.save").exists()
+
+
+def test__paths_without_a_session_can_be_pickled_again(session):
+    paths = af.DatabasePaths(session, name="name")
+
+    restored = pickle.loads(pickle.dumps(pickle.loads(pickle.dumps(paths))))
+
+    assert restored.name == "name"
