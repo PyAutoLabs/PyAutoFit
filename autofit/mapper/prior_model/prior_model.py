@@ -19,9 +19,11 @@ from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.mapper.prior_model.constraint import (
     MODEL_CONSTRAINT,
     MODEL_BALL_CONSTRAINT,
+    MODEL_VALIDITY,
     ball_constraints_for,
     declares_ball_constraints,
     declares_model_constraint,
+    declares_model_validity,
 )
 from autofit.mapper.prior_model.util import gather_namespaces
 from autofit.tools.namer import namer
@@ -50,6 +52,15 @@ class Model(AbstractPriorModel):
         correctly.
         """
         return declares_model_constraint(self.cls)
+
+    @property
+    def has_model_validity(self) -> bool:
+        """
+        Whether this component's class declares a validity test.
+
+        Resolved from ``cls`` for the same reason as :attr:`has_model_constraint`.
+        """
+        return declares_model_validity(self.cls)
 
     @property
     def has_ball_constraints(self) -> bool:
@@ -246,6 +257,12 @@ class Model(AbstractPriorModel):
             raise AssertionError(
                 f"{cls.__name__}.{MODEL_CONSTRAINT} must be callable; got "
                 f"{vars(cls)[MODEL_CONSTRAINT]!r}"
+            )
+
+        if MODEL_VALIDITY in vars(cls) and not declares_model_validity(cls):
+            raise AssertionError(
+                f"{cls.__name__}.{MODEL_VALIDITY} must be callable; got "
+                f"{vars(cls)[MODEL_VALIDITY]!r}"
             )
 
         # Same reasoning for the ball declaration: a malformed `(path, radius)`

@@ -1319,6 +1319,60 @@ class AbstractPriorModel(AbstractModel):
             violation = xp.maximum(violation, violation_for_instance(instance, xp=xp))
         return violation
 
+    def models_with_validity(self) -> list:
+        """
+        Every component in this model, including itself, whose class declares a validity
+        test (``__model_valid__``, see :mod:`autofit.mapper.prior_model.constraint`). A
+        component that is in the model several times is listed once.
+        """
+        from autofit.mapper.prior_model.prior_model import Model
+
+        models = [
+            model
+            for _, model in self.attribute_tuples_with_type(
+                Model, ignore_children=False
+            )
+        ]
+        if isinstance(self, Model):
+            models.insert(0, self)
+
+        return list(
+            {id(model): model for model in models if model.has_model_validity}.values()
+        )
+
+    def is_valid_from_vector(self, vector, xp=np, models=None):
+        """
+        Whether every component accepts the values that a vector of physical parameters
+        gives it, returned as a value so that it can be traced by JAX.
+
+        On NumPy the ``__init__`` of a component raises instead, before this can return.
+
+        Parameters
+        ----------
+        vector
+            A vector of physical parameters, as passed to :meth:`instance_from_vector`.
+        xp
+            The array module, ``numpy`` or ``jax.numpy``.
+        models
+            The components to test, by default those of :meth:`models_with_validity`. A
+            caller that evaluates many vectors finds them once and passes them in.
+        """
+        if models is None:
+            models = self.models_with_validity()
+
+        arguments = {
+            prior_tuple.prior: value
+            for prior_tuple, value in zip(self.prior_tuples_ordered_by_id, vector)
+        }
+
+        is_valid = xp.asarray(True)
+        for model in models:
+            instance = model.instance_for_arguments(
+                arguments, ignore_assertions=True, xp=xp
+            )
+            is_valid = xp.logical_and(is_valid, instance.__model_valid__(xp=xp))
+        return is_valid
+
     def has(self, cls: Union[Type, Tuple[Type, ...]]) -> bool:
         """
         Parameters

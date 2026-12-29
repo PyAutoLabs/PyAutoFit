@@ -227,6 +227,7 @@ class Fitness:
         batched: bool = False,
         compile: bool = True,
         compiled_objectives: Optional[CompiledObjectives] = None,
+        reject_invalid_models: bool = True,
     ):
         """
         Interfaces with any non-linear search to fit the model to the data and return a log likelihood via
@@ -300,6 +301,11 @@ class Fitness:
             Compiled objectives kept from earlier fits of the same analysis, given to the factor searches of
             an EP run (`autofit.non_linear.compile_cache`). Only an objective that returns the log likelihood
             is taken from it. `None` (default) compiles this `Fitness`'s own.
+        reject_invalid_models
+            Whether a JAX analysis returns the resample figure of merit for parameters that a class of the
+            model declares invalid with `__model_valid__` (`autofit.mapper.prior_model.constraint`). NumPy
+            always rejects them, because the class raises. `False` for the searches that differentiate the
+            likelihood.
         lh_batch_size
             The likelihood batch width: how many model evaluations the search sends the batched objective at
             once, which is what drives VRAM use. Nautilus sets it to `n_batch`; `Analysis.print_vram_use`
@@ -331,6 +337,9 @@ class Fitness:
         self.log_likelihood_ceiling = get_log_likelihood_ceiling()
 
         self._set_traced_assertions()
+
+        self.reject_invalid_models = reject_invalid_models
+        self._set_traced_validity()
 
         self.convert_to_chi_squared = convert_to_chi_squared
         self.store_history = store_history
@@ -560,6 +569,9 @@ class Fitness:
         rejected branch. Whether the penalty is applied at all is a static Python bool decided in
         `__init__`, so the branch resolves at trace time under `jax.jit` / `jax.vmap`.
 
+        A model class that rejects parameters by raising in its constructor cannot do so inside a trace either.
+        If it declares the rule as `__model_valid__`, it is applied in the same way as an assertion.
+
         The NaN/inf/magnitude guards below protect the **value only, never the gradient**.
 
         A model whose likelihood is NaN, inf, or larger in magnitude than `self.log_likelihood_ceiling` is mapped
@@ -616,12 +628,9 @@ class Fitness:
             # Evaluate log likelihood (must be side-effect free and exception-free)
             log_likelihood = self.analysis.log_likelihood_function(instance=instance)
 
-            if self._apply_assertions_traced:
-                assertions_satisfied = self.model.assertions_satisfied_from_vector(
-                    parameters,
-                    xp=self._xp,
-                    assertions=self._traced_assertions,
-                )
+            assertions_satisfied = Fitness._traced_rules_satisfied_from(
+                self, parameters
+            )
 
         else:
 
@@ -673,6 +682,32 @@ class Fitness:
             self, log_likelihood, parameters, assertions_satisfied
         )
 
+    def _traced_rules_satisfied_from(self, parameters):
+        """
+        Whether `parameters` meet the assertions of the model and are valid for its classes, as
+        a traced value, or `None` if neither is to be applied.
+        """
+        satisfied = None
+
+        if self._apply_assertions_traced:
+            satisfied = self.model.assertions_satisfied_from_vector(
+                parameters,
+                xp=self._xp,
+                assertions=self._traced_assertions,
+            )
+
+        if self._apply_validity_traced:
+            is_valid = self.model.is_valid_from_vector(
+                parameters, xp=self._xp, models=self._traced_validity_models
+            )
+            satisfied = (
+                is_valid
+                if satisfied is None
+                else self._xp.logical_and(satisfied, is_valid)
+            )
+
+        return satisfied
+
     def _figure_of_merit_from(
         self, log_likelihood, parameters, assertions_satisfied=None
     ):
@@ -687,8 +722,8 @@ class Fitness:
         parameters
             One vector of physical parameters.
         assertions_satisfied
-            Whether `parameters` meet the assertions of the model, as a traced value, or
-            `None` if that is not to be applied here.
+            Whether `parameters` meet the assertions of the model and are valid for its classes
+            (`_traced_rules_satisfied_from`), or `None` if that is not to be applied here.
         """
         if self.fom_is_log_likelihood:
             figure_of_merit = log_likelihood
@@ -1368,6 +1403,22 @@ class Fitness:
             bool(self._traced_assertions) and not _exception_override()
         )
 
+    def _set_traced_validity(self):
+        """
+        Find the components of the model whose class declares a validity test and decide, once,
+        whether `call` applies it, for the reasons given in `_set_traced_assertions`.
+
+        `general.test.exception_override` does not turn it off, because on NumPy it does not stop
+        a constructor from raising either.
+        """
+        self._traced_validity_models = (
+            self.model.models_with_validity()
+            if self.reject_invalid_models
+            and hasattr(self.model, "models_with_validity")
+            else []
+        )
+        self._apply_validity_traced = bool(self._traced_validity_models)
+
     @property
     def batch_size(self) -> Optional[int]:
         """
@@ -1412,6 +1463,11 @@ class Fitness:
             or "_apply_assertions_traced" not in self.__dict__
         ):
             self._set_traced_assertions()
+        if "_apply_validity_traced" not in self.__dict__:
+            # It may be of a search that differentiates the likelihood, which cannot be told
+            # here, so it keeps the behaviour it was pickled with.
+            self.reject_invalid_models = False
+            self._set_traced_validity()
         # `Fitness` objects pickled before the batch-size split carry one `batch_size`, which
         # meant both widths: it becomes both (`batch_size` is now a read-only alias).
         if "lh_batch_size" not in self.__dict__:
@@ -1552,6 +1608,9 @@ class Fitness:
             _apply_assertions_traced=(
                 self._apply_assertions_traced and self.fom_is_log_likelihood
             ),
+            _apply_validity_traced=(
+                self._apply_validity_traced and self.fom_is_log_likelihood
+            ),
         )
 
         def build(trace):
@@ -1563,6 +1622,7 @@ class Fitness:
                 _xp=self._xp,
                 _is_jax=True,
                 _traced_assertions=model.gathered_assertions(),
+                _traced_validity_models=model.models_with_validity(),
                 **settings,
             )
 
@@ -1590,25 +1650,21 @@ class Fitness:
         The objective of `kind` for a log posterior, from the compiled objective of `kind`
         for the log likelihood.
 
-        The priors, the factor of -2 and the assertions of this step are compiled into a
+        The priors, the factor of -2, the assertions and the validity tests of this step are compiled into a
         second function, by the same operations as in `call`
         (`compile_cache.reuses_log_posterior`).
 
         Parameters
         ----------
         log_likelihood
-            The compiled objective, which applies neither assertions nor priors.
+            The compiled objective, which applies neither assertions, validity tests nor priors.
         kind
             The kind of both objectives, `"scalar"` or `"batched"`.
         """
         import jax
 
         def finish(value, parameters):
-            assertions_satisfied = None
-            if self._apply_assertions_traced:
-                assertions_satisfied = self.model.assertions_satisfied_from_vector(
-                    parameters, xp=self._xp, assertions=self._traced_assertions
-                )
+            assertions_satisfied = self._traced_rules_satisfied_from(parameters)
             return self._figure_of_merit_from(value, parameters, assertions_satisfied)
 
         finish = jax.jit(jax.vmap(finish) if kind == BATCHED else finish)
