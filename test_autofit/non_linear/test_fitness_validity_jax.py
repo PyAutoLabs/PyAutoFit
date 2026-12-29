@@ -213,3 +213,48 @@ def test__nautilus_samples_no_invalid_point():
 
     # The best point can be made into an instance.
     assert isinstance(result.instance.one, Disk)
+
+
+@pytest.mark.parametrize("use_jax", [True, False])
+def test_resume_of_a_fit_whose_best_model_is_invalid_says_so(
+    tmp_path, monkeypatch, use_jax
+):
+    """
+    Results which were made before invalid models were rejected cannot be resumed, and the error says why.
+    """
+    from autonerves import conf
+    from autofit.non_linear.samples.sample import Sample
+    from autofit.non_linear.samples.summary import SamplesSummary
+
+    monkeypatch.setitem(
+        conf.instance["general"]["test"], "check_likelihood_function", True
+    )
+
+    model = _model()
+
+    def resume(name, vector, log_likelihood):
+        paths = af.DirectoryPaths(name=name, path_prefix=str(tmp_path))
+        paths.model = model
+        sample = Sample.from_lists(
+            model=model,
+            parameter_lists=[vector],
+            log_likelihood_list=[log_likelihood],
+            log_prior_list=[0.0],
+            weight_list=[1.0],
+        )[0]
+        paths.save_samples_summary(
+            samples_summary=SamplesSummary(
+                max_log_likelihood_sample=sample, model=model
+            )
+        )
+        return _fitness(model, use_jax=use_jax, paths=paths)
+
+    with pytest.raises(af.exc.SearchException, match="unique_tag"):
+        resume("invalid", [0.9, 0.9, 0.1, 0.1], 19.0)
+
+    # A valid model whose likelihood changed keeps the ordinary message.
+    with pytest.raises(af.exc.SearchException, match="different") as error:
+        resume("changed", [0.1, 0.1, 0.1, 0.1], 19.0)
+    assert "unique_tag" not in str(error.value)
+
+    resume("valid", [0.1, 0.1, 0.1, 0.1], 3.0)
