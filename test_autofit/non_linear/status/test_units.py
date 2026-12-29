@@ -274,16 +274,58 @@ def test_the_exit_is_not_raised_again_while_the_fit_shuts_down(exit_is_repeated_
 
 @needs_usr1
 def test_nothing_is_raised_after_the_fit(exit_is_repeated_fast):
-    n_threads = threading.active_count()
+    def is_exit_repeated():
+        return "autofit-exit" in [thread.name for thread in threading.enumerate()]
+
     restore = signals.install(FakeStatus())
     try:
         with pytest.raises(SystemExit):
             os.kill(os.getpid(), signal.SIGTERM)
             _run_python(5.0)
+        assert is_exit_repeated()
     finally:
         restore()
     _run_python(0.2)
-    assert threading.active_count() == n_threads
+    assert not is_exit_repeated()
+
+
+@needs_usr1
+def test_the_exit_is_held_until_the_end_of_a_block(exit_is_repeated_fast):
+    status = FakeStatus()
+    restore = signals.install(status)
+    done = []
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            with signals.exit_held():
+                with signals.exit_held():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    # Nor is it repeated here.
+                    _run_python(0.2)
+                done.append("inner block")
+            done.append("after the blocks")
+    finally:
+        restore()
+    assert exit_info.value.code == 143
+    assert done == ["inner block"]
+    assert status.signals == ["SIGTERM"]
+
+    with signals.exit_held():
+        done.append("without a signal")
+    assert done == ["inner block", "without a signal"]
+
+
+@needs_usr1
+def test_a_fit_does_not_hold_the_exit_of_an_interrupted_one():
+    # As if Ctrl-C came at the start of `__exit__`.
+    signals.exit_held().__enter__()
+    restore = signals.install(FakeStatus())
+    try:
+        with pytest.raises(SystemExit):
+            os.kill(os.getpid(), signal.SIGTERM)
+            _run_python(0.2)
+    finally:
+        restore()
+        signals.exit_held().reset()
 
 
 def test_exceptions_which_are_each_others_context(monkeypatch):

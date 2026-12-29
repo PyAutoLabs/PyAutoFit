@@ -42,6 +42,7 @@ from dataclasses import dataclass, asdict
 from typing import Optional, Union
 
 from autofit import exc
+from autofit.non_linear.status.signals import exit_held
 
 from .context import fork_context
 from .resources import (
@@ -582,8 +583,9 @@ class PoolFactory:
         self.prepare_for_fork()
 
         getattr(self.search, "logger", logger).info("...using pool")
-        pool = WatchedPool(fork_context().Pool(processes=n_cores, **pool_kwargs))
-        self._created.append(pool)
+        with exit_held():
+            pool = WatchedPool(fork_context().Pool(processes=n_cores, **pool_kwargs))
+            self._created.append(pool)
         return pool
 
     def sneaky(self, fitness):
@@ -601,13 +603,20 @@ class PoolFactory:
             "to each process on instantiation to avoid copying multiple "
             "times."
         )
-        pool = SneakyPool(
-            processes=self.number_of_cores,
-            paths=self.search.paths,
-            fitness=fitness,
-        )
-        self._created.append(pool)
+        with exit_held():
+            pool = SneakyPool(
+                processes=self.number_of_cores,
+                paths=self.search.paths,
+                fitness=fitness,
+            )
+            self._created.append(pool)
         return pool
+
+    def add(self, pool):
+        """
+        Shut down a pool, which was made elsewhere for this fit, with those of this factory.
+        """
+        self._created.append(pool)
 
     def close(self, failed: bool = True):
         """
