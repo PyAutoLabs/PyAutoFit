@@ -295,7 +295,7 @@ class AbstractBFGS(NonLinearSearch):
         analysis lets scipy take finite differences of the scalar objective.
 
         If a class of the model declares a ball, scipy minimizes the objective with the
-        penalty of ``BallPenalty``, and the result of a chunk is a point in the ball.
+        penalty of ``BallPenalty``, and the result of every chunk is a point in the ball.
 
         Parameters
         ----------
@@ -311,10 +311,8 @@ class AbstractBFGS(NonLinearSearch):
         # immediately rather than after the first chunk of iterations.
         bounds = self._bounds_from(model=model)
 
-        # ``None`` for a model which declares no ball, whose fit is then as it was before
-        # there was a penalty.
         pairs = model.ball_constraint_index_pairs()
-        penalty = BallPenalty(pairs) if pairs else None
+        minimize = BallPenalty(pairs).minimize if pairs else optimize.minimize
 
         # A damaged archive is moved aside, so the search starts fresh.
         resume_state_usable(ctx.paths, self.checkpointer)
@@ -388,10 +386,8 @@ class AbstractBFGS(NonLinearSearch):
                     # call per step: no finite differences (which cost n_params + 1
                     # likelihood calls per gradient). The host-side wrapper books every
                     # call as `call_wrap` does, so history and quick updates still fire.
-                    fun = fitness.call_wrap_value_and_grad
-
-                    search_internal = optimize.minimize(
-                        fun=fun if penalty is None else penalty.objective_and_gradient(fun),
+                    search_internal = minimize(
+                        fun=fitness.call_wrap_value_and_grad,
                         jac=True,
                         x0=x0,
                         method=self.method,
@@ -401,10 +397,8 @@ class AbstractBFGS(NonLinearSearch):
                     )
                 else:
 
-                    fun = fitness.__call__
-
-                    search_internal = optimize.minimize(
-                        fun=fun if penalty is None else penalty.objective(fun),
+                    search_internal = minimize(
+                        fun=fitness.__call__,
                         x0=x0,
                         method=self.method,
                         options=options,
@@ -414,10 +408,6 @@ class AbstractBFGS(NonLinearSearch):
 
                 total_iterations += search_internal.nit
                 search_internal.total_iterations = total_iterations
-
-                if penalty is not None:
-                    # The point at which the likelihood was evaluated.
-                    search_internal.x = penalty.project(search_internal.x)
 
                 search_internal.log_posterior_list = -0.5 * fitness(
                     parameters=search_internal.x

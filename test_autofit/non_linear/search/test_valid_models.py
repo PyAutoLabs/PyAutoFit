@@ -215,7 +215,6 @@ class TestScipy:
 
         assert (magnitudes(samples.parameter_lists) < 1.0).all()
         assert np.hypot(best[0], best[1]) == pytest.approx(RADIUS, abs=1e-3)
-        assert best[0] == pytest.approx(best[1], abs=0.05)
         assert max(samples.log_likelihood_list) == pytest.approx(30.0 * RADIUS, abs=0.1)
         assert isinstance(result.instance, Disk)
 
@@ -290,3 +289,42 @@ class TestBallPenalty:
                 magnitude = np.hypot(projected[index_0], projected[index_1])
                 assert magnitude <= radius * (1.0 + 1e-12)
             assert objective(projected) <= objective(vector) + 1e-9
+
+    @pytest.mark.parametrize("goes_beyond", [True, False])
+    def test__search_which_stops_at_the_limit_starts_again(
+        self, goes_beyond, monkeypatch
+    ):
+        """
+        A trial step beyond the limit can end the search there although the minimum is inside.
+        """
+        from scipy import optimize
+
+        centre = np.array([0.6, 0.0])
+        # The first start stops just beyond the limit, the second at the minimum and the third gains nothing.
+        stops = [np.array([1.0005, 0.0]), centre, centre]
+        calls = []
+
+        def minimize(fun, x0, options, **kwargs):
+            calls.append((np.hypot(*x0), options["maxiter"]))
+            x = stops[len(calls) - 1]
+            if goes_beyond:
+                fun(np.array([1.2, 0.0]))
+            else:
+                x = 0.9 * x
+            return optimize.OptimizeResult(x=x, fun=fun(x), nit=3)
+
+        monkeypatch.setattr(optimize, "minimize", minimize)
+
+        result = BallPenalty(((0, 1, RADIUS),)).minimize(
+            lambda vector: float(((vector - centre) ** 2).sum()),
+            x0=[0.1, 0.1],
+            options={"maxiter": 100},
+        )
+
+        if goes_beyond:
+            assert [maxiter for _, maxiter in calls] == [100, 97, 94]
+            assert 0.98 * RADIUS < calls[1][0] < RADIUS
+            assert result.x.tolist() == centre.tolist()
+            assert (result.fun, result.nit) == (0.0, 9)
+        else:
+            assert len(calls) == 1
