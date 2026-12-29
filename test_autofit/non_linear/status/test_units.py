@@ -314,6 +314,20 @@ def test_the_exit_is_held_until_the_end_of_a_block(exit_is_repeated_fast):
     assert done == ["inner block", "without a signal"]
 
 
+@needs_usr1
+def test_a_fit_does_not_hold_the_exit_of_an_interrupted_one():
+    # As if Ctrl-C came at the start of `__exit__`.
+    signals.exit_held().__enter__()
+    restore = signals.install(FakeStatus())
+    try:
+        with pytest.raises(SystemExit):
+            os.kill(os.getpid(), signal.SIGTERM)
+            _run_python(0.2)
+    finally:
+        restore()
+        signals.exit_held().reset()
+
+
 def test_exceptions_which_are_each_others_context(monkeypatch):
     first, second = KeyError(), ValueError()
     first.__context__, second.__context__ = second, first

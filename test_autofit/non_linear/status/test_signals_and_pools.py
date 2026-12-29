@@ -47,7 +47,7 @@ def stop_after(cls, name, is_time):
     def wrapper(self, *args, **kwargs):
         function(self, *args, **kwargs)
         if is_time(self):
-            os.kill(os.getpid(), signal.SIGTERM)
+            {send}
 
     setattr(cls, name, wrapper)
 
@@ -92,7 +92,16 @@ def _group_ends(pid, timeout):
         ("Emcee(name='pool', nwalkers=10, nsteps=50, number_of_cores=2)", True),
     ],
 )
-def test_no_worker_is_left_if_the_pool_is_being_made(tmp_path, search, is_sneaky):
+@pytest.mark.parametrize(
+    "send",
+    [
+        "os.kill(os.getpid(), signal.SIGTERM)",
+        # The workers get it too, as from a cluster. One can hold a lock of the pool.
+        "os.killpg(os.getpgrp(), signal.SIGTERM)",
+    ],
+    ids=["fit", "group"],
+)
+def test_no_worker_is_left_if_the_pool_is_being_made(tmp_path, search, is_sneaky, send):
     script = tmp_path / "fit_script.py"
     script.write_text(
         FIT.format(
@@ -100,6 +109,7 @@ def test_no_worker_is_left_if_the_pool_is_being_made(tmp_path, search, is_sneaky
             output=str(tmp_path / "output"),
             search=search,
             is_sneaky=is_sneaky,
+            send=send,
         )
     )
     # The subprocess imports the autofit under test, not whichever is installed.

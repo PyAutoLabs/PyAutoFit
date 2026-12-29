@@ -156,6 +156,10 @@ def install(status) -> Callable[[], None]:
     if not can_install():
         return lambda: None
 
+    if not _replaced:
+        # Ctrl-C can have interrupted a block of an earlier fit before it was over.
+        _exit_held.reset()
+
     owner = os.getpid()
     previous = {}
     is_over = threading.Event()

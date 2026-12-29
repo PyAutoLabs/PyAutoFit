@@ -23,6 +23,7 @@ from autofit.non_linear.checkpoint import (
     quarantine_search_internal,
 )
 from autofit.non_linear.parallel import fork_context
+from autofit.non_linear.parallel.watched import WatchedPool
 from autofit.non_linear.status.signals import exit_held
 from autofit.non_linear.search.abstract_search import NonLinearSearch
 from autofit.non_linear.search.posterior_kind import WEIGHTED
@@ -761,10 +762,14 @@ class Nautilus(NonLinearSearch):
                 prepare_for_fork()
 
             with exit_held():
-                worker_pool = fork_context().Pool(
-                    pools.number_of_cores,
-                    initializer=initialize_worker,
-                    initargs=(fitness.call_wrap,),
+                # A plain pool blocks forever as it is stopped if a killed worker
+                # held one of its locks, e.g. after SIGTERM to the process group.
+                worker_pool = WatchedPool(
+                    fork_context().Pool(
+                        pools.number_of_cores,
+                        initializer=initialize_worker,
+                        initargs=(fitness.call_wrap,),
+                    )
                 )
                 # Stopped with the fit's other pools if the exit comes before the
                 # `with` below, which stops it otherwise.
