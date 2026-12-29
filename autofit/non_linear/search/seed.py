@@ -38,7 +38,13 @@ Bit-identical samples hold only within one backend and platform where that has b
 demonstrated (e.g. Emcee on one machine); MCMC archive searches resume statistically,
 not exactly. Backends that take the seed directly (Nautilus's ``Sampler(seed=)``, the
 JAX ``PRNGKey`` of NSS, NUTS and SMC, MultiStart's own ``(seed, stream)`` sequences)
-keep doing so, so an existing seeded run of those searches is reproduced exactly.
+keep doing so, so an existing seeded run of those searches is reproduced exactly, with
+one exception. A Nautilus fit of a NumPy analysis gives the same samples for a seed on
+any ``number_of_cores``, but not those of fits made before December 2026: its bounds are
+now drawn from by a fixed number of jobs, each with its own random stream
+(``SAMPLER_POOL_JOBS``). Nautilus fits of a JAX analysis, or with ``force_x1_cpu``, draw
+in one stream as they always did, so they reproduce earlier runs but differ from a NumPy
+fit with the same seed.
 A grid-search child (one with a spawn key) instead gives those backends a child-specific
 seed derived from the seed and its spawn key (``child_seed``), so grid cells do not share
 backend randomness; without a spawn key the raw seed is passed through unchanged.
@@ -82,7 +88,7 @@ def child_seed(search, seed: Optional[int]) -> Optional[int]:
     ``Sampler(seed=)``, the JAX ``PRNGKey`` of NSS, NUTS and SMC) should use.
 
     A standalone search (no spawn key), or no seed, passes ``seed`` through unchanged, so
-    an existing seeded run is reproduced exactly. A grid-search child derives a
+    the backend is seeded as it always was. A grid-search child derives a
     child-specific seed from ``SeedSequence(seed, spawn_key=...)``, so the cells of a
     grid do not share backend randomness. It is a non-negative 31-bit integer, valid
     for ``jax.random.PRNGKey`` without 64-bit mode. The spawn key is neither hashed nor
