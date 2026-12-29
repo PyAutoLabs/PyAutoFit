@@ -153,8 +153,12 @@ def _handlers_of_workers(handler):
 
 
 def _handler_of_a_worker():
-    with fork_context().Pool(1) as pool:
-        return pool.apply(signal.getsignal, (signal.SIGTERM,))
+    pool = fork_context().Pool(1)
+    handler = pool.apply(signal.getsignal, (signal.SIGTERM,))
+    # Not `terminate`, which can wait forever for a worker whose handler ignores SIGTERM.
+    pool.close()
+    pool.join()
+    return handler
 
 
 @pytest.mark.parametrize("handler", [signal.SIG_DFL, _users_handler])
