@@ -247,6 +247,7 @@ class DynestyDynamic(AbstractDynesty):
             uses_pool = self.read_uses_pool()
 
             self.check_pool(uses_pool=uses_pool, pool=pool)
+            self.give_paths(search_internal=search_internal, fitness=fitness)
 
             return search_internal
 

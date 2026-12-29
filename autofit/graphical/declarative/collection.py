@@ -557,6 +557,35 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             {factor.name: factor.prior_model for factor in self.model_factors}
         )
 
+    def check_is_flat(self):
+        """
+        Raise if one of the factors is itself a ``FactorGraphModel``. The likelihood of such
+        a graph can be evaluated, but it cannot be fitted: results, output folders and
+        expectation propagation are made for each factor, which must have one analysis.
+        """
+        from autofit import exc
+
+        nested = [
+            factor.name
+            for factor in self._flat_factors()
+            if isinstance(factor, FactorGraphModel)
+        ]
+        if nested:
+            raise exc.SearchException(
+                f"The FactorGraphModel {self.name} cannot be fitted, because it contains "
+                f"another FactorGraphModel ({', '.join(nested)}). Give the outer graph the "
+                f"factors of the inner one directly, e.g. "
+                f"af.FactorGraphModel(factor_0, factor_1, factor_2)."
+            )
+
+    @property
+    def graph(self):
+        """
+        The complete graph made by combining all factors and priors
+        """
+        self.check_is_flat()
+        return super().graph
+
     @property
     def optimiser(self):
         raise NotImplemented()

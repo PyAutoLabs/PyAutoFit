@@ -340,6 +340,32 @@ def numerical_probe(search, fitness, vector) -> float:
     return value
 
 
+def graph_of(analysis):
+    """
+    The ``FactorGraphModel`` which ``analysis`` is, or which it wraps (``ModelAnalysis``,
+    ``AnalysisFactor``), else ``None``.
+    """
+    from autofit.graphical.declarative.collection import FactorGraphModel
+    from autofit.graphical.declarative.factor.analysis import AnalysisFactor
+    from autofit.non_linear.analysis.model_analysis import ModelAnalysis
+
+    inner = analysis
+    while isinstance(inner, (ModelAnalysis, AnalysisFactor)) and not isinstance(
+        inner, FactorGraphModel
+    ):
+        inner = inner.__dict__.get("analysis")
+    return inner if isinstance(inner, FactorGraphModel) else None
+
+
+def check_graph_is_flat(analysis):
+    """
+    Raise if ``analysis`` is a graph which holds another graph, before anything is written.
+    """
+    graph = graph_of(analysis)
+    if graph is not None:
+        graph.check_is_flat()
+
+
 def check_runtime_gates(search, analysis, model):
     """
     The fail-fast gates ``NonLinearSearch.start_resume_fit`` runs after the test-mode
@@ -358,18 +384,10 @@ def check_runtime_gates(search, analysis, model):
     - a one-line notice when a device-loop search runs an analysis that offers a
       fallback it cannot use (``notice_device_loop_fallback``).
     """
-    from autofit.graphical.declarative.collection import FactorGraphModel
-    from autofit.graphical.declarative.factor.analysis import AnalysisFactor
-    from autofit.non_linear.analysis.model_analysis import ModelAnalysis
-
-    inner = analysis
-    while isinstance(inner, (ModelAnalysis, AnalysisFactor)) and not isinstance(
-        inner, FactorGraphModel
-    ):
-        inner = inner.__dict__.get("analysis")
-    if isinstance(inner, FactorGraphModel):
-        inner.check_backend_agreement()
-        inner.check_setup_agreement()
+    graph = graph_of(analysis)
+    if graph is not None:
+        graph.check_backend_agreement()
+        graph.check_setup_agreement()
 
     cap.check_jax_required(search, analysis)
 
