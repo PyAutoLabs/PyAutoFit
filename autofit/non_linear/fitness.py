@@ -7,7 +7,7 @@ import warnings
 from types import SimpleNamespace
 
 from timeout_decorator import timeout
-from typing import Optional
+from typing import Callable, Optional
 
 from autonerves import conf
 from autonerves import cached_property
@@ -19,7 +19,7 @@ from autofit.text import text_util
 
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.jax.gradient import validate_gradient_mode
-from autofit.non_linear.compile_cache import CompiledObjectives
+from autofit.non_linear.compile_cache import CompiledObjectives, reuses_log_posterior
 from autofit.non_linear.jax_compile import log_on_first_compile
 from autofit.non_linear.objective import (
     BATCHED,
@@ -669,7 +669,27 @@ class Fitness:
                     ceiling=self.log_likelihood_ceiling,
                 )
 
-        # Determine final figure of merit
+        return Fitness._figure_of_merit_from(
+            self, log_likelihood, parameters, assertions_satisfied
+        )
+
+    def _figure_of_merit_from(
+        self, log_likelihood, parameters, assertions_satisfied=None
+    ):
+        """
+        The last part of `call`: the figure of merit of a log likelihood whose invalid values
+        have been replaced.
+
+        Parameters
+        ----------
+        log_likelihood
+            The log likelihood of `parameters`.
+        parameters
+            One vector of physical parameters.
+        assertions_satisfied
+            Whether `parameters` meet the assertions of the model, as a traced value, or
+            `None` if that is not to be applied here.
+        """
         if self.fom_is_log_likelihood:
             figure_of_merit = log_likelihood
         else:
@@ -1500,27 +1520,38 @@ class Fitness:
         The compiled objective of `kind` from the `CompiledObjectives` an EP factor search was
         given, or `None` if there is none it may use.
 
-        Only for a log likelihood: `call` bakes the parameters of the priors into a log
-        posterior, and EP changes them at every step. The objective is built on what `call`
-        reads, not on this `Fitness`, so keeping it keeps neither this object nor its sampler.
+        A log posterior has the parameters of the priors baked in, and EP changes them at every
+        step. What is reused for it is the log likelihood, and the rest of the figure of merit,
+        which is cheap to compile, is made anew (`_with_priors`). The objective is built on
+        what `call` reads, not on this `Fitness`, so keeping it keeps neither this object nor
+        its sampler.
         """
         compiled_objectives = self.__dict__.get("_compiled_objectives")
 
-        if (
-            compiled_objectives is None
-            or not self.fom_is_log_likelihood
-            or type(self) is not Fitness
-        ):
+        if compiled_objectives is None or type(self) is not Fitness:
+            return None
+
+        if not (self.fom_is_log_likelihood or reuses_log_posterior()):
+            return None
+
+        if kind in GRAD_KINDS and not self.fom_is_log_likelihood:
+            # With the priors in a second function the last bit of the gradient can differ.
+            # EP takes no search that uses these kinds for a log posterior: they are
+            # those of the minimizers, which give no widths.
             return None
 
         gradient_mode = self._resolved_gradient_mode(kind)
 
         settings = dict(
             fom_is_log_likelihood=True,
-            convert_to_chi_squared=self.convert_to_chi_squared,
+            convert_to_chi_squared=(
+                self.convert_to_chi_squared and self.fom_is_log_likelihood
+            ),
             resample_figure_of_merit=self.resample_figure_of_merit,
             log_likelihood_ceiling=self.log_likelihood_ceiling,
-            _apply_assertions_traced=self._apply_assertions_traced,
+            _apply_assertions_traced=(
+                self._apply_assertions_traced and self.fom_is_log_likelihood
+            ),
         )
 
         def build(trace):
@@ -1541,13 +1572,62 @@ class Fitness:
 
             return jax_objective(call, kind, gradient_mode=gradient_mode)
 
-        return compiled_objectives.objective(
+        objective = compiled_objectives.objective(
             key=(kind, gradient_mode, self._is_fallback, *settings.values()),
             model=self.model,
             analysis=self.analysis,
             build=build,
             same_analysis=not self._is_fallback,
         )
+
+        if objective is None or self.fom_is_log_likelihood:
+            return objective
+
+        return self._with_priors(objective, kind)
+
+    def _with_priors(self, log_likelihood: Callable, kind: str) -> Callable:
+        """
+        The objective of `kind` for a log posterior, from the compiled objective of `kind`
+        for the log likelihood.
+
+        The priors, the factor of -2 and the assertions of this step are compiled into a
+        second function, by the same operations as in `call`
+        (`compile_cache.reuses_log_posterior`).
+
+        Parameters
+        ----------
+        log_likelihood
+            The compiled objective, which applies neither assertions nor priors.
+        kind
+            The kind of both objectives, `"scalar"` or `"batched"`.
+        """
+        import jax
+
+        def finish(value, parameters):
+            assertions_satisfied = None
+            if self._apply_assertions_traced:
+                assertions_satisfied = self.model.assertions_satisfied_from_vector(
+                    parameters, xp=self._xp, assertions=self._traced_assertions
+                )
+            return self._figure_of_merit_from(value, parameters, assertions_satisfied)
+
+        finish = jax.jit(jax.vmap(finish) if kind == BATCHED else finish)
+        one_function = jax_objective(self.call, kind)
+
+        def objective(parameters):
+            # A search that compiles its own loop (NUTS) gains nothing from the reused
+            # likelihood, and may differentiate the objective.
+            if isinstance(parameters, jax.core.Tracer):
+                return one_function(parameters)
+            return finish(log_likelihood(parameters), parameters)
+
+        def unlogged(parameters):
+            return finish(log_likelihood.__wrapped__(parameters), parameters)
+
+        # What `log_on_first_compile` offers: the objective without the compile log. The
+        # preflight traces it, which traces the reused likelihood if it has not been yet.
+        objective.__wrapped__ = unlogged
+        return objective
 
     def _resolved_gradient_mode(self, kind: str) -> str:
         """

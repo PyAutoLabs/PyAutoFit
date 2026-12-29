@@ -8,6 +8,7 @@ from autonerves import conf
 from autonerves.test_mode import skip_latents
 
 from autofit import exc
+from autofit.non_linear.compile_cache import reuse_for_latents
 from autofit.non_linear.paths.null import NullPaths
 
 if TYPE_CHECKING:
@@ -351,10 +352,11 @@ class SearchUpdater:
             )
             latent_samples = samples_save
 
-        latent_samples = analysis.compute_latent_samples(
-            latent_samples,
-            batch_size=fitness.latent_batch_size,
-        )
+        with reuse_for_latents(getattr(fitness, "_compiled_objectives", None)):
+            latent_samples = analysis.compute_latent_samples(
+                latent_samples,
+                batch_size=fitness.latent_batch_size,
+            )
 
         if latent_samples:
             if not conf.instance["output"]["latent_draw_via_pdf"]:

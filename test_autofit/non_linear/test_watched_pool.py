@@ -28,6 +28,16 @@ TIMEOUT = 60
 STOPPED = 30.0
 
 
+def _stop_blocks():
+    """
+    For a pool whose ``terminate`` blocks for as long as it is given, before its workers are killed: give it
+    less than the default. It is called in the test's own interpreter only.
+    """
+    from autofit.non_linear.parallel import watched
+
+    watched.TERMINATE_TIMEOUT = 0.5
+
+
 def _pool(**kwargs):
     return PoolFactory(af.Zeus(number_of_cores=2))(**kwargs)
 
@@ -137,6 +147,7 @@ def _kill_idle_workers(pool):
     """
     Kill every idle worker. One of them holds the lock of the job queue, which is never released.
     """
+    _stop_blocks()
     pool.map(slow_square, range(4))
     time.sleep(0.5)
     for worker in list(pool._workers):
@@ -206,6 +217,7 @@ def _block_sigterm():
 
 
 def _worker_ignores_sigterm():
+    _stop_blocks()
     pool = _pool(initializer=_block_sigterm)
     pool.map(slow_square, range(4))
     start = time.monotonic()

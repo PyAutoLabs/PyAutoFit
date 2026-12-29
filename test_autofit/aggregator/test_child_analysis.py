@@ -128,6 +128,9 @@ def test_absent_samples_of_a_search_are_warned_about(
 
     (message,) = _scrape(session, output_directory_copy, caplog)
     assert message.startswith("Failed to load samples for ")
+    assert message.endswith(
+        f": there is no samples_info.json or samples.csv in {output_directory_copy / 'files'}"
+    )
 
 
 @requires_astropy
@@ -142,6 +145,8 @@ def test_half_written_latents_are_warned_about(
 
     (message,) = _scrape(session, output_directory_copy, caplog)
     assert message.startswith("Failed to load latent variables for ")
+    missing = "samples.csv" if info else "samples_info.json"
+    assert f": there is no {missing} in " in message
 
 
 @requires_astropy

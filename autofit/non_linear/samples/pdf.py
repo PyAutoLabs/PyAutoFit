@@ -449,8 +449,9 @@ class SamplesPDF(Samples):
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return np.cov(
-                m=self.parameter_lists, rowvar=False, aweights=self.weight_list
+            # ``np.cov`` returns a scalar for one parameter.
+            return np.atleast_2d(
+                np.cov(m=self.parameter_lists, rowvar=False, aweights=self.weight_list)
             )
 
     def save_covariance_matrix(self, filename: Union[pathlib.Path, str]):

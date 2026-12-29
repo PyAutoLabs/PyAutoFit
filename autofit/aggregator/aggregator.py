@@ -15,13 +15,14 @@ Example:
 import logging
 import os
 import zipfile
-import zlib
 from collections import defaultdict
 from pathlib import Path
 from shutil import rmtree
 from typing import List, Union, Iterator, Optional, Tuple
 
 from autonerves.test_mode import is_test_mode
+
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
 from .predicate import AttributePredicate
 from .search_output import (
@@ -47,11 +48,11 @@ def _check_on_error(on_error: str):
         )
 
 
-ZIP_READ_ERRORS = (zipfile.BadZipFile, EOFError, zlib.error)
+ZIP_READ_ERRORS = DAMAGED_ZIP_ERRORS
 """
 What reading one damaged result zip raises: ``BadZipFile`` for a missing or bad
 central directory or a CRC mismatch, ``EOFError`` and ``zlib.error`` for a member
-truncated or corrupted part-way through.
+truncated or corrupted part-way through, and what else ``DAMAGED_ZIP_ERRORS`` lists.
 """
 
 
@@ -147,7 +148,9 @@ def unzip_directory(
                 except ZIP_READ_ERRORS as e:
                     if on_error == "raise":
                         raise _bad_zip_error(zip_path, e) from e
-                    logger.warning(f"Skipping unreadable zip {zip_path}: {e}")
+                    logger.warning(
+                        f"Skipping unreadable zip {zip_path}: {type(e).__name__}: {e}"
+                    )
                     errors.append((zip_path, e))
 
     return errors
@@ -347,7 +350,8 @@ class Aggregator:
                             if on_error == "raise":
                                 raise _bad_zip_error(zip_path, e) from e
                             logger.warning(
-                                f"Aggregator: skipping unreadable zip {zip_path}: {e}"
+                                f"Aggregator: skipping unreadable zip {zip_path}: "
+                                f"{type(e).__name__}: {e}"
                             )
                             errors.append((zip_path, e))
                             if not existed:

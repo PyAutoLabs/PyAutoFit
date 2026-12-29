@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Callable, Dict, Optional, List, Sequence, Set, Tuple, Union
@@ -808,6 +809,7 @@ class EPOptimiser:
             _should_visualise = should_visualise()
             _should_output = should_output()
             for factor, optimiser in self.factor_optimisers.items():
+                start = time.perf_counter()
                 factor_approx = model_approx.factor_approximation(factor)
                 new_model_dist, status = self.factor_step(
                     factor_approx, optimiser, model_approx=model_approx,
@@ -816,8 +818,9 @@ class EPOptimiser:
                 model_approx, status = self.updater.update_model_approx(
                     new_model_dist, factor_approx, model_approx, status
                 )
+                seconds = time.perf_counter() - start
                 self.ep_history.add_residual(new_model_dist, factor_approx, status)
-                self.diagnostics.snapshot(factor, model_approx, status)
+                self.diagnostics.snapshot(factor, model_approx, status, seconds)
                 if self._check_consecutive_failures(
                     factor, status, max_consecutive_failures, raised=raised
                 ):

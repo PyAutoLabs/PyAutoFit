@@ -64,10 +64,10 @@ import logging
 import os
 import re
 import shutil
-import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -86,7 +86,7 @@ from autofit.export.package import _autofit_version, index_hash
 from autofit.non_linear.status.states import Product, ResultState
 from autofit.results.index import DEFAULT_LATEST_KEY, ResultsIndex
 from autofit.results.record import ResultRecord
-from autofit.tools.util import open_atomic
+from autofit.tools.util import DAMAGED_ZIP_ERRORS, open_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +334,16 @@ _SCRUBBED = 2
 inside free text, such as a superseded result's reason, are scrubbed too)."""
 
 
+def _read(path: Union[Path, ZipMember]) -> bytes:
+    """
+    The bytes of a result's file; an ``OSError`` if it is in a zip that is damaged.
+    """
+    try:
+        return path.read_bytes()
+    except DAMAGED_ZIP_ERRORS as exception:
+        raise OSError(f"{type(exception).__name__}: {exception}") from exception
+
+
 def _sources(record: ResultRecord) -> Dict[str, Callable[[], bytes]]:
     """
     The allow-list of a result: site file name → a reader of its bytes. The folder
@@ -353,17 +363,23 @@ def _sources(record: ResultRecord) -> Dict[str, Callable[[], bytes]]:
                 (path for path in (root / "image").glob("*.png") if path.is_file()),
                 key=lambda path: path.name,
             )
-            for path in images:
-                sources.setdefault(f"image/{_image_name(path.name)}", path.read_bytes)
-            for member, name in (
-                ("model.results", "model.results"),
-                ("files/samples_summary.json", "samples_summary.json"),
-            ):
-                path = root / member
-                if path.is_file():
-                    sources.setdefault(name, path.read_bytes)
-        except (OSError, zipfile.BadZipFile) as exception:
-            logger.warning(f"site: cannot list {root}: {exception}")
+            members = [
+                (name, root / member)
+                for member, name in (
+                    ("model.results", "model.results"),
+                    ("files/samples_summary.json", "samples_summary.json"),
+                )
+                if (root / member).is_file()
+            ]
+        except (OSError, *DAMAGED_ZIP_ERRORS) as exception:
+            logger.warning(
+                f"site: cannot list {root}: {type(exception).__name__}: {exception}"
+            )
+            continue
+        for path in images:
+            sources.setdefault(f"image/{_image_name(path.name)}", partial(_read, path))
+        for name, path in members:
+            sources.setdefault(name, partial(_read, path))
 
     status = Path(f"{output_path}{Product.STATUS}")
     if status.is_file():
@@ -671,7 +687,7 @@ def _write_result(dist: Path, entry: _Entry) -> List[str]:
     for name, read in _sources(entry.record).items():
         try:
             data[name] = read()
-        except (OSError, KeyError, zipfile.BadZipFile) as exception:
+        except (OSError, KeyError) as exception:
             logger.warning(f"site: cannot read {name} of {entry.record.output_path}: {exception}")
     entry.files = sorted(data)
     for name, content in data.items():

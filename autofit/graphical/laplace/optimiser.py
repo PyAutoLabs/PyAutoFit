@@ -7,7 +7,13 @@ import numpy as np
 from autofit.graphical.expectation_propagation.ep_mean_field import EPMeanField
 from autofit.graphical.expectation_propagation.optimiser import AbstractFactorOptimiser
 from autofit.graphical.factor_graphs.factor import Factor
-from autofit.graphical.laplace import gauss_hermite, moments, newton
+from autofit.graphical.laplace import (
+    gauss_hermite,
+    lattice,
+    moments,
+    newton,
+    unconstrained,
+)
 from autofit.graphical.laplace.gradient_check import lost_gradient_variable
 from autofit.graphical.mean_field import MeanField, FactorApproximation
 from autofit.graphical.utils import FlattenArrays, Status, StatusFlag
@@ -76,12 +82,21 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     factor with more than ``gauss_hermite_max_size`` flattened free parameters or
     with deterministic variables, or for which the rule is not reliable, keeps the
     Laplace projection, and the status messages say so.
+
+    A factor on variables with a `GammaMessage` or `BetaMessage` is fitted in their
+    log or logit (`laplace.unconstrained`), and the projection has the mean and variance
+    of the tilted distribution, summed over a lattice (`laplace.lattice`) unless
+    ``n_gauss_hermite=0``. That applies to a factor of up to three free parameters, or of
+    any number that are independent. For any other, the
+    projection is the message with the mode and curvature of the tilted density in that
+    coordinate, and a warning is logged once for each factor.
     """
 
     # Gauss-Hermite refinement of the mode path (`laplace.gauss_hermite`): nodes per
-    # free parameter, or None for the plain Laplace projection. Set on an instance only
-    # when it is on: an `Identifier` reads the instance's settings, and the output
-    # folders of existing fits must keep their names.
+    # free parameter, or None or 0 for the plain Laplace projection. With 0 a factor on
+    # Gamma or Beta variables has it too. Set on an instance only when it is given: an
+    # `Identifier` reads the instance's settings, and the output folders of existing fits
+    # must keep their names.
     n_gauss_hermite: Optional[int] = None
     gauss_hermite_max_size: int = 3
 
@@ -125,10 +140,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             raise ValueError(
                 f"projection must be 'mode' or 'moments', got {projection!r}"
             )
-        if n_gauss_hermite is not None:
+        if n_gauss_hermite:
             if n_gauss_hermite < gauss_hermite.MIN_NODES:
                 raise ValueError(
-                    f"n_gauss_hermite must be at least {gauss_hermite.MIN_NODES}, "
+                    f"n_gauss_hermite must be 0 or at least {gauss_hermite.MIN_NODES}, "
                     f"got {n_gauss_hermite!r}"
                 )
             if hessian != "fd":
@@ -177,8 +192,8 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             self.n_gauss_hermite = n_gauss_hermite
             self.gauss_hermite_max_size = gauss_hermite_max_size
 
-        # The ids of the factors already warned about (`_lost_gradient_message`)
-        self._lost_gradient_factors = set()
+        # What has been warned about already (`warn_once`)
+        self._warned = set()
 
     @property
     def default_kws(self):
@@ -374,6 +389,26 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
     ) -> Tuple[MeanField, Status]:
 
         mean_field = mean_field or factor_approx.model_dist
+        variables = unconstrained.unconstrained_variables(factor_approx, mean_field)
+        if variables:
+            return unconstrained.optimise_approx(
+                self, factor_approx, mean_field, params, variables, **kwargs
+            )
+        return self.optimise_unconstrained(factor_approx, mean_field, params, **kwargs)
+
+    def optimise_unconstrained(
+        self,
+        factor_approx: Union[
+            FactorApprox, "unconstrained.UnconstrainedApproximation"
+        ],
+        mean_field: MeanField,
+        params: VariableData = None,
+        **kwargs
+    ) -> Tuple[MeanField, Status]:
+        """
+        The projection of a tilted density none of whose variables has to be fitted in
+        another coordinate.
+        """
         if self.projection == "moments":
             result = self._moment_projection(
                 factor_approx, mean_field, params, **kwargs
@@ -442,7 +477,20 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             )
 
         projection = mean_field.from_opt_state(next_state)
-        if self.n_gauss_hermite is not None:
+        if isinstance(factor_approx, unconstrained.UnconstrainedApproximation):
+            if self.n_gauss_hermite != 0 and isinstance(
+                next_state.hessian, VariableFullOperator
+            ):
+                return lattice.integrate_projection(
+                    self,
+                    factor_approx,
+                    mean_field,
+                    projection,
+                    next_state.parameters,
+                    next_state.hessian,
+                    status,
+                )
+        elif self.n_gauss_hermite:
             return gauss_hermite.refine_projection(
                 self,
                 factor_approx,
@@ -452,6 +500,15 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
                 status,
             )
         return projection, status
+
+    def warn_once(self, subject: str, factor, message: str):
+        """
+        Log a warning, the first time this optimiser has one on this subject for a factor.
+        """
+        key = (subject, getattr(factor, "id", id(factor)))
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(message)
 
     def _lost_gradient_message(
         self,
@@ -464,6 +521,11 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         step of the factor was lost to precision there, or ``None``. Also logged, the
         first time for each factor.
         """
+        if isinstance(factor_approx, unconstrained.UnconstrainedApproximation):
+            # A variable of the factor itself is checked, where it stopped
+            state = factor_approx.physical_state(state)
+            factor_approx = factor_approx.physical
+            mean_field = factor_approx.model_dist
         # `variance` rather than `std`: TransformedMessage exposes only the former
         variance = MeanField.variance.fget(mean_field)
         widths = {
@@ -481,18 +543,15 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
             f"eps={factor.eps:g} is lost in the precision of the likelihood, which "
             f"probably computes in 32-bit"
         )
-        if factor.id not in self._lost_gradient_factors:
-            self._lost_gradient_factors.add(factor.id)
-            step = 1e-3 * min(float(np.min(w)) for w in widths.values())
-            logger.warning(
-                "Laplace: %s. Its updates are skipped. Compute the likelihood in "
-                "64-bit (with JAX, enable jax_enable_x64). Failing that, set the "
-                "factor's `eps` to about %.0e and loosen the optimiser's tolerances to "
-                "match, with LaplaceOptimiser(stop_kws=dict(gtol=1e-2, ftol=1e-3, "
-                "xtol=1e-4)).",
-                message,
-                step,
-            )
+        step = 1e-3 * min(float(np.min(w)) for w in widths.values())
+        self.warn_once(
+            "lost gradient",
+            factor,
+            f"Laplace: {message}. Its updates are skipped. Compute the likelihood in "
+            f"64-bit (with JAX, enable jax_enable_x64). Failing that, set the factor's "
+            f"`eps` to about {step:.0e} and loosen the optimiser's tolerances to match, "
+            f"with LaplaceOptimiser(stop_kws=dict(gtol=1e-2, ftol=1e-3, xtol=1e-4)).",
+        )
         return message
 
     def _moment_projection(
@@ -538,6 +597,10 @@ class LaplaceOptimiser(AbstractFactorOptimiser):
         n_refine=None,
     ) -> Tuple[MeanField, Status]:
         mean_field = mean_field or factor_approx.model_dist
+        if unconstrained.unconstrained_variables(factor_approx, mean_field):
+            raise NotImplementedError(
+                "refine_approx does not support Gamma and Beta variables"
+            )
         state = self.prepare_state(factor_approx, mean_field, params)
         if n_refine is None:
             n_refine = self.n_refine

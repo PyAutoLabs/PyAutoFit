@@ -38,6 +38,7 @@ from autofit.non_linear.status.states import (
     failure_class_of,
 )
 from autofit.non_linear.status.writer import SCHEMA, StatusWriter
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -322,12 +323,16 @@ class FitStatus:
         archived to its ``.zip`` after completion.
         """
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        if self._restore_signals is not None:
-            self._restore_signals()
-            self._restore_signals = None
+        try:
+            if self._thread is not None:
+                self._thread.join(timeout=5)
+                self._thread = None
+        finally:
+            # Also if the exit on SIGTERM is raised here: the handlers must not outlive
+            # the fit.
+            if self._restore_signals is not None:
+                self._restore_signals()
+                self._restore_signals = None
         if self._dirty or (
             self.state in (RunState.COMPLETED, RunState.SKIPPED)
             and not self._keep_existing
@@ -359,7 +364,7 @@ class FitStatus:
             try:
                 with zipfile.ZipFile(zip_path) as f:
                     outputs["zip_complete"] = str(Product.COMPLETED) in f.namelist()
-            except (OSError, zipfile.BadZipFile):
+            except (OSError, *DAMAGED_ZIP_ERRORS):
                 outputs["zip_complete"] = False
         for candidate in (
             output_path / "files" / str(Product.DATASET_IDENTITY),

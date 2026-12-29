@@ -34,6 +34,7 @@ from autofit.non_linear.samples.sample import samples_from_iterator
 from autonerves.dictable import from_dict
 from autofit.non_linear.samples.summary import SamplesSummary
 from autofit.non_linear.samples.util import simple_model_for_kwargs
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 from . import fit_interface
 
 # noinspection PyProtectedMember
@@ -207,7 +208,7 @@ class AbstractSearchOutput(ABC):
         try:
             with zipfile.ZipFile(zip_path) as f:
                 return datetime(*f.getinfo(".completed").date_time).isoformat()
-        except (OSError, KeyError, zipfile.BadZipFile):
+        except (OSError, KeyError, *DAMAGED_ZIP_ERRORS):
             pass
         if isinstance(self.directory, ZipMember):
             return None

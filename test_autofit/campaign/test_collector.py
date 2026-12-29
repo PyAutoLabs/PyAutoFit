@@ -14,6 +14,8 @@ from autofit.campaign.digest import MAX_MD_BYTES, read_outcomes
 from autofit.campaign.scheduler import FakeScheduler, PartitionCapacity
 from autofit.campaign.submit import submit
 
+from test_autofit.results.tree import make_name_undecodable
+
 LIMIT = 4 * 3600
 
 
@@ -291,6 +293,17 @@ def test_success_two_zips_fail_naming_the_count(tmp_path, zip_complete):
     passed, reason = check_success(campaign, stage, 0)
     assert passed is False
     assert reason.startswith("2 zips match ")
+
+
+def test_success_damaged_zip_fails_as_unreadable(tmp_path):
+    from autofit.campaign.collector import check_success
+
+    root = tmp_path / "project"
+    campaign, stage = _success_campaign(root, "output/{{sample}}/{{tile}}/vis_lp/*.zip")
+    path = _hash_zip(root, "Tile000")
+    make_name_undecodable(path)
+
+    assert check_success(campaign, stage, 0) == (False, f"{path} unreadable")
 
 
 def test_success_missing_member_fails_naming_it(tmp_path):

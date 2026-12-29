@@ -314,6 +314,21 @@ class BetaMessage(AbstractMessage):
                 / (self.alpha + self.beta + 1)
         )
 
+    @classmethod
+    def from_mode(
+        cls, mode, covariance, lower_limit=None, upper_limit=None, **kwargs
+    ) -> "BetaMessage":
+        """
+        The message with the mean ``mode`` and the variance ``covariance``, as
+        `GammaMessage.from_mode`.
+
+        A variance of ``mode * (1 - mode)`` or more, which no density on (0, 1) has, gives
+        a message that is not valid.
+        """
+        m, V = cls._get_mean_variance(mode, covariance)
+        total = m * (1 - m) / V - 1
+        return cls(m * total, (1 - m) * total, **kwargs)
+
     def sample(self, n_samples: int = None) -> np.ndarray:
         """
         Draw samples from the Beta distribution.

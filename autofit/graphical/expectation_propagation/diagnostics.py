@@ -26,7 +26,7 @@ are enabled:
 
 - ``ep_history.csv`` — one row per factor update:
   ``step, factor, success, updated, flag, log_evidence, kl_divergence,
-  reverted_variables``
+  reverted_variables, seconds``
 - ``mean_field_history.csv`` — one row per (factor update, variable):
   ``step, factor, variable, mean, std``
 - ``mean_field_evolution.png`` — per-variable mean ± std vs update.
@@ -133,7 +133,9 @@ class EPDiagnostics:
                 if name in _SCALE_ARGUMENT_NAMES:
                     self.scale_variables.add(prior.name)
 
-    def snapshot(self, factor, model_approx, status) -> None:
+    def snapshot(
+        self, factor, model_approx, status, seconds: Optional[float] = None
+    ) -> None:
         """
         Record the state of the approximation after one factor update.
 
@@ -145,6 +147,9 @@ class EPDiagnostics:
             The ``EPMeanField`` after the update.
         status
             The update's ``Status``.
+        seconds
+            The time the update took: the factor's fit and the change of the
+            approximation, without the diagnostics or any output.
         """
         self._record_variables(factor, model_approx)
 
@@ -206,6 +211,7 @@ class EPDiagnostics:
                 "log_evidence": log_evidence,
                 "kl_divergence": kl,
                 "reverted_variables": reverted_variables,
+                "seconds": seconds,
             }
         )
 

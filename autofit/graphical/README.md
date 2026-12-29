@@ -205,6 +205,46 @@ tilted distribution is then *fitted* by the factor's optimiser:
   `projection="moments"`. It costs about 3 to 5 times `n^d` factor calls per
   update, and `21 n d` more for the grids. On a tilted density of a Poisson count of zero (log rate `N(0, 2²)`)
   15 nodes bring the error in the mean from 0.32 std to below 0.001.
+- **Gamma and Beta variables** (`graphical/laplace/unconstrained.py`): a
+  variable with a `GammaMessage` or `BetaMessage` is fitted in `u = log x` or
+  `u = logit x`, as the density `p̂(x(u)) |dx/du|`. In x the density can have its
+  mode on a limit, and elsewhere its mode and curvature are not its mean and
+  variance. The projection is the message with the mean and variance of x under
+  p̂ (`from_mode`, which takes these two), summed over a lattice in u
+  (`laplace/lattice.py`). Its axes are those of the Laplace fit, it grows from
+  the mode to where p̂ is `e⁻¹⁶` of its peak, and its step is halved until the
+  moments agree with those of twice the step (0.01 std, 2 %). It also looks at
+  32 points per parameter over the cavity, so it finds other peaks, except some
+  that are narrower than about 0.1 of the cavity's std (0.05 for one
+  parameter). It is used without `n_gauss_hermite` being set, and turned off
+  by `n_gauss_hermite=0`, for
+
+  - any number of parameters that are independent under p̂, such as the elements
+    of an array: a lattice for each, with about 70 to 250 factor calls per
+    parameter, more for shapes well below 0.5. Peaks that only appear if four or
+    more parameters move together can be missed;
+  - up to 3 others: one lattice over them all, or, if that takes too many
+    points, one over a Gamma or Beta variable with another over the rest at each
+    of its values. This resolves a scale whose fit has mass towards zero, where
+    the widths of the others go to zero with it, also if they have several
+    peaks. It takes about 500 to 10000 calls for two parameters and 4000 to
+    20000 for three. A sum that does not converge can take some 25000, and
+    20000 more for each Gamma or Beta variable, before the update falls back.
+
+  For any other factor, or if the sum does not converge, the projection is the
+  message whose own density of u has the mode and curvature of p̂: `α = 1/s²`,
+  `β = α e^{−m}` for a mode `m` and inverse curvature `s²` in `log x`. That is
+  exact if p̂ is itself a Gamma (Beta) density, and otherwise can be off by a
+  sizeable part of a std: a warning is logged once per factor. On 45
+  one-parameter test densities with shapes from 0.5 to 20 the lattice is within
+  1e-5 std of the mean and 1e-5 of the variance; the mode and curvature in u
+  are off by up to 0.56 std and 84 %, 0.08 std and 2 % in the median. If the
+  search in u fails, it is repeated once from the best point of a scan along each
+  parameter. Matching the mean and variance is not quite Eq. (8), which for
+  these families matches `E[log x]` (and `E[log(1 − x)]`) with `E[x]`; the two
+  agree when p̂ is in the family. The quotient of two Gamma or Beta messages
+  need not be a message: a factor that widens or splits its cavity has no valid
+  message of its own (§4), so its update is reverted and it is reported as stale.
 - **Exact path** (`ExactFactorFit`,
   `expectation_propagation/factor_optimiser.py`): if the factor is
   itself a message of the same family as the cavity
@@ -212,10 +252,10 @@ tilted distribution is then *fitted* by the factor's optimiser:
   and the update is the closed-form natural-parameter sum — no sampler.
   A factor of any other form can supply its own closed form, see *The
   contract of an exact factor* below. `EPOptimiser.from_meanfield`
-  auto-selects this path for every factor that claims it;
-  `EPOptimiser(...)`, and so `FactorGraphModel.optimise`, selects it only
-  for a `PriorFactor` and takes `factor_optimisers={factor: ExactFactorFit()}`
-  for any other.
+  auto-selects this path for every factor that claims it, and so does
+  `FactorGraphModel.optimise` (§7). `EPOptimiser(...)` selects it only for a
+  `PriorFactor` and takes `factor_optimisers={factor: ExactFactorFit()}` for
+  any other.
   A `PriorFactor` takes this path under every `EPOptimiser` unless an
   optimiser is given for it explicitly: its site message is the prior's own,
   and its `Ẑₐ` is the integral of prior times cavity. A numerical fit is not
@@ -292,6 +332,8 @@ message of zero precision (`zeros_like`), and counts as a flat density of 1 in
 
   A `GammaMessage` or `BetaMessage` variable has no prior class in the
   declarative layer, so both are for graphs built from `Factor`s.
+  Any other factor on such a variable is fitted by `LaplaceOptimiser`, in log
+  or logit space.
 
 **No process pool inside a factor search.** The sampling path refuses a
 factor optimiser built with `number_of_cores > 1` (`AbstractSearch.optimise`
@@ -306,15 +348,25 @@ which puts Nautilus on `fit_x1_cpu` with `vectorized=True` and no pool at all.
 **One compile per factor, not per sweep.** The JAX likelihood of an
 `AnalysisFactor` is compiled in the factor's first search and reused by its
 later ones (`autofit/non_linear/compile_cache.py`). The cavity distribution is
-not part of a log likelihood, so this holds for searches whose objective is
-one (the nested samplers). A log posterior has the cavity compiled into it, so
-MCMC searches and minimizers compile at every step, as do factors that are
-handed the EP state (`EPAnalysisFactor`). The likelihood is compiled again when
-the factor's analysis, or the constants, classes or assertions of its model,
-have changed, and at every step if the analysis holds something whose state
-cannot be read (a lock, an object of a compiled extension). A changed module
-global or class attribute is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to
-compile at every step. The compiled code of every factor stays in memory with the factor.
+not part of a log likelihood, which is the objective of the nested samplers. A
+log posterior (Emcee, Zeus) is made of the reused log likelihood and a small
+function of the priors, which have the cavity of the step: only that is compiled
+at every step, in some 0.05 s. The last digit of some log posteriors differs
+from that of one compiled function, in which the compiler can round the end of
+the likelihood and the priors together. Set
+`PYAUTO_JAX_EP_REUSE_LOG_POSTERIOR=0` to compile the log posterior as one
+function at every step. The function of the latent variables
+is traced at every step, and compiled only if its trace has changed, for
+instance as it reads the distribution of a prior, or if it uses a JAX callback.
+(EP takes no minimizers, as
+they give no widths.) Still compiled at every step are the loops that NUTS, SMC
+and NSS compile around the likelihood, and factors that are handed the EP state
+(`EPAnalysisFactor`). The likelihood is compiled again when the factor's
+analysis, or the constants, classes or assertions of its model, have changed,
+and at every step if the analysis holds something whose state cannot be read (a
+lock, an object of a compiled extension). A changed module global or class
+attribute is not seen: set `PYAUTO_JAX_EP_COMPILE_CACHE=0` to compile at every
+step. The compiled code of every factor stays in memory with the factor.
 
 ### 3.3 Projection (moment matching) — `AbstractMessage.project`
 
@@ -336,7 +388,8 @@ weighted samples `{x_s, log w_s}`:
 numerical stabilisation, and the mean weight supplies the projection's
 `log_norm`). `from_sufficient_statistics` then inverts Eq. (8) to
 natural parameters per family. On the Laplace path the "projection" is
-the Gaussian mode/covariance construction instead.
+the Gaussian mode/covariance construction instead, except for Gamma and
+Beta variables, whose mean and variance are matched (§3.2).
 
 On the moments path (§3.2) the same Eq. (9) runs over quadrature nodes
 rather than samples: `log w_s` are the node weights of Eq. (6a), the
@@ -497,7 +550,8 @@ still the message it started with — the hierarchical-scatter case of
 §3.5 — so `run` names each such (factor, variable) pair in the same
 **STALE FACTORS** block. `ep_history.csv` carries the raw signal as a
 `reverted_variables` column, one semicolon-separated list of the
-variables each update did not move.
+variables each update did not move. Its `seconds` column is the time each
+update took, without the diagnostics and output.
 
 ### 3.5 Caveat — a hierarchical *scatter* cannot be projected by its mode
 
@@ -684,7 +738,7 @@ re-verify (see the seam tests in
 | `optimise(..., updater=...)` | `EPOptimiser(updater=...)` | the supplied update policy survives lowering unchanged; omitting it preserves the undamped `delta=1.0` default |
 | compound prior (`prior_a * x + prior_b`, `mapper/prior/arithmetic/`) | **no graph variable** — the arithmetic is evaluated at instance-creation inside every factor that references it; only its component priors are variables | the relation is enforced *exactly* inside each tilted fit (no extra approximation — cf. §6); consequently the compound quantity has no message, no marginal, no evidence contribution of its own. (A `model.<property>` sugar for building these was deliberately reverted in `be6411755`.) |
 | `HierarchicalFactor` | one `Factor` per drawn variable (plus the distribution's parameter variables) | deliberate dimensionality choice |
-| — (no declarative expression) | a `Factor` with an exact projection (§3.2), such as those of `graphical/factors/` | **not exposed**: `FactorGraphModel` holds analyses, whose likelihood has no closed form to claim. Add the factor, over the model's priors, to the lowered graph (`FactorGraph([*model.graph.factors, factor])`) and give it `ExactFactorFit()` |
+| a `Factor` with an exact projection (§3.2) whose variables are all priors, such as a `LinearGaussianFactor`, given to `FactorGraphModel` like any other factor | one `ExactModelFactor` around the same function, updated by `ExactFactorFit` | the closed form needs the priors' messages in its own family, which for a `LinearGaussianFactor` or `TruncatedNormalFactor` means `GaussianPrior`s; for any other prior the factor is fitted with the optimiser given to `optimise`, with a warning. Priors are scalars, so a vector is a list of priors: `LinearGaussianFactor([w0, w1], y=theta, sigma=s, A=[x0, x1])`. A fit of the whole graph with one search includes the factor's log density, on numpy only. The identifier of the EP output folder includes its class, its settings and its data. If one of them is not a number, an array, a text or a message (a function, say), it includes values of the log density and the closed form at the priors instead. As for the data of any analysis, they are not part of that of a fit of the whole graph with one search: use another name or `unique_tag` when you change them |
 | — (no declarative expression) | `Factor(..., factor_out=v)` graph-level deterministic variables (§6.1) | **not reachable** from the declarative layer, by design as of the 2026-07 review (Phase 5, #1336): it trades the exact in-factor relation for a factorised q(v) with messages |
 
 Contract for contributors: a new statistical capability lands in the

@@ -20,15 +20,15 @@ The order of evidence:
 import json
 import os
 import zipfile
-import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Optional
 
 from autofit.non_linear.status.states import Product, ResultState
 from autofit.results.record import ResultRecord
+from autofit.tools.util import DAMAGED_ZIP_ERRORS
 
-ZIP_CONTENT_ERRORS = (zipfile.BadZipFile, EOFError, zlib.error)
+ZIP_CONTENT_ERRORS = DAMAGED_ZIP_ERRORS
 """
 What a damaged zip raises. An ``OSError`` is not among them: reading a healthy zip
 over a network or WSL filesystem can fail transiently (``ENOMEM``, ``EIO``), and such
@@ -252,8 +252,9 @@ def _probe_search_internal(files_path: Path) -> Optional[ResultState]:
 
 def _read_zip(zip_path: Path, verify: bool):
     """
-    The member names, the small JSON / marker members and the ``.completed`` time of
-    the zip at ``zip_path``; raises one of ``ZIP_CONTENT_ERRORS`` if it is damaged.
+    The member names, the small JSON / marker members and the ``date_time`` of
+    ``.completed`` (``None`` without one) in the zip at ``zip_path``; raises one of
+    ``ZIP_CONTENT_ERRORS`` if it is damaged.
     """
     with zipfile.ZipFile(zip_path) as f:
         names = f.namelist()
@@ -266,12 +267,12 @@ def _read_zip(zip_path: Path, verify: bool):
                 or name.endswith(".json")
             ):
                 small[name] = f.read(name)
-        completed_at = None
+        completed_date = None
         if ".completed" in names:
             if verify and f.testzip() is not None:
                 raise zipfile.BadZipFile("a member fails its CRC check")
-            completed_at = datetime(*f.getinfo(".completed").date_time).isoformat()
-    return names, small, completed_at
+            completed_date = f.getinfo(".completed").date_time
+    return names, small, completed_date
 
 
 def _read_zip_with_retry(zip_path: Path, verify: bool, attempts: int = 2):
@@ -334,19 +335,20 @@ def classify(
 
     state = None
     contents = None
+    completed_date = None
 
     if record.has_zip:
         record.bytes = zip_path.stat().st_size
         try:
-            names, small, completed_at = _read_zip_with_retry(zip_path, verify)
-            if completed_at is not None:
-                state = ResultState.COMPLETED
-                record.completed_at = completed_at
-                record.completed_at_source = "zip_member"
+            names, small, completed_date = _read_zip_with_retry(zip_path, verify)
             contents = _Contents(names, small.__getitem__)
         except ZIP_CONTENT_ERRORS as error:
             state = ResultState.CORRUPT_ZIP
             record.reason = f"{type(error).__name__}: {error}"
+        if completed_date is not None:
+            state = ResultState.COMPLETED
+            record.completed_at = datetime(*completed_date).isoformat()
+            record.completed_at_source = "zip_member"
         if state is None and contents is not None and not record.has_dir:
             state = ResultState.CORRUPT_ZIP
             record.reason = "zip has no .completed member"

@@ -523,6 +523,29 @@ def test__covariance_matrix(make_samples):
     )
 
 
+def test__covariance_matrix__one_parameter(tmp_path):
+    """
+    The matrix of a model (or of a set of latent variables) with one parameter is 1 x 1. ``np.cov`` returns a scalar,
+    which ``np.savetxt`` refuses after it has made the file, so an empty ``covariance.csv`` was left in the output.
+    """
+    model = af.Collection(value=af.UniformPrior(0.0, 10.0))
+    samples = af.SamplesPDF(
+        model=model,
+        sample_list=af.Sample.from_lists(
+            model=model,
+            parameter_lists=[[1.0], [2.0], [6.0]],
+            log_likelihood_list=[0.0, 0.0, 0.0],
+            log_prior_list=[0.0, 0.0, 0.0],
+            weight_list=[1.0, 1.0, 1.0],
+        ),
+    )
+
+    assert samples.covariance_matrix == pytest.approx(np.array([[7.0]]))
+
+    samples.save_covariance_matrix(tmp_path / "covariance.csv")
+    assert np.loadtxt(tmp_path / "covariance.csv", delimiter=",") == pytest.approx(7.0)
+
+
 def test__quantile_single_weighted_sample_does_not_crash():
     """
     A weighted `quantile` over a single sample must return that sample's value
