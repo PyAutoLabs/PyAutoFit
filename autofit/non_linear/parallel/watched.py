@@ -1,4 +1,5 @@
 import logging
+import math
 import threading
 
 from .process import JobError, dead_worker_error
@@ -78,13 +79,27 @@ class WatchedPool:
         """
         `multiprocessing.Pool.map`, raising a `JobError` if a worker process has died.
         """
-        return self._get(self.pool.map_async, func, iterable, chunksize)
+        return self._get(self.pool.map_async, func, *self._jobs(iterable, chunksize))
 
     def starmap(self, func, iterable, chunksize=None):
         """
         `multiprocessing.Pool.starmap`, raising a `JobError` if a worker process has died.
         """
-        return self._get(self.pool.starmap_async, func, iterable, chunksize)
+        return self._get(self.pool.starmap_async, func, *self._jobs(iterable, chunksize))
+
+    def _jobs(self, iterable, chunksize):
+        """
+        The jobs, and the number of them a worker is given at a time.
+
+        This is the pool's own default (four chunks per worker), but of the number of workers
+        it was made with: it has none for a moment if all of them retire together, and its own
+        default is then a `ZeroDivisionError`.
+        """
+        if not hasattr(iterable, "__len__"):
+            iterable = list(iterable)
+        if chunksize is None:
+            chunksize = math.ceil(len(iterable) / (len(self._workers) * 4))
+        return iterable, chunksize
 
     def _get(self, submit, *args):
         """
