@@ -655,7 +655,13 @@ The per-factor `Ẑₐ` (Eq. 6) is carried on `MeanField.log_norm` by the
 projection: a search-driven factor update records the sampler's
 log-evidence of the tilted fit there (`AbstractSearch.optimise` →
 `MeanField.from_priors(..., log_norm=...)`), and an exact update the
-integral of the factor's message times the cavity.
+integral of the factor's message times the cavity. A Laplace update records
+`log p̂ₐ(m) + (d/2) log 2π + ½ log det Σ`, with the whole covariance Σ of the
+`d` free parameters at the mode `m` (`MeanField.from_opt_state`), although the
+projection keeps only its widths. The diagonal estimate of `hessian="quasi"`,
+so of a factor above `hessian_max_size`, has no correlations: the evidence is
+then a rough one. Limits of two or more correlated variables which cut the
+density off are taken as independent.
 
 `sₐ` is the scale of the factor's message: `sₐ qₐ` has the integral `Ẑₐ`
 against the cavity, so it stands in for `fₐ` in the model's evidence.
