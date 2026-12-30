@@ -24,6 +24,7 @@ from autofit.mapper.variable import (
 
 from autofit.graphical.utils import FlattenArrays
 from autofit.graphical.factor_graphs.abstract import FactorValue
+from autofit.tools.deprecation import warn_deprecated
 
 
 def ldiv(op, val):
@@ -200,16 +201,28 @@ class VariableOperator(VariableLinearOperator):
 
     @classmethod
     def from_scales(cls, scales):
+        warn_deprecated(
+            "VariableOperator.from_scales",
+            "use from_diagonal, which is the same",
+        )
         return cls({v: DiagonalMatrix(scale) for v, scale in scales.items()})
 
     @classmethod
     def from_covariances(cls, covs):
+        warn_deprecated(
+            "VariableOperator.from_covariances",
+            "make a VariableOperator of CholeskyOperator.from_dense(cov).inv()",
+        )
         return cls(
             {v: CholeskyOperator.from_dense(cov).inv() for v, cov in covs.items()}
         )
 
     @classmethod
     def from_pos_definite(cls, pos_defs):
+        warn_deprecated(
+            "VariableOperator.from_pos_definite",
+            "make a VariableOperator of CholeskyOperator.from_dense(M)",
+        )
         return cls({v: CholeskyOperator.from_dense(M) for v, M in pos_defs.items()})
 
     @classmethod
@@ -225,6 +238,10 @@ class VariableOperator(VariableLinearOperator):
         return VariableData({v: op.diagonal() for v, op in self.operators.items()})
 
     def to_diagonal(self) -> "VariableOperator":
+        warn_deprecated(
+            "VariableOperator.to_diagonal",
+            "use from_diagonal(op.diagonal())",
+        )
         return type(self)({v: DiagonalMatrix(d) for v, d in self.diagonal().items()})
 
     def abs(self) -> "VariableOperator":
@@ -338,6 +355,10 @@ class VariableFullOperator(VariableLinearOperator):
 
     @classmethod
     def from_blocks(cls, Ms: VariableData) -> "VariableFullOperator":
+        warn_deprecated(
+            "VariableFullOperator.from_blocks",
+            "use VariableOperator.from_dense(blocks).to_full()",
+        )
         param_shapes = FlattenArrays(
             {v: np.shape(M)[: np.ndim(M) // 2] for v, M in Ms.items()}
         )
@@ -355,6 +376,10 @@ class VariableFullOperator(VariableLinearOperator):
         return self.param_shapes.unflatten(self.operator.diagonal())
 
     def to_diagonal(self):
+        warn_deprecated(
+            "VariableFullOperator.to_diagonal",
+            "use from_diagonal(op.diagonal())",
+        )
         diagonal = DiagonalMatrix(self.operator.diagonal())
         return type(self)(diagonal, self.param_shapes)
 
@@ -367,6 +392,10 @@ class VariableFullOperator(VariableLinearOperator):
 
     @classmethod
     def from_optresult(cls, opt_result) -> "VariableFullOperator":
+        warn_deprecated(
+            "VariableFullOperator.from_optresult",
+            "use from_dense with the covariance matrix",
+        )
         param_shapes = opt_result.param_shapes
 
         cov = opt_result.result.hess_inv
@@ -615,10 +644,6 @@ class RectVariableOperator(VariableLinearOperator):
     def to_block(self, cls=None) -> "VariableOperator":
         return self
 
-    @cached_property
-    def lparam_shapes(self):
-        return FlattenArrays({v: op.lshape for v, op in self.operators.items()})
-
     def to_full(self) -> "VariableFullOperator":
         M = self.param_shapes.flatten2d(
             {v: op.to_dense() for v, op in self.operators.items()}
@@ -626,12 +651,7 @@ class RectVariableOperator(VariableLinearOperator):
         return VariableFullOperator(MatrixOperator(M), self.param_shapes)
 
     def update(self, *args: Tuple[VariableData, VariableData]):
-        operators = self.operators.copy()
-        for (u, v) in args:
-            for k in operators.keys() & u.keys() & v.keys():
-                operators[k] = operators[k].update(u[k], v[k])
-
-        return type(self)(operators)
+        raise NotImplementedError()
 
     def diagonalupdate(self, d: VariableData):
         return type(self)(

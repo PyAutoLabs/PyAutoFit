@@ -341,13 +341,6 @@ MockComponents:
     width_modifier:
       type: Absolute
       value: 0.2
-MockDeferredClass:
-  one:
-    lower_limit: 0.0
-    type: Uniform
-    upper_limit: 1.0
-  two:
-    type: Deferred
 MockDistanceClass:
   one:
     limits:

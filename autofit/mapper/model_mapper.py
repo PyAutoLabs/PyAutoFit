@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from autofit.mapper.prior_model.collection import Collection
+from autofit.tools.deprecation import warn_deprecated
 
 path = Path(__file__).resolve().parent
 
@@ -76,6 +77,10 @@ class ModelMapper(Collection):
             have one prior model; if a prior is shared by two prior models then one of
             those prior models will be in this dictionary.
         """
+        warn_deprecated(
+            "prior_prior_model_dict",
+            "build it from prior_model_tuples",
+        )
         return {
             prior: prior_model[1]
             for prior_model in self.prior_model_tuples

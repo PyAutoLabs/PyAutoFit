@@ -635,6 +635,7 @@ class TestInstances:
         assert log_prior_list[0] == -0.125
         assert log_prior_list[1] == pytest.approx(-np.log(5.0), 1.0e-12)
 
+    @pytest.mark.filterwarnings("ignore:random_unit_vector:FutureWarning")
     def test_random_unit_vector_within_limits(self):
         mapper = af.ModelMapper()
         mapper.mock_class = af.Model(af.m.MockClassx2)
@@ -708,6 +709,7 @@ class TestInstances:
 
 
 class TestUtility:
+    @pytest.mark.filterwarnings("ignore:prior_prior_model_dict:FutureWarning")
     def test_prior_prior_model_dict(self):
         mapper = af.ModelMapper(mock_class=af.m.MockClassx2)
 

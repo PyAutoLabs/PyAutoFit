@@ -110,18 +110,6 @@ class LogGaussianPrior(Prior):
             sigma=upper_limit - lower_limit,
         )
 
-    def _new_for_base_message(self, message):
-        """
-        Create a new instance of this wrapper but change the parameters used
-        to instantiate the underlying message. This is useful for retaining
-        the same transform stack after recreating the underlying message during
-        projection.
-        """
-        return LogGaussianPrior(
-            *message.parameters,
-            id_=self.id,
-        )
-
     def value_for(self, unit, xp=np):
         """
         Return a physical value for a value between 0 and 1 with the transformation

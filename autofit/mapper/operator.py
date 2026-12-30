@@ -7,6 +7,8 @@ import numpy as np
 
 from autonerves import cached_property
 
+from autofit.tools.deprecation import warn_deprecated
+
 
 class LinearOperator(ABC):
     r"""Implements the functionality of a linear operator.
@@ -157,6 +159,10 @@ class LinearOperator(ABC):
         -------
         The bounds transformed according to this transformation.
         """
+        warn_deprecated(
+            "LinearOperator.transform_bounds",
+            "multiply the lower and the upper bounds by the operator",
+        )
         lower, upper = zip(*bounds)
         lower = self * lower
         upper = self * upper
@@ -311,6 +317,10 @@ class MatrixOperator(LinearOperator):
 
     @classmethod
     def from_operator(cls, operator: "MatrixOperator") -> "MatrixOperator":
+        warn_deprecated(
+            "MatrixOperator.from_operator",
+            "use from_dense(op.to_dense(), op.shape, op.ldim)",
+        )
         return cls.from_dense(operator.to_dense(), operator.shape, operator.ldim)
 
     @property
@@ -349,6 +359,10 @@ class MatrixOperator(LinearOperator):
         )
 
     def to_diagonal(self):
+        warn_deprecated(
+            "MatrixOperator.to_diagonal",
+            "use DiagonalMatrix(op.diagonal())",
+        )
         return DiagonalMatrix(self.diagonal())
 
     def __add__(self, other: "MatrixOperator") -> "MatrixOperator":
@@ -466,6 +480,10 @@ class QROperator(MatrixOperator):
     """This stores the matrix in the QR decomposition form"""
 
     def __init__(self, Q, R, shape=None, ldim=None):
+        warn_deprecated(
+            "QROperator",
+            "its ldiv gives wrong answers, so use MatrixOperator",
+        )
         self.Q = Q
         self.R = R
         self._shape = shape or self.Q.shape

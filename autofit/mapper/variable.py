@@ -9,6 +9,7 @@ import numpy as np
 from autonerves import cached_property
 
 from autofit.mapper.model_object import ModelObject
+from autofit.tools.deprecation import warn_deprecated
 
 if TYPE_CHECKING:
     from autofit.mapper.operator import LinearOperator
@@ -240,6 +241,10 @@ def broadcast_plates(
     -------
     The value reshaped to match the plates
     """
+    warn_deprecated(
+        "broadcast_plates",
+        "copy it into your own code if you need it",
+    )
     n_in = len(in_plates)
     n_out = len(out_plates)
     shift = np.ndim(value) - n_in

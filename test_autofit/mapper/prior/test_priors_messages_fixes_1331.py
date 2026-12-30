@@ -15,18 +15,13 @@ from autofit.messages.truncated_normal import TruncatedNormalMessage
 from autofit.messages.beta import inv_beta_suffstats
 
 
-# --- #01: LogGaussianPrior.with_limits / _new_for_base_message no longer crash ---
+# --- #01: LogGaussianPrior.with_limits no longer crashes ---
 
 def test__log_gaussian_with_limits_no_crash():
     # Previously raised TypeError: the ctor does not accept lower/upper_limit.
     prior = af.LogGaussianPrior.with_limits(0.5, 1.5)
     assert prior.mean == pytest.approx(1.0)   # (0.5 + 1.5) / 2
     assert prior.sigma == pytest.approx(1.0)  # 1.5 - 0.5
-    # _new_for_base_message (called during projection with the base NormalMessage)
-    # was also broken — the invalid kwargs plus a stale self.instance().id call.
-    remade = prior._new_for_base_message(prior.message.base_message)
-    assert isinstance(remade, af.LogGaussianPrior)
-    assert remade.id == prior.id
 
 
 # --- #02: UniformPrior.logpdf handles array input; scalar path bit-identical ---

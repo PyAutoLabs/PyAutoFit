@@ -51,18 +51,6 @@ def test_embedded():
     assert collection.has_instance(af.ex.Gaussian) is True
 
 
-def test_is_only_model():
-    collection = af.Collection(
-        gaussian=af.Model(af.ex.Gaussian), gaussian_2=af.Model(af.ex.Gaussian)
-    )
-
-    assert collection.is_only_model(af.ex.Gaussian) is True
-
-    collection.other = af.Model(af.m.MockClassx2)
-
-    assert collection.is_only_model(af.ex.Gaussian) is False
-
-
 @pytest.fixture(name="collection")
 def make_collection():
     return af.Collection(

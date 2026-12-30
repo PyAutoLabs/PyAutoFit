@@ -23,7 +23,6 @@ from autofit.mapper.mock.mock_model import MockClassx3TupleFloat
 from autofit.mapper.mock.mock_model import MockClassx4
 from autofit.mapper.mock.mock_model import MockComplexClass
 from autofit.mapper.mock.mock_model import MockComponents
-from autofit.mapper.mock.mock_model import MockDeferredClass
 from autofit.mapper.mock.mock_model import MockListClass
 from autofit.mapper.mock.mock_model import MockOverload
 from autofit.mapper.mock.mock_model import MockParent
