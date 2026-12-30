@@ -650,18 +650,42 @@ class AbstractDynesty(NonLinearSearch, ABC):
         return bool(total_iterations == iterations_after_run)
 
     @staticmethod
-    def give_paths(search_internal, fitness):
+    def _samplers_of(search_internal):
+        """
+        The sampler, and those which the dynamic one uses for the baseline and for a batch.
+        """
+        samplers = (
+            search_internal,
+            getattr(search_internal, "sampler", None),
+            getattr(search_internal, "batch_sampler", None),
+        )
+        return [sampler for sampler in samplers if sampler is not None]
+
+    def best_of_resume_state(self, model):
+        """
+        The best of the dead and live points of the sampler in ``savestate.save``.
+        """
+        best = None
+        for sampler in self._samplers_of(self.search_internal):
+            for parameters, log_likelihoods in (
+                (sampler.saved_run["v"], sampler.saved_run["logl"]),
+                (sampler.live_v, sampler.live_logl),
+            ):
+                if log_likelihoods is None or len(log_likelihoods) == 0:
+                    continue
+                i = int(np.argmax(log_likelihoods))
+                if best is None or log_likelihoods[i] > best[1]:
+                    best = np.array(parameters[i]), float(log_likelihoods[i])
+        return best
+
+    @classmethod
+    def give_paths(cls, search_internal, fitness):
         """
         Give the paths of this fit to the fitness of a sampler which was restored from a
         checkpoint. The checkpoint holds the paths of the fit which wrote it, which can be a
         fit with a database when this one has none, and which never have a database session.
         """
-        for sampler in (
-            search_internal,
-            # Those which the dynamic sampler uses for the baseline and for a batch.
-            getattr(search_internal, "sampler", None),
-            getattr(search_internal, "batch_sampler", None),
-        ):
+        for sampler in cls._samplers_of(search_internal):
             wrapper = getattr(
                 getattr(sampler, "loglikelihood", None), "loglikelihood", None
             )

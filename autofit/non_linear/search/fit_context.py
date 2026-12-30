@@ -23,14 +23,17 @@ Members filled by later phases:
 ``RawSamples`` and ``samples_from_raw`` are phase A3's samples adapter
 (``autofit/non_linear/samples/adapter.py``), re-exported here for ``run(ctx)`` searches.
 """
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 import numpy as np
 
+from autonerves import conf
+from autofit import exc
 from autofit.non_linear.checkpoint import resume_state_usable
 from autofit.non_linear.samples.adapter import RawSamples, samples_from_raw
 from autofit.non_linear.search.seed import seed_sequence
 from autofit.non_linear.status import status_notify
+from autofit.non_linear.test_mode import is_test_mode
 
 
 class UpdateSchedule:
@@ -93,11 +96,57 @@ class FitContext:
         self.checkpointer = search.checkpointer
         resume_state = search.resume_state
         self.resume = (
-            resume_state
-            if resume_state_usable(search.paths, resume_state)
-            else None
+            resume_state if resume_state_usable(search.paths, resume_state) else None
         )
+        if self.resume is not None:
+            self._check_likelihood_of_resume_state()
         self.schedule = UpdateSchedule(search)
+
+    def _check_likelihood_of_resume_state(self):
+        """
+        For a fit with a database, raise a ``SearchException`` if the best point of its resume
+        state has another likelihood now, e.g. because the data were changed. The resume state
+        is left as it is, so the fit can still be resumed with the earlier data.
+
+        A stopped fit may have written nothing to the database, or the database may be new, so
+        ``Fitness.check_log_likelihood`` has no earlier result to compare with. A fit without a
+        database has one in its output folder, and is not checked here. The points of a test
+        mode run can have made-up likelihoods.
+        """
+        if (
+            getattr(self.paths, "stores_search_internal", True)
+            or is_test_mode()
+            or not conf.instance["general"]["test"]["check_likelihood_function"]
+        ):
+            return
+
+        best = self._search.best_of_resume_state(model=self.model)
+        if best is None:
+            return
+
+        parameters, figure_of_merit = best
+        old, new = (
+            self.fitness.log_likelihood_from(
+                figure_of_merit=value, parameters=parameters
+            )
+            # A batched objective returns an array.
+            for value in (figure_of_merit, np.ravel(self.fitness(parameters))[0])
+        )
+        # The absolute tolerance is for a likelihood near 0, whose rounding error can be larger
+        # than the relative one.
+        if np.isclose(old, new, atol=1.0e-3, equal_nan=True):
+            return
+
+        raise exc.SearchException(
+            f"This fit cannot be resumed from its checkpoint, because its likelihood has "
+            f"changed: the best model of the checkpoint now has a log likelihood of {new}, "
+            f"instead of {old}. The data, the settings of the analysis or the version of the "
+            f"code may be different. The checkpoint was not changed.\n\n"
+            f"To resume the fit, use the data, settings and version it was started with. To "
+            f"start it from scratch, move or delete the folder "
+            f"{self.paths.search_internal_path}, or give the search another name or "
+            f"unique_tag."
+        )
 
     def objective(self, kind: str):
         """

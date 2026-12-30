@@ -3,6 +3,7 @@ import logging
 import numpy as np
 import os
 import time
+import uuid
 import warnings
 from types import SimpleNamespace
 
@@ -51,6 +52,23 @@ FALLBACK_WIDTHS = (1, 4, 16, 64)
 #: Marks "`Analysis.fallback_analysis` has not been asked yet" on a `Fitness`, as distinct from
 #: `None` ("asked, and the analysis has no fallback").
 _UNRESOLVED = "unresolved"
+
+
+#: How many fits of one search may fail with an error in a process, with none ever succeeding there,
+#: before the error is raised (see `Fitness._record_failed_fit`). It is high so that a search in which
+#: only a small part of the prior can be fitted is not stopped: if 1 fit in 100 succeeds, the first
+#: 1000 all fail with a probability of 4e-5.
+FAILED_FITS_BEFORE_RAISE = 1000
+
+#: The fits of every `Fitness` in this process, by its token: the number which failed with an error
+#: and whether one succeeded. It is not on the `Fitness`, which a pool may unpickle for every task.
+_fit_records = {}
+
+_failed_fit_warning_emitted = False
+
+
+def _fit_record_from(token):
+    return _fit_records.setdefault(token, SimpleNamespace(failed=0, succeeded=False))
 
 
 def _warn_deprecated_fitness_kwarg(name: str, instead: str):
@@ -227,6 +245,7 @@ class Fitness:
         batched: bool = False,
         compile: bool = True,
         compiled_objectives: Optional[CompiledObjectives] = None,
+        reject_invalid_models: bool = True,
     ):
         """
         Interfaces with any non-linear search to fit the model to the data and return a log likelihood via
@@ -300,6 +319,11 @@ class Fitness:
             Compiled objectives kept from earlier fits of the same analysis, given to the factor searches of
             an EP run (`autofit.non_linear.compile_cache`). Only an objective that returns the log likelihood
             is taken from it. `None` (default) compiles this `Fitness`'s own.
+        reject_invalid_models
+            Whether a JAX analysis returns the resample figure of merit for parameters that a class of the
+            model declares invalid with `__model_valid__` (`autofit.mapper.prior_model.constraint`). NumPy
+            always rejects them, because the class raises. `False` for the minimizers that follow the
+            gradient of the likelihood, which keep their points valid themselves.
         lh_batch_size
             The likelihood batch width: how many model evaluations the search sends the batched objective at
             once, which is what drives VRAM use. Nautilus sets it to `n_batch`; `Analysis.print_vram_use`
@@ -332,6 +356,9 @@ class Fitness:
 
         self._set_traced_assertions()
 
+        self.reject_invalid_models = reject_invalid_models
+        self._set_traced_validity()
+
         self.convert_to_chi_squared = convert_to_chi_squared
         self.store_history = store_history
 
@@ -339,6 +366,7 @@ class Fitness:
         self.log_likelihood_history_list = []
 
         self._prepared_for_fork = False
+        self._fit_token = uuid.uuid4().hex
 
         self._init_fallback_state()
 
@@ -560,6 +588,9 @@ class Fitness:
         rejected branch. Whether the penalty is applied at all is a static Python bool decided in
         `__init__`, so the branch resolves at trace time under `jax.jit` / `jax.vmap`.
 
+        A model class that rejects parameters by raising in its constructor cannot do so inside a trace either.
+        If it declares the rule as `__model_valid__`, it is applied in the same way as an assertion.
+
         The NaN/inf/magnitude guards below protect the **value only, never the gradient**.
 
         A model whose likelihood is NaN, inf, or larger in magnitude than `self.log_likelihood_ceiling` is mapped
@@ -616,20 +647,20 @@ class Fitness:
             # Evaluate log likelihood (must be side-effect free and exception-free)
             log_likelihood = self.analysis.log_likelihood_function(instance=instance)
 
-            if self._apply_assertions_traced:
-                assertions_satisfied = self.model.assertions_satisfied_from_vector(
-                    parameters,
-                    xp=self._xp,
-                    assertions=self._traced_assertions,
-                )
+            assertions_satisfied = Fitness._traced_rules_satisfied_from(
+                self, parameters
+            )
 
         else:
 
             try:
                 instance = self.model.instance_from_vector(vector=parameters, xp=self._xp)
                 log_likelihood = self.analysis.log_likelihood_function(instance=instance)
-            except exc.FitException:
+            except exc.FitException as e:
+                Fitness._record_failed_fit(self, error=e)
                 return self.resample_figure_of_merit
+
+            Fitness._record_successful_fit(self)
 
         # Penalize NaNs in the log-likelihood. Value-only: under jax.grad these `where`s still differentiate the
         # masked branch, so a non-finite derivative propagates as `0 * NaN = NaN`. See the contract in the
@@ -673,6 +704,83 @@ class Fitness:
             self, log_likelihood, parameters, assertions_satisfied
         )
 
+    def _record_successful_fit(self):
+        """
+        Record, on NumPy, that a fit of this search did not fail, after which none that fails is raised.
+        """
+        token = getattr(self, "_fit_token", None)
+        if token is not None:
+            _fit_record_from(token).succeeded = True
+
+    def _record_failed_fit(self, error):
+        """
+        Record, on NumPy, a fit which is resampled because of an error, which is the `__cause__` of the
+        `FitException` (a broken assertion or an invalid model has none and is not recorded).
+
+        The error may be of these parameters only, or of every fit, e.g. because of a wrong setting. The
+        search would never end in the second case, so:
+
+        - The first error in a process is logged as a warning.
+        - The original error is raised after `FAILED_FITS_BEFORE_RAISE` of them, if no fit of this search
+          has succeeded in this process.
+        """
+        global _failed_fit_warning_emitted
+
+        cause = error.__cause__
+        token = getattr(self, "_fit_token", None)
+
+        if cause is None or token is None:
+            return
+
+        if not _failed_fit_warning_emitted:
+            _failed_fit_warning_emitted = True
+            logger.warning(
+                f"A fit failed with {type(cause).__name__}: {cause}\n"
+                f"The search draws another sample instead. This is logged once per process. If no fit "
+                f"succeeds, the error is raised after {FAILED_FITS_BEFORE_RAISE} fits."
+            )
+
+        record = _fit_record_from(token)
+
+        if record.succeeded:
+            return
+
+        record.failed += 1
+
+        if record.failed >= FAILED_FITS_BEFORE_RAISE:
+            logger.error(
+                f"The first {record.failed} fits of this search all failed, so it is stopped with the "
+                f"error of the last one."
+            )
+            record.failed = 0
+            raise cause
+
+    def _traced_rules_satisfied_from(self, parameters):
+        """
+        Whether `parameters` meet the assertions of the model and are valid for its classes, as
+        a traced value, or `None` if neither is to be applied.
+        """
+        satisfied = None
+
+        if self._apply_assertions_traced:
+            satisfied = self.model.assertions_satisfied_from_vector(
+                parameters,
+                xp=self._xp,
+                assertions=self._traced_assertions,
+            )
+
+        if self._apply_validity_traced:
+            is_valid = self.model.is_valid_from_vector(
+                parameters, xp=self._xp, models=self._traced_validity_models
+            )
+            satisfied = (
+                is_valid
+                if satisfied is None
+                else self._xp.logical_and(satisfied, is_valid)
+            )
+
+        return satisfied
+
     def _figure_of_merit_from(
         self, log_likelihood, parameters, assertions_satisfied=None
     ):
@@ -687,8 +795,8 @@ class Fitness:
         parameters
             One vector of physical parameters.
         assertions_satisfied
-            Whether `parameters` meet the assertions of the model, as a traced value, or
-            `None` if that is not to be applied here.
+            Whether `parameters` meet the assertions of the model and are valid for its classes
+            (`_traced_rules_satisfied_from`), or `None` if that is not to be applied here.
         """
         if self.fom_is_log_likelihood:
             figure_of_merit = log_likelihood
@@ -1368,6 +1476,22 @@ class Fitness:
             bool(self._traced_assertions) and not _exception_override()
         )
 
+    def _set_traced_validity(self):
+        """
+        Find the components of the model whose class declares a validity test and decide, once,
+        whether `call` applies it, for the reasons given in `_set_traced_assertions`.
+
+        `general.test.exception_override` does not turn it off, because on NumPy it does not stop
+        a constructor from raising either.
+        """
+        self._traced_validity_models = (
+            self.model.models_with_validity()
+            if self.reject_invalid_models
+            and hasattr(self.model, "models_with_validity")
+            else []
+        )
+        self._apply_validity_traced = bool(self._traced_validity_models)
+
     @property
     def batch_size(self) -> Optional[int]:
         """
@@ -1397,6 +1521,8 @@ class Fitness:
         state["_fallback_fitness"] = None
         if not state.get("_is_fallback", False):
             state["_fallback_analysis_cache"] = _UNRESOLVED
+        # So that a search which is resumed in another process knows that a fit has succeeded.
+        state["_fit_succeeded"] = _fit_record_from(self._fit_token).succeeded
         return state
 
     def __setstate__(self, state):
@@ -1412,6 +1538,15 @@ class Fitness:
             or "_apply_assertions_traced" not in self.__dict__
         ):
             self._set_traced_assertions()
+        if "_apply_validity_traced" not in self.__dict__:
+            # It may be of a search that differentiates the likelihood, which cannot be told
+            # here, so it keeps the behaviour it was pickled with.
+            self.reject_invalid_models = False
+            self._set_traced_validity()
+        # `Fitness` objects pickled before the record of failed fits existed have no token.
+        self.__dict__.setdefault("_fit_token", uuid.uuid4().hex)
+        if self.__dict__.pop("_fit_succeeded", False):
+            _fit_record_from(self._fit_token).succeeded = True
         # `Fitness` objects pickled before the batch-size split carry one `batch_size`, which
         # meant both widths: it becomes both (`batch_size` is now a read-only alias).
         if "lh_batch_size" not in self.__dict__:
@@ -1552,6 +1687,9 @@ class Fitness:
             _apply_assertions_traced=(
                 self._apply_assertions_traced and self.fom_is_log_likelihood
             ),
+            _apply_validity_traced=(
+                self._apply_validity_traced and self.fom_is_log_likelihood
+            ),
         )
 
         def build(trace):
@@ -1563,6 +1701,7 @@ class Fitness:
                 _xp=self._xp,
                 _is_jax=True,
                 _traced_assertions=model.gathered_assertions(),
+                _traced_validity_models=model.models_with_validity(),
                 **settings,
             )
 
@@ -1590,25 +1729,21 @@ class Fitness:
         The objective of `kind` for a log posterior, from the compiled objective of `kind`
         for the log likelihood.
 
-        The priors, the factor of -2 and the assertions of this step are compiled into a
+        The priors, the factor of -2, the assertions and the validity tests of this step are compiled into a
         second function, by the same operations as in `call`
         (`compile_cache.reuses_log_posterior`).
 
         Parameters
         ----------
         log_likelihood
-            The compiled objective, which applies neither assertions nor priors.
+            The compiled objective, which applies neither assertions, validity tests nor priors.
         kind
             The kind of both objectives, `"scalar"` or `"batched"`.
         """
         import jax
 
         def finish(value, parameters):
-            assertions_satisfied = None
-            if self._apply_assertions_traced:
-                assertions_satisfied = self.model.assertions_satisfied_from_vector(
-                    parameters, xp=self._xp, assertions=self._traced_assertions
-                )
+            assertions_satisfied = self._traced_rules_satisfied_from(parameters)
             return self._figure_of_merit_from(value, parameters, assertions_satisfied)
 
         finish = jax.jit(jax.vmap(finish) if kind == BATCHED else finish)
@@ -1692,6 +1827,19 @@ class Fitness:
     def grad(self, *args, **kwargs):
         return self._grad(*args, **kwargs)
 
+    def _is_valid(self, parameters) -> bool:
+        """
+        Whether the classes of the model allow `parameters` (`__model_valid__`).
+        """
+        if not hasattr(self.model, "is_valid_from_vector"):
+            return True
+
+        try:
+            return bool(self.model.is_valid_from_vector(parameters, xp=self._xp))
+        except exc.FitException:
+            # On NumPy the constructor of such a class raises.
+            return False
+
     def check_log_likelihood(self, fitness):
         """
         Changes to the PyAutoGalaxy source code may inadvertantly change the numerics of how a log likelihood is
@@ -1771,11 +1919,31 @@ class Fitness:
         # always a log likelihood (`Sample.log_likelihood`), so the fresh value is converted back onto that scale
         # before comparison -- otherwise every resume of a log-posterior / chi-squared search fails this check on
         # an unchanged likelihood function.
+        figure_of_merit = fitness(parameters=parameters)
         log_likelihood_new = self.log_likelihood_from(
-            figure_of_merit=fitness(parameters=parameters), parameters=parameters
+            figure_of_merit=figure_of_merit, parameters=parameters
         )
 
         if not np.isclose(log_likelihood_old, log_likelihood_new):
+            if np.all(self._is_resampled(figure_of_merit)) and not self._is_valid(
+                parameters
+            ):
+                raise exc.SearchException(
+                    f"""
+                    Log likelihood sanity check failed.
+
+                    The best model of the existing results is not valid: a class in the model does
+                    not allow its parameters (e.g. elliptical components with a magnitude of 1 or
+                    more). This version rejects such models, which the version that wrote the
+                    results did not, so the fit cannot be resumed.
+
+                    Start the fit again, with a new `unique_tag` or a new output folder.
+
+                    Old Log Likelihood = {log_likelihood_old}
+                    New Log Likelihood = {log_likelihood_new} (the value of a rejected model)
+                    """
+                )
+
             raise exc.SearchException(
                 f"""
                 Log likelihood sanity check failed.

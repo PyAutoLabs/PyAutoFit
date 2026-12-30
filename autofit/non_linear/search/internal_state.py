@@ -63,7 +63,7 @@ class SearchInternalStateMixin:
         """
         Archive ``search_internal`` through the search's ``checkpointer`` and, once a
         fit has completed, discard its resume state (there is nothing left to
-        resume).
+        resume). With a database there is no archive, so the resume state is kept.
 
         ``_fit`` of the searches that archive mid-run (BlackJAX NUTS, SMC) also
         calls this after every chunk; their resume state is ``None``.
@@ -73,6 +73,7 @@ class SearchInternalStateMixin:
         resume_state = self.resume_state
         if (
             resume_state is not None
+            and getattr(self.paths, "stores_search_internal", True)
             and not resume_state.retain_after_completion
             and resume_state.filename != self.checkpointer.filename
         ):
@@ -91,6 +92,16 @@ class SearchInternalStateMixin:
             self.paths.remove_search_internal()
         elif search_internal is not None:
             self.output_search_internal(search_internal=search_internal)
+
+    def best_of_resume_state(self, model: AbstractPriorModel):
+        """
+        The parameters and the figure of merit of the best point in the file of
+        ``resume_state``, or ``None`` if it has none or the search does not read it.
+
+        A fit with a database compares it with the figure of merit of the data it is given
+        before it resumes (``FitContext``).
+        """
+        return None
 
     def load_search_internal(self):
         """

@@ -58,6 +58,29 @@ def is_message(message):
     return isinstance(message, MessageInterface)
 
 
+def _log_det_correlation(precision) -> float:
+    """
+    The log determinant of the correlation matrix of a Gaussian: what its correlations
+    add to twice the log of its integral. It is the same in the base coordinates
+    of transformed messages, as each of those is a function of one parameter.
+
+    Parameters
+    ----------
+    precision
+        The inverse of the covariance, over all variables. If it is not positive definite,
+        which only a quasi-Newton estimate can be, 0 is returned.
+    """
+    if precision.is_diagonal:
+        return 0.0
+    matrix = precision.to_full().operator.to_dense()
+    try:
+        chol = np.linalg.cholesky(matrix)
+    except np.linalg.LinAlgError:
+        return 0.0
+    variance = np.diag(np.linalg.inv(matrix))
+    return -float(2 * np.sum(np.log(np.diag(chol))) + np.sum(np.log(variance)))
+
+
 # Does this need to be a Factor?
 class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
     """For a factor with multiple variables, this class represents the
@@ -408,13 +431,28 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         return self.from_mode_covariance(res.mode, res.hess_inv, res.log_norm)
 
     def from_opt_state(self, state):
+        """
+        The Laplace projection at ``state``: the mode with the widths of the inverse
+        Hessian there, and as ``log_norm`` the Laplace integral of the tilted
+        distribution, whose value at the mode is ``state.value``.
+
+        The projection has no correlations, but the integral is that of the Gaussian with
+        the whole covariance. It is over the free variables: a deterministic variable
+        is a function of them.
+        """
         # Per-variable marginal blocks of the inverse Hessian: a full (e.g.
         # Cholesky-factorised) Hessian is inverted as one matrix so that its
         # off-diagonal coupling is accounted for; only the diagonal of each
         # block is consumed by `from_mode`.
-        return self.from_mode_covariance(
-            state.all_parameters, state.inv_hessian_blocks(), state.value
+        projection = self.from_mode_covariance(
+            state.all_parameters, state.inv_hessian_blocks()
         )
+        projection.log_norm = float(
+            state.value
+            - sum(np.sum(projection[v].logpdf(x)) for v, x in state.parameters.items())
+            + 0.5 * _log_det_correlation(state.hessian)
+        )
+        return projection
 
     def from_mode_covariance(
         self,
@@ -423,7 +461,10 @@ class MeanField(Collection, Dict[Variable, AbstractMessage], Factor):
         fun: Optional[float] = None,
     ):
         """
-        Projects the mode and covariance
+        Projects the mode and covariance.
+
+        With the log value at the mode ``fun``, ``log_norm`` is the integral of a density
+        without correlations and without deterministic variables (`from_opt_state`).
         """
         mode = ChainMap(mode, self.fixed_values)
         projection = MeanField(

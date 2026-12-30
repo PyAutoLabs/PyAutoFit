@@ -174,6 +174,21 @@ class FactorGraphModel(AbstractDeclarativeFactor):
             f"{listing}. Every analysis in the graph must return the same tag."
         )
 
+    def identifier_tag_for_model(self, model) -> Optional[str]:
+        """
+        The different ``identifier_tag_for_model`` of the analyses this graph wraps
+        (``Analysis.identifier_tag_for_model``), each for the model of its own factor, or
+        ``None`` when none sets one.
+        """
+        tags = set()
+        for factor in self._flat_factors():
+            if isinstance(factor, AnalysisFactor):
+                tags.add(factor.identifier_tag_for_model(factor.prior_model))
+            elif isinstance(factor, FactorGraphModel):
+                tags.add(factor.identifier_tag_for_model(model))
+
+        return ",".join(sorted(tags - {None})) or None
+
     def factors_disagreeing_on_backend(self) -> List[str]:
         """
         The names of the factors whose ``is_jax`` differs from the graph's.
@@ -242,6 +257,8 @@ class FactorGraphModel(AbstractDeclarativeFactor):
         -------
         This graph, its factors now holding their modified analyses.
         """
+        self.check_is_flat()
+
         for i, factor in self._indexed_analysis_factors():
             child_paths = paths.for_sub_analysis(
                 analysis_name=self._sub_analysis_name(i)

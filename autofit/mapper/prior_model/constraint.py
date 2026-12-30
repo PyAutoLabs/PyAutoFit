@@ -80,12 +80,37 @@ undefined at magnitude ``1``, but the conversion to an axis ratio saturates at
 ``0.999``, and the annulus between them is a dead-gradient region a search can
 sit in while still passing every validity check. Projecting onto the clamp keeps
 lanes out of it; projecting onto ``1 - epsilon`` would park them in it.
+
+Declaring a validity test
+-------------------------
+
+A class whose ``__init__`` raises a ``FitException`` for some parameters rejects
+them on NumPy only, because it cannot raise inside a JAX trace. ``__model_valid__``
+states the same rule as a boolean, so that a JAX fit rejects the same points:
+
+.. code-block:: python
+
+    class EllProfile:
+        def __model_valid__(self, xp=np):
+            e0, e1 = self.ell_comps
+            return e0 * e0 + e1 * e1 < 1.0
+
+It must be ``False`` exactly where ``__init__`` raises, also for NaN. That is why it
+is separate from ``__model_constraint__``, whose threshold is the one that suits an
+optimizer (``0.999`` above).
+
+:class:`~autofit.non_linear.fitness.Fitness` returns the resample figure of merit for
+a point where it is ``False``. The minimizers that follow the gradient (``BFGS``,
+``LBFGS`` and the multi-start searches) do not apply it, because a rejection has no
+gradient. They stay inside the balls that the class declares instead: declare the disk as
+a ball too, or those searches can finish at an invalid model.
 """
 
 import numpy as np
 
 MODEL_CONSTRAINT = "__model_constraint__"
 MODEL_BALL_CONSTRAINT = "__model_ball_constraints__"
+MODEL_VALIDITY = "__model_valid__"
 
 
 def declares_model_constraint(cls) -> bool:
@@ -96,6 +121,14 @@ def declares_model_constraint(cls) -> bool:
     have to inherit from PyAutoFit to describe their own parameter validity.
     """
     return callable(getattr(cls, MODEL_CONSTRAINT, None))
+
+
+def declares_model_validity(cls) -> bool:
+    """
+    Whether ``cls`` declares a validity test, duck-typed as in
+    :func:`declares_model_constraint`.
+    """
+    return callable(getattr(cls, MODEL_VALIDITY, None))
 
 
 def declares_ball_constraints(cls) -> bool:

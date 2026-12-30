@@ -171,7 +171,10 @@ class NSS(NonLinearSearch):
     # The resume state is NSS's own atomic ``nss_checkpoint.pkl`` (``run`` writes,
     # reads and deletes it); the archive is the default ``search_internal.dill``.
     resume_state = NativeFileCheckpointer(
-        _CHECKPOINT_FILENAME, loader=_load_checkpoint, probe=_read_checkpoint
+        _CHECKPOINT_FILENAME,
+        loader=_load_checkpoint,
+        probe=_read_checkpoint,
+        stored_if="stores_search_internal",
     )
 
     __identifier_fields__ = (

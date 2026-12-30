@@ -20,6 +20,7 @@ from autofit.non_linear.clipper import (
 from autofit.non_linear.initializer import AbstractInitializer
 from autofit.non_linear.samples.adapter import RawSamples
 from autofit.non_linear.search import capabilities as cap
+from autofit.non_linear.search.mle.bfgs.penalty import BallPenalty
 
 import numpy as np
 
@@ -57,6 +58,9 @@ class AbstractBFGS(NonLinearSearch):
     # ``FitException`` early return (numpy) and a failed traced assertion still return
     # ``-inf``. Normalising it is the A3 objective adapter's job, not A1's.
     invalid_value = float("inf")
+
+    # A JAX likelihood is minimized through its "value_and_grad" objective.
+    _differentiates_on_jax = True
 
     __identifier_fields__ = ("clipper",)
 
@@ -115,6 +119,12 @@ class AbstractBFGS(NonLinearSearch):
             Default ``ClipperNone``, under which no ``bounds=`` is passed at all
             and behaviour is unchanged. Only bound-supporting methods accept a
             real clipper; see ``_bounds_from``.
+
+            With or without a clipper, a model with a class that declares a ball
+            (``__model_ball_constraints__``, e.g. the ``ell_comps`` disk) is kept
+            inside it by a penalty (``BallPenalty``). This needs both parameters of
+            the pair to be free: if one is fixed there is no penalty, and the fit can
+            finish at a model which is not valid.
         """
 
         self.clipper = POINT.clipper_for(clipper)
@@ -172,11 +182,9 @@ class AbstractBFGS(NonLinearSearch):
         A :class:`~autofit.non_linear.clipper.ClipperPriorBoxJoint` on a model that
         actually declares a ball is rejected rather than degraded to its box. A
         ball is not expressible as a ``scipy.optimize.Bounds`` at all -- no
-        per-coordinate interval can exclude the corners of a square -- so silently
-        handing scipy the box alone would give the caller an
-        unconstrained-in-the-corners fit from a clipper they chose precisely to
-        constrain them, which is the same class of silent wrong answer the
-        ``_BOUND_SUPPORTING_METHODS`` check below exists to prevent.
+        per-coordinate interval can exclude the corners of a square. These searches
+        keep a fit inside a ball with a penalty instead, whatever the clipper
+        (``BallPenalty``), so the caller is told to ask for the box only.
 
         The refusal is keyed on the *model*, not on the clipper's type, because
         the joint clipper is a strict no-op on a model whose classes declare no
@@ -198,9 +206,9 @@ class AbstractBFGS(NonLinearSearch):
                 f"A {type(self.clipper).__name__} was passed to "
                 f"{type(self).__name__}, which enforces its bounds through "
                 "scipy, together with a model declaring a ball constraint. A "
-                "ball cannot be expressed as a `scipy.optimize.Bounds` -- only "
-                "the box could be passed on, silently dropping the ball this "
-                "clipper exists for. Use ClipperPriorBox here, or a search that "
+                "ball cannot be expressed as a `scipy.optimize.Bounds`. This "
+                "search keeps the fit inside the ball with a penalty, for any "
+                "clipper. Use ClipperPriorBox here for the box, or a search that "
                 "projects its own steps (e.g. af.MultiStartAdam)."
             )
 
@@ -288,6 +296,10 @@ class AbstractBFGS(NonLinearSearch):
         gives scipy the exact gradient of the ``"value_and_grad"`` objective; a numpy
         analysis lets scipy take finite differences of the scalar objective.
 
+        If a class of the model declares a ball, scipy minimizes the objective with the
+        penalty of ``BallPenalty``. There is then one chunk, and the updates are done between
+        its iterations. The result is always a point in the ball.
+
         Parameters
         ----------
         ctx
@@ -311,11 +323,36 @@ class AbstractBFGS(NonLinearSearch):
         except FileNotFoundError:
             search_internal = None
 
+        pairs = model.ball_constraint_index_pairs()
+        minimize = (
+            BallPenalty(pairs, search_internal=search_internal).minimize
+            if pairs
+            else optimize.minimize
+        )
+
+        def archive(search_internal, total_iterations):
+            search_internal.total_iterations = total_iterations
+
+            search_internal.log_posterior_list = -0.5 * fitness(
+                parameters=search_internal.x
+            )
+
+            if self.should_plot_start_point:
+
+                search_internal.parameters_history_list = fitness.parameters_history_list
+                search_internal.log_likelihood_history_list = fitness.log_likelihood_history_list
+
+            ctx.paths.save_search_internal(
+                obj=search_internal,
+            )
+
         if search_internal is not None:
             # An archive that is read but cannot be resumed from raises: starting fresh
             # would overwrite it.
             with leaving_alone(self.checkpointer.path(ctx.paths)):
                 x0 = search_internal["x"]
+                # With a penalty the best point is not always where the search was.
+                x0 = search_internal.get("x_next", x0)
                 # Older checkpoints only recorded the last scipy chunk's nit.
                 # Preserve those checkpoints while recording the cumulative budget
                 # explicitly for all new runs; nit retains its scipy meaning.
@@ -355,6 +392,20 @@ class AbstractBFGS(NonLinearSearch):
 
             if iterations > 0:
                 options = dict(self.options)
+                updates = {}
+
+                if pairs:
+                    done_before = total_iterations
+
+                    def update(search_internal):
+                        done = done_before + search_internal.nit
+                        archive(search_internal, total_iterations=done)
+                        ctx.update(search_internal)
+                        return ctx.schedule.next_budget(done, self.maxiter)
+
+                    updates = {"update": update, "update_at": iterations}
+                    iterations = self.maxiter - total_iterations
+
                 options["maxiter"] = iterations
 
                 # ``bounds`` is ``None`` under the default ``ClipperNone``, and
@@ -374,7 +425,7 @@ class AbstractBFGS(NonLinearSearch):
                     # call per step: no finite differences (which cost n_params + 1
                     # likelihood calls per gradient). The host-side wrapper books every
                     # call as `call_wrap` does, so history and quick updates still fire.
-                    search_internal = optimize.minimize(
+                    search_internal = minimize(
                         fun=fitness.call_wrap_value_and_grad,
                         jac=True,
                         x0=x0,
@@ -382,33 +433,22 @@ class AbstractBFGS(NonLinearSearch):
                         options=options,
                         tol=self.tol,
                         bounds=bounds,
+                        **updates,
                     )
                 else:
 
-                    search_internal = optimize.minimize(
+                    search_internal = minimize(
                         fun=fitness.__call__,
                         x0=x0,
                         method=self.method,
                         options=options,
                         tol=self.tol,
                         bounds=bounds,
+                        **updates,
                     )
 
                 total_iterations += search_internal.nit
-                search_internal.total_iterations = total_iterations
-
-                search_internal.log_posterior_list = -0.5 * fitness(
-                    parameters=search_internal.x
-                )
-
-                if self.should_plot_start_point:
-
-                    search_internal.parameters_history_list = fitness.parameters_history_list
-                    search_internal.log_likelihood_history_list = fitness.log_likelihood_history_list
-
-                ctx.paths.save_search_internal(
-                    obj=search_internal,
-                )
+                archive(search_internal, total_iterations=total_iterations)
 
                 x0 = search_internal.x
 

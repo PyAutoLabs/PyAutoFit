@@ -409,3 +409,47 @@ def test_ctx_update_saves_nothing_for_a_search_without_a_resume_state(
 
     # The archive is written once, at completion, not by the mid-run update.
     assert len(saved) <= 1
+
+
+@pytest.mark.parametrize(
+    "old, new, is_changed",
+    [
+        # Rounding of a likelihood near 0, and of a large one.
+        (-0.0074561, -0.0074571, False),
+        (1.0e5, 1.0e5 + 0.5, False),
+        (-0.0074561, -0.0174561, True),
+        (1.0e3, 1.0e3 + 0.05, True),
+    ],
+)
+def test_changed_likelihood_of_a_database_fit_allows_for_rounding(
+    old, new, is_changed, monkeypatch
+):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("PYAUTO_TEST_MODE", raising=False)
+    monkeypatch.setitem(
+        af.conf.instance["general"]["test"], "check_likelihood_function", True
+    )
+
+    class Fitness:
+        def __call__(self, parameters):
+            return new
+
+        def log_likelihood_from(self, figure_of_merit, parameters):
+            return figure_of_merit
+
+    context = object.__new__(FitContext)
+    context.paths = SimpleNamespace(
+        stores_search_internal=False, search_internal_path="search_internal"
+    )
+    context.model = None
+    context.fitness = Fitness()
+    context._search = SimpleNamespace(
+        best_of_resume_state=lambda model: (np.array([1.0]), old)
+    )
+
+    if is_changed:
+        with pytest.raises(af.exc.SearchException, match="likelihood has changed"):
+            context._check_likelihood_of_resume_state()
+    else:
+        context._check_likelihood_of_resume_state()

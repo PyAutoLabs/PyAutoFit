@@ -19,6 +19,7 @@ from autofit.mapper.identifier import (
     CUSTOM_IDENTIFIER_FILE,
     Identifier,
     IdentifierField,
+    settings_for_model,
 )
 from autofit.non_linear.paths.cache_files import (
     CacheFiles,
@@ -128,8 +129,9 @@ class AbstractPaths(ABC):
     stores_search_internal = True
     """
     Whether the search's internal state (``autofit.non_linear.checkpoint``) is
-    stored on disk under ``search_internal/``. ``NullPaths`` (no output) and
-    ``DatabasePaths`` (results live in the database) store none.
+    stored on disk under ``search_internal/`` by autofit. ``NullPaths`` (no output) and
+    ``DatabasePaths`` (results live in the database) store none. The checkpoint files
+    of the backends are not part of this (``supports_checkpointing``).
     """
 
     has_timer = True
@@ -141,7 +143,8 @@ class AbstractPaths(ABC):
     supports_checkpointing = True
     """
     Whether a backend may write and resume from its own checkpoint file under these
-    paths (Dynesty, Nautilus). ``NullPaths`` (no output) does not.
+    paths (Dynesty, Nautilus, Emcee). ``NullPaths`` (no output) does not.
+    ``DatabasePaths`` does: the file is in the output folder.
     """
 
     def __init__(
@@ -426,6 +429,14 @@ class AbstractPaths(ABC):
         return self._non_linear_name
 
     @property
+    def search_for_model(self):
+        """
+        The search with the settings it fits this model with, which the identifier and
+        ``search.json`` describe (``settings_for_model``).
+        """
+        return settings_for_model(self.search, self.model)
+
+    @property
     def _identifier(self):
         if self.__custom_identifier is not None:
             return self.__custom_identifier
@@ -435,7 +446,7 @@ class AbstractPaths(ABC):
                     "Generating identifier without both model and search having been set."
                 )
 
-            identifier_list = [self.search, self.model]
+            identifier_list = [self.search_for_model, self.model]
 
             if self.unique_tag is not None:
                 identifier_list.append(self.unique_tag)

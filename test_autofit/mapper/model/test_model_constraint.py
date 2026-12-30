@@ -1,3 +1,4 @@
+import copy
 from typing import Tuple
 
 import numpy as np
@@ -319,3 +320,19 @@ class TestBallConstraintIndexPairs:
         assert (
             model.ball_constraint_index_pairs() is model.ball_constraint_index_pairs()
         )
+
+    def test_the_cache_is_not_used_after_a_prior_is_replaced(self):
+        """The indices change with the order of the priors, also in a copy, which
+        takes the cache with it."""
+        model = af.Collection(a=unconstrained_model(), b=elliptical_model())
+        before = model.ball_constraint_index_pairs()
+
+        fixed = copy.deepcopy(model)
+        fixed.a.centre = 0.5
+
+        ((index_0, index_1, _),) = fixed.ball_constraint_index_pairs()
+        names = [tuple_.name for tuple_ in fixed.prior_tuples_ordered_by_id]
+        assert names[index_0] == "ell_comps_0"
+        assert names[index_1] == "ell_comps_1"
+        assert (index_0, index_1) != before[0][:2]
+        assert model.ball_constraint_index_pairs() == before

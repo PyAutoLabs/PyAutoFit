@@ -148,6 +148,15 @@ class AnalysisFactor(AbstractModelFactor):
 
         return identifier_tag_of(self.analysis)
 
+    def identifier_tag_for_model(self, model: AbstractPriorModel):
+        """
+        The wrapped analysis's ``identifier_tag_for_model``
+        (``Analysis.identifier_tag_for_model``).
+        """
+        from autofit.non_linear.analysis.analysis import identifier_tag_for_model_of
+
+        return identifier_tag_for_model_of(self.analysis, model)
+
     @property
     def setup_is_default(self) -> bool:
         """

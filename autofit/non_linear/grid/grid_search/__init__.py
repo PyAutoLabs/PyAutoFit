@@ -7,7 +7,7 @@ from typing import List, Tuple, Union, Type, Optional, Dict
 from autonerves.dictable import to_dict
 from autofit import exc
 from autofit.mapper import prior as p
-from autofit.mapper.identifier import Identifier
+from autofit.mapper.identifier import Identifier, settings_for_model
 from autofit.non_linear.analysis.analysis import identifier_tag_of
 from autofit.non_linear.parallel import Process, effective_number_of_cores
 from autofit.non_linear.paths.database import DatabasePaths
@@ -73,6 +73,18 @@ class GridSearch:
         self._result_output_interval = result_output_interval
 
     __exclude_identifier_fields__ = ("number_of_cores",)
+
+    def for_model(self, model) -> "GridSearch":
+        """
+        This grid search with the settings its search fits ``model`` with
+        (``settings_for_model``).
+        """
+        search = settings_for_model(self.search, model)
+        if search is self.search:
+            return self
+        grid_search = copy.copy(self)
+        grid_search.search = search
+        return grid_search
 
     def __getstate__(self):
         """
@@ -198,7 +210,7 @@ class GridSearch:
         # paths inherit it (``create_child``) and its fit checks it. The grid's own
         # output is checked here, before any job or metadata is created, so a grid
         # sharing a folder with a grid of another tag is refused untouched.
-        self.paths.analysis_tag = identifier_tag_of(analysis)
+        self.paths.analysis_tag = identifier_tag_of(analysis, model=model)
         self.paths.check_name()
         self._check_cell_names(model=model, grid_priors=grid_priors)
         self.paths.check_analysis_tag()

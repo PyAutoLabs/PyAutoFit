@@ -1153,6 +1153,7 @@ class AbstractPriorModel(AbstractModel):
             tuples = [(("",), self)] + tuples
         return tuples
 
+    @frozen_cache
     def ball_constraint_index_pairs(self):
         """
         The ``(index_0, index_1, radius)`` triples describing every pair of this
@@ -1170,7 +1171,9 @@ class AbstractPriorModel(AbstractModel):
         composed, never on the parameter values, so it is resolved once and
         cached (following :attr:`parameterization`'s convention of an
         underscore-prefixed ``__dict__`` key, which the pytree-flattening and
-        ``ModelInstance`` construction paths both skip). A search resolves it
+        ``ModelInstance`` construction paths both skip). The cache is only used
+        while every path of the model has the prior it had, because an index
+        changes when a prior is replaced or fixed. A search resolves it
         outside its step loop and traces only the arithmetic.
 
         A declared ball is **skipped**, rather than raising, in two cases, both
@@ -1190,9 +1193,11 @@ class AbstractPriorModel(AbstractModel):
         de-duplicated (two components sharing the same linked priors describe one
         ball, not two). Empty when nothing in the model declares one.
         """
+        layout = tuple((path, prior.id) for path, prior in self.path_priors_tuples)
+
         cached = self.__dict__.get("_ball_constraint_index_pairs_cache")
-        if cached is not None:
-            return cached
+        if cached and cached[0] == layout:
+            return cached[1]
 
         from autofit.mapper.prior.tuple_prior import TuplePrior
         from autofit.mapper.prior_model.constraint import ball_constraints_for
@@ -1262,7 +1267,7 @@ class AbstractPriorModel(AbstractModel):
                     pairs.append((indices[0], indices[1], radius))
 
         pairs = tuple(sorted(set(pairs)))
-        self.__dict__["_ball_constraint_index_pairs_cache"] = pairs
+        self.__dict__["_ball_constraint_index_pairs_cache"] = (layout, pairs)
         return pairs
 
     def model_constraint_from_vector(self, vector, xp=np):
@@ -1318,6 +1323,60 @@ class AbstractPriorModel(AbstractModel):
             )
             violation = xp.maximum(violation, violation_for_instance(instance, xp=xp))
         return violation
+
+    def models_with_validity(self) -> list:
+        """
+        Every component in this model, including itself, whose class declares a validity
+        test (``__model_valid__``, see :mod:`autofit.mapper.prior_model.constraint`). A
+        component that is in the model several times is listed once.
+        """
+        from autofit.mapper.prior_model.prior_model import Model
+
+        models = [
+            model
+            for _, model in self.attribute_tuples_with_type(
+                Model, ignore_children=False
+            )
+        ]
+        if isinstance(self, Model):
+            models.insert(0, self)
+
+        return list(
+            {id(model): model for model in models if model.has_model_validity}.values()
+        )
+
+    def is_valid_from_vector(self, vector, xp=np, models=None):
+        """
+        Whether every component accepts the values that a vector of physical parameters
+        gives it, returned as a value so that it can be traced by JAX.
+
+        On NumPy the ``__init__`` of a component raises instead, before this can return.
+
+        Parameters
+        ----------
+        vector
+            A vector of physical parameters, as passed to :meth:`instance_from_vector`.
+        xp
+            The array module, ``numpy`` or ``jax.numpy``.
+        models
+            The components to test, by default those of :meth:`models_with_validity`. A
+            caller that evaluates many vectors finds them once and passes them in.
+        """
+        if models is None:
+            models = self.models_with_validity()
+
+        arguments = {
+            prior_tuple.prior: value
+            for prior_tuple, value in zip(self.prior_tuples_ordered_by_id, vector)
+        }
+
+        is_valid = xp.asarray(True)
+        for model in models:
+            instance = model.instance_for_arguments(
+                arguments, ignore_assertions=True, xp=xp
+            )
+            is_valid = xp.logical_and(is_valid, instance.__model_valid__(xp=xp))
+        return is_valid
 
     def has(self, cls: Union[Type, Tuple[Type, ...]]) -> bool:
         """

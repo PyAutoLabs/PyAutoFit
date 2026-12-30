@@ -287,6 +287,35 @@ def test__database__fitting_the_first_model_again(session, output_directory):
     assert session.query(af.db.Fit).count() == 2
 
 
+@pytest.mark.parametrize("in_database", [False, True])
+@pytest.mark.parametrize("grid_model", [1.0, 2.0])
+def test__single_fit_after_a_grid_search(
+    session, output_directory, in_database, grid_model
+):
+    """
+    A grid search uses the paths of the search it is given. A later fit of the search on
+    its own has the identifier it would have without the grid search.
+    """
+    search = af.Drawer(
+        name="after_grid", total_draws=5, session=session if in_database else None
+    )
+    first = search.fit(model=_model(1.0), analysis=Analysis())
+    identifier = search.paths.identifier
+
+    grid_search = af.SearchGridSearch(search=search, number_of_steps=2)
+    model = _model(grid_model)
+    grid_search.fit(model=model, analysis=Analysis(), grid_priors=[model.centre])
+
+    # The grid search still has its own output, until its search is used again.
+    assert grid_search.paths.identifier != identifier
+    assert grid_search.paths.is_complete
+
+    again = search.fit(model=_model(1.0), analysis=Analysis())
+    assert search.paths.identifier == identifier
+    assert again.instance.centre == first.instance.centre
+    _assert_samples_and_model_agree(again.samples, 1.0)
+
+
 def test__database__reading_a_cell_of_an_earlier_grid_search(session, output_directory):
     """The row of the cell stays in the grid search it is of."""
     results = []

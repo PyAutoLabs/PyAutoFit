@@ -1,4 +1,5 @@
 import importlib.util
+import logging
 
 import numpy as np
 import pytest
@@ -105,3 +106,28 @@ def test__log_posteriors_are_aligned_with_the_thinned_chain(monkeypatch):
     assert samples.max_log_likelihood_sample.log_likelihood == pytest.approx(
         analysis.log_likelihood_function(instance=instance), rel=1.0e-8
     )
+
+
+@requires_zeus
+def test__fit_keeps_the_root_logger(monkeypatch):
+    """``zeus.EnsembleSampler`` replaces the handlers and level of the root logger."""
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "1")
+
+    root = logging.getLogger()
+    level = root.level
+    handler = logging.NullHandler()
+    root.addHandler(handler)
+    root.setLevel(logging.ERROR)
+    try:
+        handlers = root.handlers[:]
+        af.Zeus(name="zeus_root_logger", number_of_cores=1).fit(
+            model=af.Model(af.ex.Gaussian),
+            analysis=af.ex.Analysis(
+                data=np.full(100, 5.0), noise_map=np.full(100, 1.0)
+            ),
+        )
+        assert root.handlers == handlers
+        assert root.level == logging.ERROR
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)

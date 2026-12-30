@@ -113,6 +113,15 @@ class ModelAnalysis(Analysis):
 
         return identifier_tag_of(self.analysis)
 
+    def identifier_tag_for_model(self, model: AbstractPriorModel) -> Optional[str]:
+        """
+        The ``Analysis.identifier_tag_for_model`` of the wrapped analysis for this wrapper's
+        own ``self.model``, which its likelihood is evaluated on.
+        """
+        from .analysis import identifier_tag_for_model_of
+
+        return identifier_tag_for_model_of(self.analysis, self.model)
+
     def adopt_backend(self, use_jax: bool):
         """
         Forward ``adopt_backend`` to the wrapped analysis, then refresh this wrapper's
