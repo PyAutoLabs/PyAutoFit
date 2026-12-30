@@ -4,6 +4,7 @@ folder, as a fit without a database does.
 """
 
 import importlib.util
+import shutil
 
 import numpy as np
 import pytest
@@ -127,11 +128,13 @@ def test_a_stopped_fit_resumes(session, fit, search_cls, settings, stops_after):
 
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
 @pytest.mark.parametrize("is_stopped", [True, False])
-def test_a_checkpoint_of_other_data_is_not_used(
+def test_a_checkpoint_of_other_data_is_refused(
     session, fit, search_cls, settings, stops_after, is_stopped
 ):
     """
     The database has no result of the first fit: it was killed, or this database is new.
+
+    The checkpoint is not changed, so the fit can be resumed with its own data.
     """
     other = sa.create_engine("sqlite://")
     db.Base.metadata.create_all(other)
@@ -143,13 +146,30 @@ def test_a_checkpoint_of_other_data_is_not_used(
     session.rollback()
 
     with sa.orm.Session(bind=session.get_bind() if is_stopped else other) as second:
-        _, result, _ = fit(search_cls, settings, second, centre=30.0)
-    other.dispose()
+        with pytest.raises(af.exc.SearchException) as error:
+            fit(search_cls, settings, second, centre=30.0)
+        second.rollback()
+
+        path = _checkpoint_of(first)
+        assert str(path.parent) in str(error.value)
+        assert path.read_bytes() == content
+        assert not _moved_aside(first)
+
+        _, resumed, calls = fit(search_cls, settings, second)
+        assert np.isfinite(resumed.log_likelihood)
+        assert calls < stops_after
+
+
+def test_other_data_are_fitted_from_scratch_without_the_checkpoint(session, fit):
+    search_cls, settings = DYNESTY_STATIC
+    first, _, _ = fit(search_cls, settings, session, stops_after=2500)
+    session.rollback()
+    shutil.rmtree(_checkpoint_of(first).parent)
+
+    _, result, _ = fit(search_cls, settings, session, centre=30.0)
 
     expected = Analysis(centre=30.0).log_likelihood_function(result.instance)
     assert result.log_likelihood == pytest.approx(expected)
-    (moved,) = _moved_aside(first)
-    assert moved.read_bytes() == content
 
 
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)

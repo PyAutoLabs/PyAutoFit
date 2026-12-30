@@ -96,18 +96,17 @@ class FitContext:
         self.checkpointer = search.checkpointer
         resume_state = search.resume_state
         self.resume = (
-            resume_state
-            if resume_state_usable(
-                search.paths, resume_state, check=self._changed_likelihood
-            )
-            else None
+            resume_state if resume_state_usable(search.paths, resume_state) else None
         )
+        if self.resume is not None:
+            self._check_likelihood_of_resume_state()
         self.schedule = UpdateSchedule(search)
 
-    def _changed_likelihood(self) -> Optional[Exception]:
+    def _check_likelihood_of_resume_state(self):
         """
-        For a fit with a database, an error if the best point of its resume state has another
-        likelihood now, e.g. because the data were changed.
+        For a fit with a database, raise a ``SearchException`` if the best point of its resume
+        state has another likelihood now, e.g. because the data were changed. The resume state
+        is left as it is, so the fit can still be resumed with the earlier data.
 
         A stopped fit may have written nothing to the database, or the database may be new, so
         ``Fitness.check_log_likelihood`` has no earlier result to compare with. A fit without a
@@ -119,11 +118,11 @@ class FitContext:
             or is_test_mode()
             or not conf.instance["general"]["test"]["check_likelihood_function"]
         ):
-            return None
+            return
 
         best = self._search.best_of_resume_state(model=self.model)
         if best is None:
-            return None
+            return
 
         parameters, figure_of_merit = best
         old, new = (
@@ -134,13 +133,19 @@ class FitContext:
             for value in (figure_of_merit, np.ravel(self.fitness(parameters))[0])
         )
         # The absolute tolerance is for a likelihood near 0, whose rounding error can be larger
-        # than the relative one. A false alarm would throw the progress of the fit away.
+        # than the relative one.
         if np.isclose(old, new, atol=1.0e-3, equal_nan=True):
-            return None
+            return
 
-        return exc.SearchException(
-            f"its best model has a log likelihood of {new} with the data and likelihood "
-            f"function of this fit, instead of {old}"
+        raise exc.SearchException(
+            f"This fit cannot be resumed from its checkpoint, because its likelihood has "
+            f"changed: the best model of the checkpoint now has a log likelihood of {new}, "
+            f"instead of {old}. The data, the settings of the analysis or the version of the "
+            f"code may be different. The checkpoint was not changed.\n\n"
+            f"To resume the fit, use the data, settings and version it was started with. To "
+            f"start it from scratch, move or delete the folder "
+            f"{self.paths.search_internal_path}, or give the search another name or "
+            f"unique_tag."
         )
 
     def objective(self, kind: str):

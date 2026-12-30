@@ -326,7 +326,6 @@ def quarantine_search_internal(
 def resume_state_usable(
     paths,
     resume_state: "Checkpointer",
-    check: Optional[Callable[[], Optional[Exception]]] = None,
 ) -> bool:
     """
     Whether the search can resume from ``resume_state``: the file exists and passes
@@ -339,9 +338,6 @@ def resume_state_usable(
     ``PROBE_INTERVAL`` seconds apart, without having changed since the first time: that
     tells damage from a file which is being written, and this file from the new one of a
     job that has already moved the damaged one aside.
-
-    ``check`` is called when the file passes the probe, and returns an error if it is not to
-    be resumed from for another reason, e.g. because it is of other data.
     """
     if resume_state is None:
         return False
@@ -353,8 +349,6 @@ def resume_state_usable(
             return False
 
         error = resume_state.probe(paths)
-        if error is None and check is not None and resume_state.exists(paths):
-            error = check()
         if error is None:
             return resume_state.exists(paths)
 

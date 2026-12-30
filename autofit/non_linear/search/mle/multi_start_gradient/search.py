@@ -8,6 +8,7 @@ from typing import Optional, Sequence, TYPE_CHECKING
 import numpy as np
 
 
+from autofit import exc
 from autofit.mapper.prior_model.abstract import AbstractPriorModel
 from autofit.non_linear.search.abstract_search import ITERATIONS_NEVER
 from autofit.non_linear.search.abstract_search import NonLinearSearch
@@ -228,9 +229,9 @@ class AbstractMultiStartGradient(NonLinearSearch):
             pair a ``log`` / ``logit`` kind or two unequal scales touch is not a
             disk at all and raises. That check runs once against the model at
             the start of ``run`` — not at construction, where there is no model
-            to ask — and always before the first likelihood evaluation. If the
-            clipper is only the default, the fit runs without it and a warning is
-            logged instead.
+            to ask — and always before the first likelihood evaluation. It
+            also raises for the default clipper: use ``ClipperNone()`` to fit
+            without it.
         scaler
             A per-parameter step scale derived from the priors, applied as a
             change of variables so the rule steps in ``phi = theta / scale`` while
@@ -532,7 +533,8 @@ class AbstractMultiStartGradient(NonLinearSearch):
         with a class that declares a ball.
 
         The default is not used if the ``scaler`` or ``bijector`` changes a ball into another
-        shape, which cannot be projected onto (``_step_functions`` then logs a warning).
+        shape, which cannot be projected onto. Such a fit is not run (``_step_functions``
+        raises), but one which an earlier version finished can still be loaded.
         """
         if not self._clipper_is_default or not model.ball_constraint_index_pairs():
             return self.clipper
@@ -1239,10 +1241,17 @@ class AbstractMultiStartGradient(NonLinearSearch):
             and not has_clipper
             and model.ball_constraint_index_pairs()
         ):
-            self.logger.warning(
-                "The starts of this fit can go to a model which is not valid. They are "
-                "normally moved back, but not with this scaler or bijector, which gives "
-                "the two parameters of a pair a different scale."
+            raise exc.SearchException(
+                f"{type(self).__name__} cannot keep the models of this fit valid. A class in "
+                "the model limits the magnitude of a pair of parameters (e.g. elliptical "
+                "components, whose magnitude must be below 1). A start which goes past the "
+                "limit is normally moved back to it, but this is not possible with the "
+                "scaler or bijector of this search, which gives the two parameters of the "
+                "pair a different scale.\n\n"
+                "Use a scaler or bijector which gives both the same linear scale (with "
+                "ScalerPriorWidth, give them priors of the same width), or no scaler. To run "
+                "the fit without the limit, use clipper=af.ClipperNone(): its result can "
+                "then be a model which is not valid."
             )
 
         # Per-parameter step scaling (see ``autofit.non_linear.scaler``). The

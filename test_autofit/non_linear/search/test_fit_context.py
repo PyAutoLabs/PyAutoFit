@@ -439,11 +439,17 @@ def test_changed_likelihood_of_a_database_fit_allows_for_rounding(
             return figure_of_merit
 
     context = object.__new__(FitContext)
-    context.paths = SimpleNamespace(stores_search_internal=False)
+    context.paths = SimpleNamespace(
+        stores_search_internal=False, search_internal_path="search_internal"
+    )
     context.model = None
     context.fitness = Fitness()
     context._search = SimpleNamespace(
         best_of_resume_state=lambda model: (np.array([1.0]), old)
     )
 
-    assert (context._changed_likelihood() is not None) == is_changed
+    if is_changed:
+        with pytest.raises(af.exc.SearchException, match="likelihood has changed"):
+            context._check_likelihood_of_resume_state()
+    else:
+        context._check_likelihood_of_resume_state()

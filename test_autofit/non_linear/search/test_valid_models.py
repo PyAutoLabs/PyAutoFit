@@ -181,9 +181,9 @@ class TestMultiStart:
             grid(none), plain
         )
 
-    def test__ball_which_the_scaler_changes_into_an_ellipse(self, caplog):
+    def test__ball_which_the_scaler_changes_into_an_ellipse(self):
         """
-        It cannot be projected onto, so the default is not used, the fit is as before and a warning says so.
+        It cannot be projected onto, so the fit is refused unless it has no clipper.
         """
         pytest.importorskip("optax")
 
@@ -198,9 +198,15 @@ class TestMultiStart:
             af.MultiStartAdam(clipper=af.ClipperNone()), model
         )
 
-        with caplog.at_level("WARNING"):
+        with pytest.raises(af.exc.SearchException, match="ClipperNone"):
             search.fit(model=model, analysis=Analysis(use_jax=True))
-        assert "not valid" in caplog.text
+
+        af.MultiStartAdam(
+            n_starts=2,
+            n_steps=1,
+            scaler=af.ScalerPriorWidth(),
+            clipper=af.ClipperNone(),
+        ).fit(model=model, analysis=Analysis(use_jax=True))
 
         # With one scale for both it is a ball still.
         assert isinstance(
