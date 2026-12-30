@@ -482,7 +482,7 @@ class QROperator(MatrixOperator):
     def __init__(self, Q, R, shape=None, ldim=None):
         warn_deprecated(
             "QROperator",
-            "use MatrixOperator, as its ldiv gives wrong answers",
+            "its ldiv gives wrong answers, so use MatrixOperator",
         )
         self.Q = Q
         self.R = R
