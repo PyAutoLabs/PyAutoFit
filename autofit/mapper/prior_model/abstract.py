@@ -45,6 +45,7 @@ from autofit.mapper.prior_model.representative import find_groups
 from autofit.mapper.prior_model.util import PriorModelNameValue
 from autofit.text import formatter as frm
 from autofit.text.formatter import TextFormatter
+from autofit.tools.deprecation import warn_deprecated
 from autofit.tools.util import info_whitespace
 from autofit.tools.util import split_paths
 
@@ -506,6 +507,10 @@ class AbstractPriorModel(AbstractModel):
         value
             The value to be set at the path
         """
+        warn_deprecated(
+            "set_item_at_path",
+            "use replacing_for_path, which returns a changed copy of the model",
+        )
         obj = self
         for attribute in path[:-1]:
             obj = getattr(obj, attribute)
@@ -983,6 +988,10 @@ class AbstractPriorModel(AbstractModel):
         unit_values
             A list of unit values constructed by taking random values from each prior.
         """
+        warn_deprecated(
+            "random_unit_vector_within_limits",
+            "draw a value with random.uniform for each of the priors_ordered_by_id",
+        )
         return [
             random.uniform(
                 lower_limit,
@@ -1415,22 +1424,6 @@ class AbstractPriorModel(AbstractModel):
             )
             > 0
         )
-
-    def is_only_model(self, cls) -> bool:
-        """
-        True iff this model contains at least one Model
-        of type cls and contains no PriorModels that are not
-        of type cls, recursively.
-        """
-        from .prior_model import Model
-
-        cls_models = self.model_tuples_with_type(cls)
-        other_models = [
-            value
-            for _, value in self.attribute_tuples_with_type(Model)
-            if value.prior_count > 0
-        ]
-        return len(cls_models) > 0 and len(cls_models) == len(other_models)
 
     def replacing(self, arguments):
         """Return a new model with some priors replaced.
@@ -2224,6 +2217,10 @@ class AbstractPriorModel(AbstractModel):
         instance
             The best fit from the previous search
         """
+        warn_deprecated(
+            "copy_with_fixed_priors",
+            "use take_attributes, or set the components from result.instance",
+        )
         mapper = copy.deepcopy(self)
         transfer_classes(instance, mapper, excluded_classes)
         return mapper
@@ -2252,6 +2249,10 @@ class AbstractPriorModel(AbstractModel):
         A list of paths to all the priors in the model, ordered by their
         ids
         """
+        warn_deprecated(
+            "paths_formatted",
+            "use paths, which is the same",
+        )
         return [path for path, _ in self.path_priors_tuples]
 
     @property
@@ -2290,6 +2291,10 @@ class AbstractPriorModel(AbstractModel):
         -------
         A path, a series of attributes that point to one location of the object.
         """
+        warn_deprecated(
+            "path_for_object",
+            "use path_for_prior for a prior, or path_instance_tuples_for_class for a component",
+        )
         for path, instance in self.path_instance_tuples_for_class(
             object, ignore_children=False
         ):
@@ -2358,6 +2363,10 @@ class AbstractPriorModel(AbstractModel):
             have one prior model; if a prior is shared by two prior models then one of
             those prior models will be in this dictionary.
         """
+        warn_deprecated(
+            "prior_prior_model_dict",
+            "build it from prior_model_tuples",
+        )
         return {
             prior: prior_model[1]
             for prior_model in self.prior_model_tuples + [("model", self)]
@@ -2707,16 +2716,6 @@ class AbstractPriorModel(AbstractModel):
             )
         return holders
 
-    @property
-    def _prior_owner_and_leaf_names(self) -> List[Tuple[object, str]]:
-        """
-        For each unique prior (ordered by id), the model component that directly
-        owns it (the deepest ``Model`` on the path its samples column is named
-        after) and the prior's leaf name, for example
-        ``(<Model Gaussian>, "ell_comps_0")``.
-        """
-        return [(holders[0][2], holders[0][3]) for holders in self._prior_holders]
-
     def latent_parameters_from(
         self, parameter_array, weights=None, recentre: bool = False
     ) -> "LatentParameters":
@@ -2743,11 +2742,6 @@ class AbstractPriorModel(AbstractModel):
         return latent_parameters_from(
             self, parameter_array, weights=weights, recentre=recentre
         )
-
-    @property
-    def has_latent_parameters(self) -> bool:
-        """Whether any component of this model declares a conversion that applies to it."""
-        return self.latent_parameters_from(np.zeros((1, self.prior_count))).has_latent
 
     @property
     def component_paths(self) -> List[Path]:
@@ -2953,6 +2947,9 @@ def transfer_classes(instance, mapper, model_classes=None):
     """
     Recursively overwrite priors in the mapper with instance values from the
     instance except where the containing class is the descendant of a listed class.
+
+    Only the deprecated ``copy_with_fixed_priors`` uses this, and it goes with it.
+
     Parameters
     ----------
     model_classes

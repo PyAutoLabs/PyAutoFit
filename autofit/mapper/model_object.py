@@ -6,6 +6,7 @@ import logging
 from autonerves.class_path import get_class
 from autonerves.dictable import from_dict, to_dict
 from .identifier import Identifier
+from autofit.tools.deprecation import warn_deprecated
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,10 @@ class ModelObject:
 
     @property
     def component_number(self):
+        warn_deprecated(
+            "component_number",
+            "use id, which is the same",
+        )
         return self.id
 
     def __hash__(self):

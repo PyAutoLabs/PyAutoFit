@@ -97,7 +97,6 @@ def test__latent_parameters__no_conversion_when_a_replaced_parameter_is_fixed():
     latent = model.latent_parameters_from(np.array([[0.5]]))
 
     assert not latent.has_latent
-    assert not model.has_latent_parameters
     assert latent.names == ["centre"]
     assert latent.parameter_array.tolist() == [[0.5]]
 

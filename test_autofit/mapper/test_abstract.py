@@ -1,4 +1,9 @@
+import pytest
+
 import autofit as af
+
+
+pytestmark = pytest.mark.filterwarnings("ignore:copy_with_fixed_priors:FutureWarning")
 
 
 def test_transfer_tuples():

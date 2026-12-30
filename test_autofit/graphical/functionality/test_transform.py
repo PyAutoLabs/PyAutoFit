@@ -5,6 +5,7 @@ from scipy import stats, linalg
 import autofit.graphical.factor_graphs.transform as transform
 
 
+@pytest.mark.filterwarnings("ignore:MatrixOperator.to_diagonal:FutureWarning")
 def test_diagonal_from_dense():
     matrix = transform.DiagonalMatrix.from_dense(
         np.array([[4, 2], [3, 4]])
@@ -22,6 +23,7 @@ def test_diagonal_from_dense():
         ([(-2, -1), (0, 2)], [(-6, -3), (0, 4)]),
     ],
 )
+@pytest.mark.filterwarnings("ignore:LinearOperator.transform_bounds:FutureWarning")
 def test_transform_bounds(bounds, result):
     matrix = transform.DiagonalMatrix(np.array([3, 2]))
     assert matrix.transform_bounds(bounds) == result

@@ -72,12 +72,6 @@ class MockComplexClass:
         self.simple = simple
 
 
-class MockDeferredClass:
-    def __init__(self, one, two):
-        self.one = one
-        self.two = two
-
-
 class MockListClass:
     def __init__(self, ls: list):
         self.ls = ls
