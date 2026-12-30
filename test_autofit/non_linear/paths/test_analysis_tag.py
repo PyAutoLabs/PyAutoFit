@@ -4,6 +4,7 @@ identifier, recorded in ``files/analysis_tag.json`` and checked when a fit resum
 reloads an output, so fits with different tags never share an output silently.
 """
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -937,3 +938,103 @@ def test__scrape__custom_identifier__rescrape_reuses_own_row(session, monkeypatc
     session.flush()
 
     assert [row.id for row in session.query(Fit).all()] == ["rescrape_run"]
+
+
+# --- a tag for some models only ----------------------------------------------------------
+
+
+class ModelTaggedAnalysis(TaggedAnalysis):
+    """
+    Tags fits of ``MockClassx2``, whose likelihood was corrected.
+    """
+
+    def identifier_tag_for_model(self, model):
+        return "corrected" if model.cls is af.m.MockClassx2 else None
+
+
+CORRECTED, OTHER = af.m.MockClassx2, af.ex.Gaussian
+
+
+def _identifier_of(model, analysis):
+    search = af.m.MockSearch(name="tag_for_model")
+    search.paths = af.DirectoryPaths(name="tag_for_model")
+    search.fit(model=model, analysis=analysis)
+    return search.paths.identifier
+
+
+def test__tag_for_model__only_this_model_has_another_identifier():
+    for cls, is_same in ((CORRECTED, False), (OTHER, True)):
+        model = af.Model(cls)
+        identifier = _identifier_of(model, TaggedAnalysis())
+        assert (
+            _identifier_of(model, ModelTaggedAnalysis()) == identifier
+        ) == is_same
+        assert (
+            _identifier_of(model, ModelTaggedAnalysis().with_model(model))
+            == identifier
+        ) == is_same
+
+
+def test__tag_for_model__is_added_to_the_other_tag():
+    model = af.Model(CORRECTED)
+
+    assert identifier_tag_of(ModelTaggedAnalysis("north")) == "north"
+    assert identifier_tag_of(ModelTaggedAnalysis("north"), model) == "north,corrected"
+    assert identifier_tag_of(ModelTaggedAnalysis(), model) == "corrected"
+    assert identifier_tag_of(ModelTaggedAnalysis("north"), af.Model(OTHER)) == "north"
+    assert identifier_tag_of(object(), model) is None
+
+
+@pytest.mark.parametrize(
+    "classes, tag",
+    [
+        ((CORRECTED, OTHER), "corrected"),
+        ((CORRECTED, CORRECTED), "corrected"),
+        ((OTHER, OTHER), None),
+    ],
+)
+def test__tag_for_model__factor_graph_has_that_of_any_factor(classes, tag):
+    graph = af.FactorGraphModel(
+        *[af.AnalysisFactor(af.Model(cls), ModelTaggedAnalysis()) for cls in classes]
+    )
+    model = graph.global_prior_model
+
+    assert identifier_tag_of(graph, model) == tag
+    assert identifier_tag_of(graph.with_model(model), model) == tag
+
+
+def test__tag_for_model__expectation_propagation():
+    from autofit.graphical.expectation_propagation.identity import analysis_tag_from
+
+    def tag_of(*classes):
+        return analysis_tag_from(
+            [af.AnalysisFactor(af.Model(cls), ModelTaggedAnalysis()) for cls in classes]
+        )
+
+    assert tag_of(CORRECTED, CORRECTED) == "corrected"
+    assert tag_of(OTHER, OTHER) is None
+    assert json.loads(tag_of(CORRECTED, OTHER)) == ["corrected", None]
+
+
+def test__tag_for_model__grid_search_and_its_cells():
+    class GridAnalysis(TaggedAnalysis):
+        def identifier_tag_for_model(self, model):
+            return "corrected"
+
+    grid_search, model = _grid(af.DirectoryPaths(name="tag_for_model_grid"))
+    grid_search.fit(
+        model=model,
+        analysis=GridAnalysis(),
+        grid_priors=[model.component.one_tuple.one_tuple_0],
+    )
+
+    root = Path(grid_search.paths.output_path)
+    record = json.loads((root / "files" / "analysis_tag.json").read_text())
+    assert record == {"analysis_tag": "corrected"}
+
+    # The output of a finished cell is only its zip.
+    cells = list(root.rglob("*.zip"))
+    assert len(cells) == 2
+    for cell in cells:
+        with zipfile.ZipFile(cell) as archive:
+            assert json.loads(archive.read("files/analysis_tag.json")) == record

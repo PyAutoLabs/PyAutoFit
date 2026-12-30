@@ -18,16 +18,34 @@ from .latent import Latent, latent_samples_from
 logger = logging.getLogger(__name__)
 
 
-def identifier_tag_of(analysis) -> Optional[str]:
+def identifier_tag_of(analysis, model=None) -> Optional[str]:
     """
     The ``identifier_tag`` of ``analysis`` (``None`` for an object without the hook),
-    checked to be a string or ``None``.
+    checked to be a string or ``None``. With a ``model``, its
+    ``identifier_tag_for_model`` is added, after a comma if there are both.
     """
-    hook = getattr(analysis, "identifier_tag", None)
-    tag = hook() if callable(hook) else None
+    tags = [_checked_tag_from(analysis, "identifier_tag")]
+    if model is not None:
+        tags.append(identifier_tag_for_model_of(analysis, model))
+
+    tags = [tag for tag in tags if tag is not None]
+    return ",".join(tags) if tags else None
+
+
+def identifier_tag_for_model_of(analysis, model) -> Optional[str]:
+    """
+    The ``identifier_tag_for_model`` of ``analysis`` (``None`` for an object without the
+    hook), checked to be a string or ``None``.
+    """
+    return _checked_tag_from(analysis, "identifier_tag_for_model", model)
+
+
+def _checked_tag_from(analysis, name: str, *args) -> Optional[str]:
+    hook = getattr(analysis, name, None)
+    tag = hook(*args) if callable(hook) else None
     if tag is not None and not isinstance(tag, str):
         raise TypeError(
-            f"{type(analysis).__name__}.identifier_tag() must return a str or None, "
+            f"{type(analysis).__name__}.{name}() must return a str or None, "
             f"not {type(tag).__name__} ({tag!r})."
         )
     return tag
@@ -365,6 +383,20 @@ class Analysis(ABC):
         Not checked: a model loaded on its own with ``af.Model.from_json`` and fitted
         with an analysis of another tag. Converting results between tags is the job of
         a dedicated migration helper, not of this check.
+        """
+        return None
+
+    def identifier_tag_for_model(self, model: AbstractPriorModel) -> Optional[str]:
+        """
+        An opaque tag which is added to ``identifier_tag`` for fits of this ``model``, or
+        ``None`` (the default) for none.
+
+        Override it when a correction of the likelihood changes the result of only some
+        models: with a tag for these, their finished fits run again instead of being
+        loaded with the old result, and the identifiers of all other models stay the same.
+
+        The factors of a ``FactorGraphModel`` may return different tags, each for its own
+        model. The graph is tagged with all of them.
         """
         return None
 

@@ -90,7 +90,7 @@ def analysis_tag_from(factors: List[Factor]) -> Optional[str]:
     from autofit.non_linear.analysis import identifier_tag_of
 
     tags = [
-        identifier_tag_of(factor.analysis)
+        identifier_tag_of(factor.analysis, model=factor.prior_model)
         for factor in factors
         if isinstance(factor, AnalysisFactor)
     ]

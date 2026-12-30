@@ -281,7 +281,9 @@ def restore_output(search, analysis):
     # A grid search of this search has put itself here (``GridSearch.fit``).
     search.paths.search = search
     search.paths.unique_tag = search.unique_tag
-    search.paths.analysis_tag = identifier_tag_of(analysis)
+    search.paths.analysis_tag = identifier_tag_of(
+        analysis, model=search.paths.model
+    )
     search.paths.check_name()
     search.paths.check_analysis_tag(archive=True)
     search.paths.restore()
