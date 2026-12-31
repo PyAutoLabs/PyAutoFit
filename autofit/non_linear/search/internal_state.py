@@ -98,8 +98,8 @@ class SearchInternalStateMixin:
         The parameters and the figure of merit of the best point in the file of
         ``resume_state``, or ``None`` if it has none or the search does not read it.
 
-        A fit with a database compares it with the figure of merit of the data it is given
-        before it resumes (``FitContext``).
+        Before a fit resumes, this is compared with the figure of merit of the same point for
+        the data the fit is given (``FitContext``).
         """
         return None
 

@@ -1130,7 +1130,11 @@ class Nautilus(NonLinearSearch):
     def best_of_resume_state(self, model):
         """
         The best point of ``checkpoint.hdf5``, which has those of each shell in the unit cube.
+        ``None`` with ``checkpoint=False``, which does not resume from it.
         """
+        if self.checkpoint_file is None:
+            return None
+
         import h5py
 
         best = None

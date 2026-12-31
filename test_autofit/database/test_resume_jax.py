@@ -3,6 +3,8 @@ A stopped NSS or MultiStart fit with a database resumes from its checkpoint, whi
 output folder, as a fit without a database does. The other searches are in ``test_resume.py``.
 """
 
+import shutil
+
 import numpy as np
 import pytest
 
@@ -213,6 +215,61 @@ def test_a_checkpoint_of_other_data_is_refused(
     assert str(path.parent) in str(error.value)
     assert path.read_bytes() == content
     assert not _moved_aside(first)
+
+
+@pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
+@pytest.mark.parametrize("left_by", ["finished database", "stopped database", "folder"])
+def test_a_fit_without_a_database_refuses_a_checkpoint_of_other_data(
+    session, fit, search_cls, settings, stops_after, left_by
+):
+    """
+    It uses the folder of a fit with a database of the same name, which writes no result there
+    that could be compared.
+    """
+    _, expected, calls = fit(search_cls, settings, session=None, name="new")
+
+    if left_by == "folder":
+        # In the first update of MultiStart, before it writes a result. NSS writes none.
+        stops_after = 1 if search_cls is af.MultiStartAdam else stops_after
+    elif left_by == "finished database":
+        stops_after = None
+    first, _, _ = fit(
+        search_cls,
+        settings,
+        session=None if left_by == "folder" else session,
+        stops_after=stops_after,
+    )
+    path = _checkpoint_of(first)
+    content = path.read_bytes()
+
+    with pytest.raises(af.exc.SearchException, match="cannot be resumed") as error:
+        fit(search_cls, settings, session=None, centre=30.0)
+
+    assert str(path.parent) in str(error.value)
+    assert path.read_bytes() == content
+    assert not _moved_aside(first)
+
+    _, result, resumed_calls = fit(search_cls, settings, session=None)
+    assert resumed_calls < calls
+    assert result.log_likelihood == pytest.approx(expected.log_likelihood)
+
+
+def test_an_earlier_result_does_not_vouch_for_the_checkpoint_of_another_fit(
+    session, fit
+):
+    """
+    The result in the folder is of the same data, but the checkpoint is of a later fit with a
+    database and other data.
+    """
+    search_cls, settings = MULTI_START
+    first, _, _ = fit(search_cls, settings, session=None, stops_after=4)
+    assert first.paths.load_samples_summary().max_log_likelihood_sample is not None
+    shutil.rmtree(_checkpoint_of(first).parent)
+
+    fit(search_cls, settings, session, stops_after=4, centre=30.0)
+
+    with pytest.raises(af.exc.SearchException, match="cannot be resumed"):
+        fit(search_cls, settings, session=None)
 
 
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)

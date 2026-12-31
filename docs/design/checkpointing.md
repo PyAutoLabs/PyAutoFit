@@ -189,12 +189,16 @@ Per output kind:
 
 The resume state is separate. Dynesty, Nautilus, Emcee, NSS and MultiStart write it into the
 output folder of a fit with a database too, so a stopped fit resumes and a damaged file
-is moved aside, as without a database. So is one whose best point has another likelihood with the
-data of the fit which is about to resume from it (`FitContext._check_likelihood_of_resume_state`): a stopped fit
-may have written no result to the database which could be compared, and a finished one may be run
-again with a new database. The file is kept when the fit completes, as there is no
+is moved aside, as without a database. The file is kept when the fit completes, as there is no
 archive to replace it (`general.output.remove_files: true` deletes it with the rest of the
 folder).
+
+Before any fit resumes, with or without a database, the best point of the file is evaluated with the
+data of the fit (`FitContext._check_likelihood_of_resume_state`). If its likelihood has changed, the
+fit stops with an error and the file is left as it is. The check of the earlier result
+(`Fitness.check_log_likelihood`) does not replace this. A stopped fit may have written no result.
+The result in the output folder can also be of another fit than the file, because a fit with a
+database uses the same folder as one of the same name without, but writes only the file there.
 
 The aggregator never reads the archive: it rebuilds samples from `samples.csv` and
 `samples_info.json["class_path"]`, which A3 leaves unchanged (the golden fixtures in
