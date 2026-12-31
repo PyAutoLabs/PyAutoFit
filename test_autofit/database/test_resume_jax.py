@@ -3,9 +3,10 @@ A stopped NSS or MultiStart fit with a database resumes from its checkpoint, whi
 output folder, as a fit without a database does. The other searches are in ``test_resume.py``.
 """
 
-import jax
 import numpy as np
 import pytest
+
+jax = pytest.importorskip("jax")
 
 import autofit as af
 from autofit import database as db
