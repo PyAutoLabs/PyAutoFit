@@ -12,6 +12,7 @@ import pytest
 from matplotlib import pyplot
 
 from autonerves import conf
+from autonerves.environment import detect_cores
 from autofit import database as db
 from autofit import fixtures
 from autofit.database.model import sa
@@ -48,6 +49,24 @@ def _output_directory() -> Path:
 
 
 output_directory_path = _output_directory()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def share_the_cores():
+    """
+    Give each worker of pytest-xdist its share of the BLAS / OpenMP threads.
+
+    Otherwise each has a thread for every core, and ``n`` workers run ``n`` threads on each core.
+    Then the many small matrices of these tests take longer. This is the rule
+    ``autofit.non_linear.parallel.threads`` applies to the workers of a fit. It is applied again for
+    each module, because a library has no threads to limit until a test imports it. No environment
+    variable is set: the library takes those for the user's. The fresh interpreters are not limited.
+    """
+    n_workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", 1))
+    if n_workers > 1:
+        import threadpoolctl
+
+        threadpoolctl.threadpool_limits(max(1, detect_cores() // n_workers))
 
 
 @pytest.fixture(autouse=True)
