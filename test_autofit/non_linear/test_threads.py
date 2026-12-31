@@ -32,6 +32,7 @@ from autofit.non_linear.parallel.pool import ParallelResolution
 from autofit.non_linear.paths.null import NullPaths
 from autofit.non_linear.search import runtime
 from autonerves import conf
+from test_autofit.conftest import limit_blas_threads
 
 pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
 
@@ -389,6 +390,37 @@ def _cap_two_threads_to_four():
 
 def test_a_pool_is_never_made_larger(fresh_interpreter):
     assert fresh_interpreter(_cap_two_threads_to_four) == 2
+
+
+def _limited_test_worker(environment, n):
+    """
+    The threads of one of two workers of pytest-xdist, whose pools have ``n`` threads, and the
+    variables which are set in it.
+    """
+    raise_threads(n)
+    os.environ.update(environment)
+    limit_blas_threads(n_workers=2)
+    return seen_threads()[1], {name for name in VARIABLES if name in os.environ}
+
+
+@pytest.mark.parametrize(
+    "environment, n, expected",
+    [
+        # Two of the four cores.
+        ({}, 8, 2),
+        ({}, 1, 1),
+        ({"OMP_NUM_THREADS": "1"}, 1, 1),
+        ({"OMP_NUM_THREADS": "3"}, 3, 3),
+    ],
+)
+def test_the_limit_of_a_test_worker(fresh_interpreter, environment, n, expected):
+    """
+    The limit of ``test_autofit/conftest.py`` respects the user's value, raises none and sets no
+    variable.
+    """
+    seen, variables = fresh_interpreter(partial(_limited_test_worker, environment, n))
+    assert seen == expected
+    assert variables == set(environment)
 
 
 # ----------------------------------------------- failures are logged and stop nothing
