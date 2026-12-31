@@ -15,7 +15,9 @@ started while this process is itself held at that cap (``starting_workers``).
   forked worker has none of its parent's OpenBLAS threads, only their number, and OpenBLAS starts
   them all again the first time that number is changed: capping the worker alone would give each
   one a thread for every core, idle but counted against the user's process limit. A worker forked
-  from a held parent already has the right number, so nothing is changed in it and none start.
+  from a held parent already has the right number, so the cap changes nothing in it and starts
+  none. A library may still start them later by setting the number itself, even to 1: nautilus
+  does in each worker which trains a neural network (``threadpool_limits`` in ``nautilus.neural``).
   A spawned worker inherits nothing: it starts its threads as it imports NumPy, capped or not.
 - **A value the user set is respected** (``THREAD_VARIABLES``), even one which oversubscribes the
   cores; the search warns about that (``autofit.non_linear.search.runtime``). A value PyAutoNerves
@@ -27,6 +29,7 @@ started while this process is itself held at that cap (``starting_workers``).
 import logging
 import os
 import sys
+import threading
 import warnings
 from collections import abc
 from contextlib import ExitStack, contextmanager
@@ -70,6 +73,22 @@ _LIBRARY_NAMES = {
 # The cap of this process when it is itself a worker (e.g. of a grid search), which the workers of
 # a search it runs share.
 _worker_limit: Optional[int] = None
+
+# Held while this process's own pools are (``starting_workers``).
+_hold_lock = threading.RLock()
+
+
+def _new_hold_lock():
+    """
+    Give a forked worker a lock of its own. If another thread of its parent held the lock at the
+    fork, that thread does not exist in the worker, so the worker could never start a pool.
+    """
+    global _hold_lock
+    _hold_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_hold_lock)
 
 
 def exports_text() -> str:
@@ -294,6 +313,17 @@ def starting_workers(n_workers: int):
 
     Forking stops the parent's own OpenBLAS threads. Giving it back its number starts them again
     at once, rather than at its next large calculation, so afterwards it runs those it ran before.
+
+    One thread holds the pools at a time: the last of two overlapping holds to end would restore
+    the other's cap, and leave this process slow for good.
+    """
+    with _hold_lock:
+        yield from _hold(n_workers)
+
+
+def _hold(n_workers: int):
+    """
+    The hold of ``starting_workers``, for the thread which has the lock.
     """
     held = ExitStack()
     try:

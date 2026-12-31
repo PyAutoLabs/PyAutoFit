@@ -9,6 +9,7 @@ import logging
 import multiprocessing
 import os
 import pickle
+import threading
 import time
 from contextlib import contextmanager
 from functools import partial
@@ -283,6 +284,7 @@ def test_a_parallel_search_evaluates_its_likelihood_with_one_thread(
     workers = {pid: n for pid, n in seen.items() if pid != parent}
     assert workers
     assert {allowed for allowed, _ in workers.values()} == {1}
+    # At the first likelihood. A Nautilus worker runs more once it trains a neural network.
     assert max(running for _, running in workers.values()) <= 2
 
 
@@ -495,6 +497,79 @@ def test_starting_workers_holds_only_a_pool_above_the_cap(monkeypatch):
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "8")
     with threads.starting_workers(4):
         assert controller.num_threads == 8
+
+
+def test_threads_which_start_workers_together_leave_the_parent_as_it_was(monkeypatch):
+    """
+    If one hold began inside another and ended after it, it would restore the other's cap.
+    """
+    controller = _StubController(obeys=True)
+    monkeypatch.setattr(threads, "_controller", lambda: controller)
+    second_holds, first_is_done = threading.Event(), threading.Event()
+
+    def second():
+        with threads.starting_workers(4):
+            second_holds.set()
+            assert first_is_done.wait(timeout=30)
+
+    thread = threading.Thread(target=second)
+    with threads.starting_workers(2):
+        thread.start()
+        # It waits for this hold to end, so this times out.
+        second_holds.wait(timeout=0.5)
+    first_is_done.set()
+    thread.join(timeout=30)
+
+    assert not thread.is_alive()
+    assert controller.num_threads == 8
+
+
+def _start_a_pool(queue):
+    queue.put(_pool_factory(seen_threads)[0][1])
+
+
+def _worker_starts_a_pool(held_by_another_thread):
+    """
+    Fork a worker which starts a pool, while a thread of this process is starting workers.
+    """
+    raise_threads()
+    context = multiprocessing.get_context("fork")
+    queue = context.Queue()
+    worker = context.Process(target=_start_a_pool, args=(queue,))
+    holding, forked = threading.Event(), threading.Event()
+
+    def hold():
+        with threads.starting_workers(4):
+            holding.set()
+            forked.wait(timeout=60)
+
+    if held_by_another_thread:
+        thread = threading.Thread(target=hold)
+        thread.start()
+        holding.wait(timeout=60)
+        worker.start()
+        forked.set()
+        thread.join()
+    else:
+        with threads.starting_workers(4):
+            worker.start()
+
+    try:
+        return queue.get(timeout=30)
+    finally:
+        worker.terminate()
+        worker.join()
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(), reason="needs fork"
+)
+@pytest.mark.parametrize("held_by_another_thread", [False, True])
+def test_a_worker_forked_during_a_hold_can_start_a_pool(
+    fresh_interpreter, held_by_another_thread
+):
+    seen = fresh_interpreter(partial(_worker_starts_a_pool, held_by_another_thread))
+    assert seen == 1
 
 
 def test_workers_start_even_if_the_parent_cannot_be_held(monkeypatch):
