@@ -259,6 +259,23 @@ class SearchExecutionMixin:
     # same reason as ``NonLinearSearch._visualize_fit``.
     _check_completed_likelihood = False
 
+    def _how_to_fit_again(self, name: str) -> str:
+        """
+        What the user can do so that a completed fit is not loaded but run again, where `name`
+        says what can be given another name.
+        """
+        from autofit.non_linear.paths.database import DatabasePaths
+
+        if isinstance(self.paths, DatabasePaths):
+            # The result is in the database, which refuses another name for the same row.
+            return "To fit again, use another unique_tag."
+
+        # The folder is restored from its .zip if only the folder is deleted.
+        return (
+            f"To fit again, use another {name}, or delete both that folder and "
+            f"{self.paths._zip_path} (those which exist)."
+        )
+
     def check_completed_fit(self, analysis: Analysis, model: AbstractPriorModel):
         """
         Compare the likelihood of a completed fit which is about to be loaded with its
@@ -296,15 +313,15 @@ class SearchExecutionMixin:
             if raises:
                 raise SearchException(
                     f"The finished fit at {self.paths.output_path} does not match the data or "
-                    f"likelihood it is being reloaded for. Use another output name, or delete "
-                    f"that output to fit again.\n{e}"
+                    f"likelihood it is being reloaded for. "
+                    f"{self._how_to_fit_again(name='output name')}\n{e}"
                 ) from e
 
             self.logger.warning(
                 f"The result of the completed fit at {self.paths.output_path} is loaded, but "
                 f"it does not match the likelihood of this fit. The data, the settings of the "
-                f"analysis or the version of the code may be different. To fit again, give the "
-                f"search another name or unique_tag, or delete that output.\n\n"
+                f"analysis or the version of the code may be different. "
+                f"{self._how_to_fit_again(name='name or unique_tag')}\n\n"
                 f"{textwrap.dedent(str(e)).strip()}"
             )
         except Exception as e:

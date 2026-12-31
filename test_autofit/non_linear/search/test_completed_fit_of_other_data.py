@@ -4,6 +4,8 @@ first data, because its identifier does not include the data. It says so in a wa
 """
 
 import logging
+import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -53,10 +55,11 @@ def make_fit(monkeypatch, caplog, session):
     monkeypatch.setattr(af.Emcee, "plot_results", lambda self, samples: None)
     monkeypatch.setattr(Analysis, "error", None)
 
-    def fit(centre=25.0):
+    def fit(centre=25.0, unique_tag=None):
         search = af.Emcee(
             name="completed",
             session=session,
+            unique_tag=unique_tag,
             number_of_cores=1,
             seed=1,
             nwalkers=10,
@@ -95,6 +98,30 @@ def test_other_data_gives_a_warning_and_the_first_result(fit):
     assert f"Old Log Likelihood = {first.log_likelihood}" in warning
     assert "New Log Likelihood = " in warning
     assert "unique_tag" in warning
+
+
+def test_the_advice_of_the_warning_gives_a_new_fit(fit, session):
+    _, first, new_calls, _ = fit()
+    search, _, _, (warning,) = fit(centre=30.0)
+
+    _, result, calls, warnings = fit(centre=30.0, unique_tag="other")
+    assert calls > 0.5 * new_calls
+    assert warnings == []
+    assert result.log_likelihood != first.log_likelihood
+
+    if session is not None:
+        assert "delete" not in warning
+        return
+
+    folder, archive = Path(search.paths.output_path), Path(search.paths._zip_path)
+    assert str(archive) in warning
+    assert archive.exists()
+    shutil.rmtree(folder, ignore_errors=True)
+    archive.unlink()
+
+    _, result, calls, warnings = fit(centre=30.0)
+    assert calls > 0.5 * new_calls
+    assert warnings == []
 
 
 def test_the_same_data_gives_no_warning(fit):

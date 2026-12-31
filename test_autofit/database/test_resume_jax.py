@@ -167,7 +167,8 @@ def test_a_finished_fit_is_loaded(
     assert [file.name for file in path.parent.iterdir()] == [path.name]
 
     _, result, loaded_calls = fit(search_cls, settings, session)
-    assert loaded_calls == 0
+    # The check that the result is of these data.
+    assert loaded_calls == 1
     assert result.log_likelihood == pytest.approx(expected.log_likelihood)
 
     _, result, continued_calls = fit(search_cls, settings, other_session)
