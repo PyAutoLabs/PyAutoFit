@@ -1,4 +1,5 @@
 from collections.abc import Hashable
+from functools import lru_cache
 import math
 from typing import Optional, Tuple, Union
 
@@ -22,6 +23,20 @@ def is_nan(value):
     if isinstance(is_nan_, np.ndarray):
         is_nan_ = is_nan_.all()
     return is_nan_
+
+
+@lru_cache(maxsize=1)
+def _quadrature_rule() -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The nodes and weights of Gauss-Legendre quadrature with 100 points.
+
+    They are the eigenvalues of a matrix, which cost far more than the integrals that
+    use them, so they are computed once. Every caller shares them: they are read-only.
+    """
+    nodes, weights = np.polynomial.legendre.leggauss(100)
+    nodes.setflags(write=False)
+    weights.setflags(write=False)
+    return nodes, weights
 
 
 def truncated_normal_moments(
@@ -62,7 +77,7 @@ def truncated_normal_moments(
     reach = 80.0 / (np.abs(peak) + np.sqrt(peak**2 + 80.0))
     low, high = np.maximum(a - peak, -reach), np.minimum(b - peak, reach)
 
-    nodes, weights = np.polynomial.legendre.leggauss(100)
+    nodes, weights = _quadrature_rule()
     half_width = 0.5 * (high - low)
     t = 0.5 * (high + low) + np.multiply.outer(nodes, half_width)
     density = np.exp(-0.5 * t**2 - peak * t)

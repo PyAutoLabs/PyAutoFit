@@ -8,6 +8,7 @@ import pytest
 from scipy.integrate import quad
 from scipy.stats import truncnorm
 
+from autofit.messages import truncated_normal
 from autofit.messages.truncated_normal import (
     TruncatedNaturalNormal,
     TruncatedNormalMessage,
@@ -149,3 +150,27 @@ def test_kl_where_rounding_decides_is_not_small():
     for a, b in ((p, q), (q, p)):
         assert a.kl(b) == INF
     assert p.kl(p) == 0.0
+
+
+def test_the_quadrature_rule_is_computed_once_and_is_read_only(monkeypatch):
+    leggauss = np.polynomial.legendre.leggauss
+    calls = []
+
+    def counted(n):
+        calls.append(n)
+        return leggauss(n)
+
+    monkeypatch.setattr(np.polynomial.legendre, "leggauss", counted)
+    truncated_normal._quadrature_rule.cache_clear()
+
+    message = TruncatedNormalMessage(-3.0, 1.0, lower_limit=0.0, upper_limit=INF)
+    other = TruncatedNormalMessage(-2.0, 1.0, lower_limit=0.0, upper_limit=INF)
+    first = message.kl(other), *message.truncated_moments()
+    assert (message.kl(other), *message.truncated_moments()) == first
+    assert calls == [100]
+
+    rule = truncated_normal._quadrature_rule()
+    for values, expected in zip(rule, leggauss(100)):
+        assert np.array_equal(values, expected)
+        with pytest.raises(ValueError, match="read-only"):
+            values[0] = 0.0
