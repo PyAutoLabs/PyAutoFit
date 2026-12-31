@@ -76,13 +76,6 @@ def test_a_fit_which_follows_a_stopped_one_finishes(
     """
     It resumes from the checkpoint.
     """
-    # Drawing takes much of the time, and the test above does it. Dynesty's checkpoint holds the
-    # method by its name.
-    def plot_results(self, samples):
-        pass
-
-    monkeypatch.setattr(cls, "plot_results", plot_results)
-
     search, result = _fit(
         cls,
         settings,
