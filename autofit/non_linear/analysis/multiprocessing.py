@@ -1,19 +1,23 @@
 import logging
 import math
 from itertools import count
-from multiprocessing import Process
-from multiprocessing import Queue
 
+from autofit.non_linear.parallel.context import fork_context
 from autofit.non_linear.parallel.sneaky import StopCommand
+from autofit.non_linear.parallel.threads import (
+    blas_threads_per_worker,
+    cap_worker_threads,
+    starting_workers,
+)
 from autofit.non_linear.paths.abstract import AbstractPaths
 
 logger = logging.getLogger(__name__)
 
 
-class AnalysisProcess(Process):
+class AnalysisProcess(fork_context().Process):
     _id = count()
 
-    def __init__(self, analyses):
+    def __init__(self, analyses, thread_limit: int = 1):
         """
         A process that performs one or more analyses on each
         instance passed to it
@@ -22,11 +26,14 @@ class AnalysisProcess(Process):
         ----------
         analyses
             A list of analyses this process performs
+        thread_limit
+            The BLAS threads this process may use (`parallel.threads`)
         """
         super().__init__()
         self.analyses = analyses
-        self.instance_queue = Queue()
-        self.queue = Queue()
+        self.thread_limit = thread_limit
+        self.instance_queue = fork_context().Queue()
+        self.queue = fork_context().Queue()
 
         self.name = f"analysis_process_{next(self._id)}"
 
@@ -58,6 +65,8 @@ class AnalysisProcess(Process):
         Run this process, completing each job in the job_queue and
         passing the result to the queue.
         """
+
+        cap_worker_threads(self.thread_limit)
 
         self.logger.debug("starting")
 
@@ -109,10 +118,16 @@ class AnalysisPool:
             analyses_ = analyses[
                 n * analyses_per_process : (n + 1) * analyses_per_process
             ]
-            process = AnalysisProcess(analyses=analyses_)
+            process = AnalysisProcess(
+                analyses=analyses_,
+                thread_limit=blas_threads_per_worker(n_processes),
+            )
 
             self.processes.append(process)
-            process.start()
+
+        with starting_workers(n_processes):
+            for process in self.processes:
+                process.start()
 
     def __del__(self):
         """

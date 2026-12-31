@@ -104,18 +104,19 @@ class FitContext:
 
     def _check_likelihood_of_resume_state(self):
         """
-        For a fit with a database, raise a ``SearchException`` if the best point of its resume
-        state has another likelihood now, e.g. because the data were changed. The resume state
-        is left as it is, so the fit can still be resumed with the earlier data.
+        Raise a ``SearchException`` if the best point of the resume state has another
+        likelihood now, e.g. because the data were changed. The resume state is left as it is,
+        so the fit can still be resumed with the earlier data.
 
-        A stopped fit may have written nothing to the database, or the database may be new, so
-        ``Fitness.check_log_likelihood`` has no earlier result to compare with. A fit without a
-        database has one in its output folder, and is not checked here. The points of a test
-        mode run can have made-up likelihoods.
+        ``Fitness.check_log_likelihood`` does the same for the best point of an earlier result,
+        which is not enough. A stopped fit may have none, and the one in the output folder can
+        be of another fit than the resume state: a fit with a database leaves its resume state
+        in the folder which a fit of the same name without one uses, but writes no result there.
+
+        The points of a test mode run can have made-up likelihoods, so they are not checked.
         """
         if (
-            getattr(self.paths, "stores_search_internal", True)
-            or is_test_mode()
+            is_test_mode()
             or not conf.instance["general"]["test"]["check_likelihood_function"]
         ):
             return

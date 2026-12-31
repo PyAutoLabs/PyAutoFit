@@ -84,46 +84,74 @@ class SearchRuntimeSettings:
             setattr(search, name, getattr(self, name))
 
 
-_THREAD_VARIABLES = (
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "OMP_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-)
-
-
-def warn_if_threads_unpinned(number_of_cores):
+def _thread_warning(problem: str):
     """
-    Warn when a search uses multiprocessing (``number_of_cores > 1``) while the
-    numerical libraries' thread-count environment variables are not pinned to 1.
-    Disabled by ``general.yaml -> parallel -> warn_environment_variables``.
-
-    Only an int count is checked: an ``"auto"`` request is checked once the fit
-    resolves it (``resolve_fit_parallel``).
+    Log a warning about a search's threads, naming the variables which fix it. Disabled by
+    ``general.yaml -> parallel -> warn_environment_variables``.
     """
-    if not isinstance(number_of_cores, int) or number_of_cores <= 1 or all(
-        os.environ.get(key) == "1" for key in _THREAD_VARIABLES
-    ):
-        return
+    from autofit.non_linear.parallel.threads import exports_text
 
     if not conf.instance["general"]["parallel"]["warn_environment_variables"]:
         return
 
-    exports = "\n".join(f"    export {key}=1" for key in _THREAD_VARIABLES)
     logger.warning(
-        "The non-linear search is using multiprocessing (number_of_cores>1), but "
-        f"the following environment variables are not all set to 1: "
-        f"{', '.join(_THREAD_VARIABLES)}.\n\n"
-        "This can lead to performance issues, because both the non-linear search and "
-        "libraries that may be used in your `log_likelihood_function` evaluation "
-        "(e.g. NumPy, SciPy, scikit-learn) may attempt to parallelize over all cores "
-        "available, overallocating tasks over the CPUs.\n\n"
-        "To mitigate this, set the environment variables to 1 in your terminal, so "
-        f"only the non-linear search is parallelized over multiple cores:\n\n{exports}\n\n"
-        "If you \"know what you are doing\" and do not want these environment "
-        "variables to be set to one, disable this warning in the config files: "
+        f"The non-linear search is using multiprocessing, but {problem}\n\n"
+        "The processes then compete for the CPUs, and the fit can be many times slower. "
+        "To give each process one thread, set these environment variables in your "
+        f"terminal or batch script, before Python starts:\n\n{exports_text()}\n\n"
+        "If you \"know what you are doing\", disable this warning in the config files: "
         "`config -> general.yaml -> parallel: -> warn_environment_variables=False`"
+    )
+
+
+def warn_if_threads_oversubscribed(number_of_cores):
+    """
+    Warn when a search uses multiprocessing (``number_of_cores > 1``) and the user set a
+    thread variable so high that the workers together run more threads than there are cores.
+
+    A variable the user did not set needs no warning: each worker caps its own threads
+    (``autofit.non_linear.parallel.threads``), which respects those the user did set.
+
+    Only an int count is checked: an ``"auto"`` request is checked once the fit
+    resolves it (``resolve_fit_parallel``).
+    """
+    from autofit.non_linear.parallel import threads
+
+    if not isinstance(number_of_cores, int) or number_of_cores <= 1:
+        return
+
+    limit = threads.blas_threads_per_worker(number_of_cores)
+    user = threads.user_threads()
+    too_high = [
+        f"{name}={user[name]}"
+        for name in threads.THREAD_VARIABLES
+        if user.get(name, 0) > limit
+    ]
+    if too_high:
+        _thread_warning(
+            f"each of its {number_of_cores} processes may use more than its share of the CPU "
+            f"cores ({limit} thread(s) each), because of {', '.join(too_high)}."
+        )
+
+
+def warn_if_threads_unknown(number_of_cores, blas_threads):
+    """
+    Warn when a fit's workers cannot cap their BLAS threads, because no BLAS library
+    ``threadpoolctl`` can control was found (``blas_threads`` is ``None``), unless the user
+    set every thread variable.
+    """
+    from autofit.non_linear.parallel import threads
+
+    if number_of_cores <= 1 or blas_threads is not None:
+        return
+
+    user = threads.user_threads()
+    if all(name in user for name in threads.THREAD_VARIABLES):
+        return
+
+    _thread_warning(
+        "the BLAS library NumPy uses is not one whose threads PyAutoFit can limit, so each "
+        "process may use a thread for every core of the machine."
     )
 
 
@@ -296,7 +324,8 @@ def resolve_fit_parallel(search, analysis, model=None):
     compute setup (``autofit.non_linear.parallel.pool.resolve_number_of_cores``:
     ``"auto"`` becomes the detected cores, 1 for a JAX analysis or an
     expectation-propagation factor search, capped by memory when the analysis declares
-    ``resources_per_eval()``), log the fit's one ``Parallel:`` banner line and record
+    ``resources_per_eval()``), log the fit's one ``Parallel:`` banner line, which includes
+    the BLAS threads of each worker (``parallel.threads.blas_threads``), and record
     the resolution for the pools, ``search.summary`` and ``files/parallel.json``.
 
     ``search.number_of_cores`` keeps the request, so ``search.json`` records it; an
@@ -312,6 +341,7 @@ def resolve_fit_parallel(search, analysis, model=None):
     """
     from autofit.non_linear.parallel.pool import resolve_number_of_cores
     from autofit.non_linear.parallel.resources import is_auto
+    from autofit.non_linear.parallel.threads import blas_threads
 
     resolution = resolve_number_of_cores(
         requested=getattr(search, "number_of_cores", 1),
@@ -319,6 +349,8 @@ def resolve_fit_parallel(search, analysis, model=None):
         where=type(search).__name__,
         ep_factor_search=bool(getattr(search, "_ep_factor_search", False)),
     )
+    if resolution.number_of_cores > 1:
+        resolution.blas_threads = blas_threads(resolution.number_of_cores)
     search._parallel_resolution = resolution
     search._parallel_summary = resolution.summary
 
@@ -335,7 +367,8 @@ def resolve_fit_parallel(search, analysis, model=None):
         search_logger.info(estimate_line)
 
     if is_auto(resolution.requested):
-        warn_if_threads_unpinned(resolution.number_of_cores)
+        warn_if_threads_oversubscribed(resolution.number_of_cores)
+    warn_if_threads_unknown(resolution.number_of_cores, resolution.blas_threads)
 
     paths = getattr(search, "paths", None)
     if paths is not None and not paths.is_complete:
@@ -394,7 +427,7 @@ def number_of_cores_request(search, number_of_cores):
     number_of_cores = validate_number_of_cores(
         number_of_cores, where=type(search).__name__
     )
-    warn_if_threads_unpinned(number_of_cores)
+    warn_if_threads_oversubscribed(number_of_cores)
     return number_of_cores
 
 

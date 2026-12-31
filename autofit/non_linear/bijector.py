@@ -306,6 +306,9 @@ class AbstractBijector(ABC):
         The transformed-to-physical map, ``phi -> theta`` -- the search's
         ``g`` (see the module docstring's equivalence argument). Vectorised the
         same way as :meth:`forward`.
+
+        A ``logit`` coordinate is inside its closed box for every finite ``phi``. Where the
+        upper limit replaces a value which was rounded to above it, its gradient is 0.
         """
         self._check_resolved()
 
@@ -327,6 +330,10 @@ class AbstractBijector(ABC):
         phi_logit_safe = xp.where(is_logit, phi, 0.0)
         sigmoid = _stable_sigmoid(phi_logit_safe, xp)
         theta_logit = lo + (hi - lo) * sigmoid
+        # Where `sigmoid` rounds to 1 this can round to just above `hi`, outside the
+        # support of the prior. It cannot round to below `lo`. Not `minimum` or `clip`,
+        # which halve the gradient of a value equal to `hi`.
+        theta_logit = xp.where(theta_logit > hi, hi, theta_logit)
 
         return xp.where(is_id, theta_id, xp.where(is_log, theta_log, theta_logit))
 

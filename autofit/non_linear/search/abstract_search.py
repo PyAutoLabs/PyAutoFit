@@ -34,7 +34,7 @@ from autofit.non_linear.search.runtime import (  # noqa: F401
     restore_output,
     quick_update_message,
     warn_deprecated_jax_knob,
-    warn_if_threads_unpinned,
+    warn_if_threads_oversubscribed,
     warn_unknown_kwargs,
 )
 from autofit.non_linear.parallel import PoolFactory

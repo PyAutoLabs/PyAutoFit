@@ -265,6 +265,88 @@ class TestLogitKind:
             numeric_total, abs=1.0e-4
         )
 
+    @pytest.mark.parametrize("use_jax", [False, True])
+    @pytest.mark.parametrize(
+        "prior_cls, kwargs",
+        [
+            (af.UniformPrior, {}),
+            (af.TruncatedGaussianPrior, dict(mean=0.0, sigma=1.0)),
+        ],
+    )
+    def test__inverse_is_in_the_closed_box_for_any_finite_input(
+        self, prior_cls, kwargs, use_jax
+    ):
+        """
+        `lo + (hi - lo) * 1.0` rounds to above `hi` for this box.
+        """
+        xp = pytest.importorskip("jax.numpy") if use_jax else np
+        lower, upper = -0.1, -0.0009934236363979886
+        assert lower + (upper - lower) > upper
+
+        model = af.Collection(
+            a=prior_cls(lower_limit=lower, upper_limit=upper, **kwargs)
+        )
+        bijector = BijectorLogit().from_model(model)
+
+        phi = xp.concatenate(
+            [xp.linspace(-50.0, 50.0, 1001), xp.asarray([-1.0e300, 1.0e300])]
+        )[:, None]
+        theta = bijector.inverse(phi, xp=xp)
+
+        assert (theta >= lower).all() and (theta <= upper).all()
+        assert float(theta[-1, 0]) == upper
+        for row in theta[::50]:
+            (log_prior,) = model.log_prior_list_from_vector(vector=row, xp=xp)
+            assert np.isfinite(log_prior)
+
+        if use_jax:
+            jax = pytest.importorskip("jax")
+
+            def log_prior_of(phi):
+                theta = bijector.inverse(phi, xp=xp)
+                return model.log_prior_list_from_vector(vector=theta, xp=xp)[0]
+
+            assert np.isfinite(jax.vmap(jax.grad(log_prior_of))(phi)).all()
+
+    @pytest.mark.parametrize(
+        "lower, upper", [(-0.1, -0.0009934236363979886), (0.0, 8.0)]
+    )
+    def test__inverse_and_its_gradient_are_unchanged_inside_the_box(self, lower, upper):
+        """
+        This includes a value equal to the upper limit, which the second box has for a `phi`
+        of 37 or more. Only a value which was above the limit has no gradient.
+        """
+        jax = pytest.importorskip("jax")
+        jnp = jax.numpy
+        from autofit.non_linear.bijector import _stable_sigmoid
+
+        bijector = BijectorLogit().from_model(
+            af.Collection(a=af.UniformPrior(lower_limit=lower, upper_limit=upper))
+        )
+
+        def unlimited(phi):
+            return lower + (upper - lower) * _stable_sigmoid(phi, jnp)
+
+        def limited(phi):
+            return bijector.inverse(phi[None], xp=jnp)[0]
+
+        phi = jnp.linspace(-50.0, 50.0, 1001)
+        expected, expected_gradient = jax.vmap(jax.value_and_grad(unlimited))(phi)
+        theta, gradient = jax.vmap(jax.value_and_grad(limited))(phi)
+
+        is_inside = np.asarray(expected) <= upper
+        assert is_inside.all() == (upper == 8.0)
+        assert (np.asarray(expected) == upper).any() == (upper == 8.0)
+
+        assert np.array_equal(theta[is_inside], expected[is_inside])
+        assert np.array_equal(gradient[is_inside], expected_gradient[is_inside])
+        assert (theta[~is_inside] == upper).all()
+        assert (gradient[~is_inside] == 0.0).all()
+        # What is dropped is less than the rounding of a double.
+        assert (
+            expected_gradient[~is_inside] < np.finfo(float).eps * (upper - lower)
+        ).all()
+
     def test__log_gaussian_has_no_two_sided_bound__falls_back_to_identity(self, caplog):
         model = model_from(
             centre=af.UniformPrior(lower_limit=0.0, upper_limit=8.0),

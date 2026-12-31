@@ -39,11 +39,11 @@ same file at every rerun. Only an error that shows damage does this
 (``pickle_shows_damage``, ``hdf5_shows_damage``). For any other the file may be sound, so
 it is left where it is and the error is raised.
 
-Only ``DirectoryPaths`` stores what autofit writes. ``NullPaths`` (no output) and
-``DatabasePaths`` (results live in the database) make ``save`` a no-op and ``load``
+Only ``DirectoryPaths`` stores an archive which autofit writes. ``NullPaths`` (no output)
+and ``DatabasePaths`` (results live in the database) make ``save`` a no-op and ``load``
 return ``None``, as their ``save_search_internal`` / ``load_search_internal`` always
-have. A file which the backend writes itself is in the output folder of a
-``DatabasePaths`` fit too, so that the fit can resume.
+have. A resume state is in the output folder of a ``DatabasePaths`` fit too, so that the
+fit can resume (``Checkpointer.stored_if``).
 """
 import datetime as dt
 import logging
@@ -528,10 +528,13 @@ class Checkpointer:
             type(self) is type(other)
             and self.filename == other.filename
             and self.retain_after_completion == other.retain_after_completion
+            and self.stored_if == other.stored_if
         )
 
     def __hash__(self):
-        return hash((type(self), self.filename, self.retain_after_completion))
+        return hash(
+            (type(self), self.filename, self.retain_after_completion, self.stored_if)
+        )
 
 
 class DillCheckpointer(Checkpointer):
@@ -545,6 +548,9 @@ class DillCheckpointer(Checkpointer):
         Attributes set to ``None`` for the duration of the dump and restored
         afterwards, for members that cannot be serialised (nautilus's
         multiprocessing pools ``pool_l`` / ``pool_s``).
+    stored_if
+        See ``Checkpointer.stored_if``. Given as ``supports_checkpointing`` for a resume
+        state (MultiStart), which a fit with a database has too.
     """
 
     kind = "dill"
@@ -554,10 +560,12 @@ class DillCheckpointer(Checkpointer):
         filename: str = DILL_FILENAME,
         retain_after_completion: bool = False,
         strip_attributes=(),
+        stored_if: str = "stores_search_internal",
     ):
         super().__init__(
             filename=filename, retain_after_completion=retain_after_completion
         )
+        self.stored_if = stored_if
         self.strip_attributes = tuple(strip_attributes)
 
     def save(self, paths, obj):
@@ -629,11 +637,12 @@ class NativeFileCheckpointer(Checkpointer):
     shows_damage
         Whether an error the probe raises says that the file is damaged; defaults to
         ``pickle_shows_damage``. Given as ``hdf5_shows_damage`` for an HDF5 file.
-    stored_if
-        See ``Checkpointer.stored_if``. Given when autofit writes the file (NSS).
     """
 
     kind = "native"
+
+    # The backend writes its file wherever it can checkpoint, e.g. with a database.
+    stored_if = "supports_checkpointing"
 
     def __init__(
         self,
@@ -642,7 +651,6 @@ class NativeFileCheckpointer(Checkpointer):
         retain_after_completion: bool = False,
         probe: Optional[Callable[[Path], Any]] = None,
         shows_damage: Callable[[Exception], bool] = pickle_shows_damage,
-        stored_if: str = "supports_checkpointing",
     ):
         super().__init__(
             filename=filename, retain_after_completion=retain_after_completion
@@ -650,8 +658,6 @@ class NativeFileCheckpointer(Checkpointer):
         self.loader = loader
         self.prober = probe
         self.shows_damage = shows_damage
-        # The backend writes its file wherever it can checkpoint, e.g. with a database.
-        self.stored_if = stored_if
 
     def _probe(self, path: Path):
         if self.prober is not None:

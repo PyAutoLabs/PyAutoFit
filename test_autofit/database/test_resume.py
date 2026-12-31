@@ -160,6 +160,56 @@ def test_a_checkpoint_of_other_data_is_refused(
         assert calls < stops_after
 
 
+@pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
+@pytest.mark.parametrize("has_database", [True, False])
+def test_a_fit_without_a_database_refuses_a_checkpoint_of_other_data(
+    session, fit, search_cls, settings, stops_after, has_database
+):
+    """
+    The folder has no result of the first fit which could be compared: that fit had a database,
+    or was killed before its first result.
+    """
+    _, expected, _ = fit(search_cls, settings, session=None, name="new")
+
+    first, _, _ = fit(
+        search_cls,
+        settings,
+        session if has_database else None,
+        stops_after=stops_after,
+    )
+    summary = first.paths.output_path / "files" / "samples_summary.json"
+    assert summary.exists() != has_database
+    summary.unlink(missing_ok=True)
+    path = _checkpoint_of(first)
+    content = path.read_bytes()
+
+    with pytest.raises(af.exc.SearchException, match="cannot be resumed"):
+        fit(search_cls, settings, session=None, centre=30.0)
+
+    assert path.read_bytes() == content
+    assert not _moved_aside(first)
+
+    _, result, calls = fit(search_cls, settings, session=None)
+    assert calls < stops_after
+    assert result.log_likelihood == pytest.approx(expected.log_likelihood, abs=0.5)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("nautilus") is None, reason="requires nautilus"
+)
+def test_nautilus_ignores_a_checkpoint_it_does_not_resume_from(session, fit):
+    search_cls, settings = NAUTILUS
+    fit(search_cls, settings, session, stops_after=1700)
+    session.rollback()
+
+    _, result, _ = fit(
+        search_cls, {**settings, "checkpoint": False}, session, centre=30.0
+    )
+
+    expected = Analysis(centre=30.0).log_likelihood_function(result.instance)
+    assert result.log_likelihood == pytest.approx(expected)
+
+
 def test_other_data_are_fitted_from_scratch_without_the_checkpoint(session, fit):
     search_cls, settings = DYNESTY_STATIC
     first, _, _ = fit(search_cls, settings, session, stops_after=2500)
@@ -208,10 +258,3 @@ def test_a_damaged_checkpoint_is_moved_aside(
     assert np.isfinite(result.log_likelihood)
     (moved,) = _moved_aside(stopped)
     assert moved.read_bytes() == damaged
-
-
-@pytest.mark.parametrize("search_cls", [af.NSS, af.MultiStartAdam])
-def test_nothing_is_stored_for_a_resume_state_which_autofit_writes(session, search_cls):
-    paths = af.DatabasePaths(session=session, name="resume")
-
-    assert search_cls.resume_state.path(paths) is None

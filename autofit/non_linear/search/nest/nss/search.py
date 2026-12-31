@@ -174,7 +174,6 @@ class NSS(NonLinearSearch):
         _CHECKPOINT_FILENAME,
         loader=_load_checkpoint,
         probe=_read_checkpoint,
-        stored_if="stores_search_internal",
     )
 
     __identifier_fields__ = (
@@ -567,6 +566,14 @@ class NSS(NonLinearSearch):
         # `.completed` (`NonLinearSearch._complete_fit`), so a failure while the result
         # is processed leaves the run resumable.
         return search_internal
+
+    def best_of_resume_state(self, model):
+        """
+        The best of the live points in ``nss_checkpoint.pkl``. The dead points are all worse.
+        """
+        particles = _read_checkpoint(self.resume_state.path(self.paths))["state"].particles
+        i = int(np.argmax(particles.loglikelihood))
+        return np.array(particles.position[i]), float(particles.loglikelihood[i])
 
     @property
     def _nss_checkpoint_path(self) -> Optional[Path]:
