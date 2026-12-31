@@ -259,10 +259,9 @@ class SearchExecutionMixin:
     # same reason as ``NonLinearSearch._visualize_fit``.
     _check_completed_likelihood = False
 
-    def _how_to_fit_again(self, name: str) -> str:
+    def _how_to_fit_again(self) -> str:
         """
-        What the user can do so that a completed fit is not loaded but run again, where `name`
-        says what can be given another name.
+        What the user can do so that a completed fit is not loaded but run again.
         """
         from autofit.non_linear.paths.database import DatabasePaths
 
@@ -272,7 +271,7 @@ class SearchExecutionMixin:
 
         # The folder is restored from its .zip if only the folder is deleted.
         return (
-            f"To fit again, use another {name}, or delete both that folder and "
+            f"To fit again, use another name or unique_tag, or delete both that folder and "
             f"{self.paths._zip_path} (those which exist)."
         )
 
@@ -313,15 +312,16 @@ class SearchExecutionMixin:
             if raises:
                 raise SearchException(
                     f"The finished fit at {self.paths.output_path} does not match the data or "
-                    f"likelihood it is being reloaded for. "
-                    f"{self._how_to_fit_again(name='output name')}\n{e}"
+                    f"likelihood it is being reloaded for. Use another output name, or delete "
+                    f"{self.paths.parent.output_path} to fit again. Deleting the output of only "
+                    f"this factor is not enough: its later steps would be loaded unchecked.\n{e}"
                 ) from e
 
             self.logger.warning(
                 f"The result of the completed fit at {self.paths.output_path} is loaded, but "
                 f"it does not match the likelihood of this fit. The data, the settings of the "
                 f"analysis or the version of the code may be different. "
-                f"{self._how_to_fit_again(name='name or unique_tag')}\n\n"
+                f"{self._how_to_fit_again()}\n\n"
                 f"{textwrap.dedent(str(e)).strip()}"
             )
         except Exception as e:
