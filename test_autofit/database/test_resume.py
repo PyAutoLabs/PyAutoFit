@@ -208,10 +208,3 @@ def test_a_damaged_checkpoint_is_moved_aside(
     assert np.isfinite(result.log_likelihood)
     (moved,) = _moved_aside(stopped)
     assert moved.read_bytes() == damaged
-
-
-@pytest.mark.parametrize("search_cls", [af.NSS, af.MultiStartAdam])
-def test_nothing_is_stored_for_a_resume_state_which_autofit_writes(session, search_cls):
-    paths = af.DatabasePaths(session=session, name="resume")
-
-    assert search_cls.resume_state.path(paths) is None

@@ -73,9 +73,10 @@ class AbstractMultiStartGradient(NonLinearSearch):
     # ``FitException`` early return (numpy) and a failed traced assertion still return
     # ``-inf``. Normalising it is the A3 objective adapter's job, not A1's.
     invalid_value = float("inf")
-    # The dill written after every step is both the archive and the resume state.
+    # One file is both the archive and the resume state. A fit with a database has no
+    # archive, but writes the file to be able to resume.
     checkpointer = DillCheckpointer()
-    resume_state = checkpointer
+    resume_state = DillCheckpointer(stored_if="supports_checkpointing")
 
     __identifier_fields__ = ("clipper",)
 
@@ -1115,7 +1116,9 @@ class AbstractMultiStartGradient(NonLinearSearch):
         except FileNotFoundError:
             state = None
         except (TypeError, KeyError) as e:
-            quarantine_search_internal(ctx.paths, reason=e)
+            quarantine_search_internal(
+                ctx.paths, reason=e, stored_if=self.resume_state.stored_if
+            )
             state = None
 
         if state is None:
@@ -1370,9 +1373,22 @@ class AbstractMultiStartGradient(NonLinearSearch):
             batched_value_and_grad=batched_value_and_grad,
         )
 
+    def best_of_resume_state(self, model):
+        """
+        The best point of any start in ``search_internal.dill``, or ``None`` if no start had a
+        valid model yet or an entry is missing (``run`` then moves the file aside).
+        """
+        search_internal = self.resume_state.load(self.paths)
+        try:
+            best_params = np.asarray(search_internal["best_params"])
+            best_fom = float(search_internal["best_fom"])
+        except (TypeError, KeyError):
+            return None
+        return (best_params, best_fom) if np.isfinite(best_fom) else None
+
     def _restored_state(self, paths, step, optax, jnp) -> dict:
         """
-        The step loop's state restored from the archived ``search_internal`` of an
+        The step loop's state restored from the ``search_internal`` (``resume_state``) of an
         interrupted run (``search_internal["params"]`` mapped into the stepped
         coordinates). Raises what loading or reading it raises (``run`` falls back
         to ``_fresh_state``).
@@ -1381,7 +1397,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
         has_bijector = step.has_bijector
         scale_jnp = step.scale_jnp
 
-        search_internal = paths.load_search_internal()
+        search_internal = self.resume_state.load(paths)
 
         # ``search_internal["params"]`` is PHYSICAL, always — see the write
         # site below for why — so it is mapped into the stepped coordinates
@@ -1992,7 +2008,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
             # including final visualization and latents.
             #
             # Nothing is lost by skipping: the checkpoint is
-            # the checkpoint save (``ctx.update`` at an intermediate boundary, ``ctx.checkpointer.save`` at the terminal one), and the ``search_internal`` dict
+            # the checkpoint save (``ctx.update`` at an intermediate boundary, ``self.resume_state.save`` at the terminal one), and the ``search_internal`` dict
             # this loop just built (carrying ``stop_reason``, ``converged`` and
             # ``fom_history``) is what ``run`` returns and what that final
             # update is computed from.
@@ -2001,7 +2017,7 @@ class AbstractMultiStartGradient(NonLinearSearch):
             ):
                 ctx.update(search_internal)
             else:
-                ctx.checkpointer.save(ctx.paths, search_internal)
+                self.resume_state.save(ctx.paths, search_internal)
 
             if converged:
                 self.logger.info(

@@ -187,15 +187,14 @@ Per output kind:
 | `NullPaths` | no-op | `None` |
 | summary-only output (no `search_internal/`, e.g. `output.search_internal: false`) | n/a | `FileNotFoundError`, so `samples_from` and `Result.samples` use `samples.csv` |
 
-The resume state is separate. The backends of Dynesty, Nautilus and Emcee write their own file
-into the output folder of a fit with a database too, so a stopped fit resumes and a damaged file
+The resume state is separate. Dynesty, Nautilus, Emcee, NSS and MultiStart write it into the
+output folder of a fit with a database too, so a stopped fit resumes and a damaged file
 is moved aside, as without a database. So is one whose best point has another likelihood with the
-data of the fit which is about to resume from it (`FitContext._changed_likelihood`): a stopped fit
+data of the fit which is about to resume from it (`FitContext._check_likelihood_of_resume_state`): a stopped fit
 may have written no result to the database which could be compared, and a finished one may be run
 again with a new database. The file is kept when the fit completes, as there is no
 archive to replace it (`general.output.remove_files: true` deletes it with the rest of the
-folder). The resume states of NSS and MultiStart are written by autofit, so with a database they
-have none and a stopped fit starts again.
+folder).
 
 The aggregator never reads the archive: it rebuilds samples from `samples.csv` and
 `samples_info.json["class_path"]`, which A3 leaves unchanged (the golden fixtures in

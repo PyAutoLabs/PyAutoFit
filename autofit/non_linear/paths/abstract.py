@@ -128,10 +128,10 @@ The name of the analysis tag record, ``files/analysis_tag.json``.
 class AbstractPaths(ABC):
     stores_search_internal = True
     """
-    Whether the search's internal state (``autofit.non_linear.checkpoint``) is
-    stored on disk under ``search_internal/`` by autofit. ``NullPaths`` (no output) and
-    ``DatabasePaths`` (results live in the database) store none. The checkpoint files
-    of the backends are not part of this (``supports_checkpointing``).
+    Whether the archive of the search (``autofit.non_linear.checkpoint``) is stored on
+    disk under ``search_internal/``. ``NullPaths`` (no output) and ``DatabasePaths``
+    (results live in the database) store none. The files a stopped fit resumes from are
+    not part of this (``supports_checkpointing``).
     """
 
     has_timer = True
@@ -142,8 +142,8 @@ class AbstractPaths(ABC):
 
     supports_checkpointing = True
     """
-    Whether a backend may write and resume from its own checkpoint file under these
-    paths (Dynesty, Nautilus, Emcee). ``NullPaths`` (no output) does not.
+    Whether a search may write and resume from its checkpoint file under these paths
+    (Dynesty, Nautilus, Emcee, NSS, MultiStart). ``NullPaths`` (no output) does not.
     ``DatabasePaths`` does: the file is in the output folder.
     """
 
