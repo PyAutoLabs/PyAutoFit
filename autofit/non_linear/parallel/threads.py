@@ -5,11 +5,18 @@ numpy, scipy and scikit-learn each start a pool of threads, sized to every core 
 unless told otherwise. ``N`` worker processes then run ``N`` such pools on the same cores: on a
 large shared node, where a job is allocated only a few of the cores, the fit can be tens of times
 slower. So every worker PyAutoFit starts caps its own pools to
-``max(1, cores this process may use // N)`` before it does any work (``wrap_initializer``).
+``max(1, cores this process may use // N)`` before it does any work (``wrap_initializer``), and is
+started while this process is itself held at that cap (``starting_workers``).
 
 - **The cap is applied inside the worker**, by ``threadpoolctl``: the libraries are loaded before
-  the pool starts, so environment variables alone are read too late. The parent's pools are never
-  changed. The variables are also set in the worker, for a library it loads later.
+  the pool starts, so environment variables alone are read too late. The variables are also set
+  in the worker, for a library it loads later.
+- **The parent is held at the cap while it starts the workers**, then given its own threads back. A
+  forked worker has none of its parent's OpenBLAS threads, only their number, and OpenBLAS starts
+  them all again the first time that number is changed: capping the worker alone would give each
+  one a thread for every core, idle but counted against the user's process limit. A worker forked
+  from a held parent already has the right number, so nothing is changed in it and none start.
+  A spawned worker inherits nothing: it starts its threads as it imports NumPy, capped or not.
 - **A value the user set is respected** (``THREAD_VARIABLES``), even one which oversubscribes the
   cores; the search warns about that (``autofit.non_linear.search.runtime``). A value PyAutoNerves
   set (``PYAUTO_SETUP=cpu``, right for one process) is not the user's: PyAutoNerves names those it
@@ -22,6 +29,7 @@ import os
 import sys
 import warnings
 from collections import abc
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -154,11 +162,38 @@ def _set_variables(limit: int, user: Dict[str, int]):
             continue
         threads = _allowed(library, limit, user)
         current = _positive_int(os.environ.get(name))
+        if library == "numexpr":
+            if current is None and _set_by(library, user) is not None:
+                continue
+            # It starts at most 16 threads by default, and reports an error above its maximum.
+            maximum = _positive_int(os.environ.get("NUMEXPR_MAX_THREADS"))
+            threads = min(threads, maximum or 16)
         value = str(threads if current is None else min(current, threads))
         os.environ[name] = library_set[name] = value
 
     os.environ[LIBRARY_SET_VARIABLE] = ",".join(
         f"{name}={value}" for name, value in library_set.items()
+    )
+
+
+def _above_cap(controller, limit: int, user: Dict[str, int]) -> List[dict]:
+    """
+    The ``threadpoolctl`` description of each library which has more threads than it may use.
+    """
+    return [
+        info
+        for info in controller.info()
+        if (info["num_threads"] or 0) > _allowed(info["internal_api"], limit, user)
+    ]
+
+
+def _limited(controller, info: dict, limit: int, user: Dict[str, int]):
+    """
+    Limit one library to the threads it may use. This lasts until the object returned is exited
+    as a context manager, or for ever if it never is.
+    """
+    return controller.select(filepath=info["filepath"]).limit(
+        limits=_allowed(info["internal_api"], limit, user)
     )
 
 
@@ -170,28 +205,23 @@ def _cap(limit: int) -> List[str]:
     _set_variables(limit, user)
 
     controller = _controller()
-
-    def above_cap():
-        return [
-            info
-            for info in controller.info()
-            if (info["num_threads"] or 0) > _allowed(info["internal_api"], limit, user)
-        ]
-
-    for info in above_cap():
+    for info in _above_cap(controller, limit, user):
         # Not a `with` block, which would restore the threads on its exit.
-        controller.select(filepath=info["filepath"]).limit(
-            limits=_allowed(info["internal_api"], limit, user)
-        )
+        _limited(controller, info, limit, user)
 
     # Unlike the others, numexpr is not one of threadpoolctl's libraries.
     numexpr = sys.modules.get("numexpr")
     if numexpr is not None:
-        numexpr.set_num_threads(
-            min(numexpr.nthreads, _allowed("numexpr", limit, user))
-        )
+        allowed = min(numexpr.nthreads, _allowed("numexpr", limit, user))
+        # `nthreads` is the number it started with, so the number it had may be lower.
+        previous = numexpr.set_num_threads(allowed)
+        if previous < allowed:
+            numexpr.set_num_threads(previous)
 
-    return [f"{info['internal_api']}: {info['num_threads']}" for info in above_cap()]
+    return [
+        f"{info['internal_api']}: {info['num_threads']}"
+        for info in _above_cap(controller, limit, user)
+    ]
 
 
 def cap_worker_threads(limit: int):
@@ -249,6 +279,43 @@ def wrap_initializer(initializer, initargs, n_workers: int):
         initializer,
         tuple(initargs),
     )
+
+
+@contextmanager
+def starting_workers(n_workers: int):
+    """
+    Hold this process's BLAS pools at the cap of its ``n_workers`` while the block starts them, so
+    a forked worker is born with it, then give each pool back the threads it had.
+
+    A pool already at or below the cap is not touched. A failure to hold one is not an error: the
+    workers still cap themselves, but start idle threads as they do. So does a worker
+    ``multiprocessing.Pool`` starts later in place of one that died, by when the fit is failing
+    (``WatchedPool``).
+
+    Forking stops the parent's own OpenBLAS threads. Giving it back its number starts them again
+    at once, rather than at its next large calculation, so afterwards it runs those it ran before.
+    """
+    held = ExitStack()
+    try:
+        limit = blas_threads_per_worker(n_workers)
+        user = user_threads()
+        controller = _controller()
+        for info in _above_cap(controller, limit, user):
+            if info["user_api"] == "blas":
+                held.enter_context(_limited(controller, info, limit, user))
+    except Exception:
+        logger.debug("Could not hold the BLAS threads of the parent", exc_info=True)
+
+    try:
+        yield
+    finally:
+        try:
+            held.close()
+        except Exception as e:
+            logger.warning(
+                f"The BLAS threads of this process could not be restored after it started its "
+                f"workers ({e!r}), so its own calculations may be slower."
+            )
 
 
 @dataclass(frozen=True)

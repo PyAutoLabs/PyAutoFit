@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import pickle
 import time
+from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 
@@ -86,35 +87,60 @@ def slow_seen_threads(*_):
     return seen_threads()
 
 
+def os_threads(*_):
+    """
+    ``(pid, the threads the operating system runs for this process)``, idle ones included.
+    """
+    return os.getpid(), len(os.listdir("/proc/self/task"))
+
+
+def slow_os_threads(*_):
+    time.sleep(0.1)
+    return os_threads()
+
+
+needs_proc = pytest.mark.skipif(
+    not os.path.isdir("/proc/self/task"), reason="counts threads in /proc"
+)
+
+
 class _Job(AbstractJob):
+    def __init__(self, probe):
+        super().__init__()
+        self.probe = probe
+
     def perform(self, *_):
-        return slow_seen_threads()
+        return self.probe()
 
 
 class _Analysis(af.Analysis):
+    def __init__(self, probe):
+        super().__init__(use_jax=False)
+        self.probe = probe
+
     def log_likelihood_function(self, instance):
-        return seen_threads()[1]
+        return self.probe()[1]
 
 
-def _pool_factory():
+def _pool_factory(probe):
     pools = PoolFactory(af.Emcee(number_of_cores=4))
     try:
-        return pools().map(slow_seen_threads, range(8))
+        return pools().map(probe, range(8))
     finally:
         pools.close()
 
 
-def _sneaky():
-    with SneakyPool(4, slow_seen_threads, NullPaths()) as pool:
-        return list(pool.map(slow_seen_threads, range(4)))
+def _sneaky(probe):
+    with SneakyPool(4, probe, NullPaths()) as pool:
+        return list(pool.map(probe, range(4)))
 
 
-def _process():
-    return list(Process.run_jobs([_Job() for _ in range(8)], number_of_cores=5))
+def _process(probe):
+    return list(Process.run_jobs([_Job(probe) for _ in range(8)], number_of_cores=5))
 
 
-def _analysis_pool():
-    pool = AnalysisPool([_Analysis(use_jax=False) for _ in range(4)], n_cores=4)
+def _analysis_pool(probe):
+    pool = AnalysisPool([_Analysis(probe) for _ in range(4)], n_cores=4)
     try:
         # The sum of the four workers' threads.
         return [(None, pool(None) / 4)]
@@ -122,28 +148,99 @@ def _analysis_pool():
         pool.terminate()
 
 
-def _in_large_node(start_workers):
+every_pool = pytest.mark.parametrize(
+    "start_workers", [_pool_factory, _sneaky, _process, _analysis_pool]
+)
+
+
+def _in_large_node(start_workers, probe):
     before = raise_threads()
-    seen = start_workers()
+    seen = start_workers(probe)
     return before, seen, seen_threads()
 
 
-@pytest.mark.parametrize(
-    "start_workers", [_pool_factory, _sneaky, _process, _analysis_pool]
-)
+@every_pool
 def test_every_pool_caps_its_workers_and_not_the_parent(
     fresh_interpreter, start_workers
 ):
-    before, seen, after = fresh_interpreter(partial(_in_large_node, start_workers))
+    before, seen, after = fresh_interpreter(
+        partial(_in_large_node, start_workers, slow_seen_threads)
+    )
 
     assert before[1] == after[1] == 8
     assert before[0] not in {pid for pid, _ in seen}
     assert {n for _, n in seen} == {1}
 
 
+@needs_proc
+@every_pool
+def test_the_cap_starts_no_threads_in_a_worker(fresh_interpreter, start_workers):
+    """
+    Setting OpenBLAS's threads in a forked worker first starts one for every thread its parent
+    had, for NumPy's copy and SciPy's. On a large node that exceeds a user's process limit.
+    """
+    _, seen, _ = fresh_interpreter(
+        partial(_in_large_node, start_workers, slow_os_threads)
+    )
+
+    # Its own, and the one which feeds its results to a queue.
+    assert max(n for _, n in seen) <= 2
+
+
+def _blas_threads():
+    import threadpoolctl
+
+    info = threadpoolctl.threadpool_info()
+    return {library["num_threads"] for library in info if library["user_api"] == "blas"}
+
+
+def _failed_start():
+    raise_threads()
+    try:
+        with threads.starting_workers(4):
+            held = _blas_threads()
+            raise OSError("cannot fork")
+    except OSError:
+        return held, _blas_threads()
+
+
+def test_the_parent_gets_its_threads_back_if_the_workers_fail_to_start(
+    fresh_interpreter,
+):
+    assert fresh_interpreter(_failed_start) == ({1}, {8})
+
+
+class _ReplacedWorkers:
+    """
+    A pool each of whose workers does one job, so most start after the parent has its threads back.
+    """
+
+    def __call__(self, probe):
+        initializer, initargs = threads.wrap_initializer(None, None, 4)
+        with threads.starting_workers(4):
+            pool = multiprocessing.get_context("fork").Pool(
+                4, initializer=initializer, initargs=initargs, maxtasksperchild=1
+            )
+        with pool:
+            return pool.map(probe, range(12), chunksize=1)
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(), reason="needs fork"
+)
+def test_a_worker_which_replaces_another_is_capped(fresh_interpreter):
+    before, seen, after = fresh_interpreter(
+        partial(_in_large_node, _ReplacedWorkers(), slow_seen_threads)
+    )
+    assert len({pid for pid, _ in seen}) == 12
+    assert {n for _, n in seen} == {1}
+    assert before[1] == after[1] == 8
+
+
 class _RecordingAnalysis(af.ex.Analysis):
     """
-    Writes the threads of each process which evaluates its likelihood to a file named by its pid.
+    Writes the threads of each process which evaluates its likelihood to a file named by its pid:
+    those its libraries may use, and those the operating system runs for it (0 without /proc).
     """
 
     folder = None
@@ -151,7 +248,8 @@ class _RecordingAnalysis(af.ex.Analysis):
     def log_likelihood_function(self, instance):
         path = self.folder / str(os.getpid())
         if not path.exists():
-            path.write_text(str(seen_threads()[1]))
+            running = os_threads()[1] if os.path.isdir("/proc/self/task") else 0
+            path.write_text(f"{seen_threads()[1]} {running}")
         return super().log_likelihood_function(instance)
 
 
@@ -164,7 +262,8 @@ def _fit(search_cls, folder, kwargs):
         model=af.Model(af.ex.Gaussian), analysis=analysis
     )
     return os.getpid(), {
-        int(path.name): int(path.read_text()) for path in folder.iterdir()
+        int(path.name): [int(n) for n in path.read_text().split()]
+        for path in folder.iterdir()
     }
 
 
@@ -183,7 +282,8 @@ def test_a_parallel_search_evaluates_its_likelihood_with_one_thread(
 
     workers = {pid: n for pid, n in seen.items() if pid != parent}
     assert workers
-    assert set(workers.values()) == {1}
+    assert {allowed for allowed, _ in workers.values()} == {1}
+    assert max(running for _, running in workers.values()) <= 2
 
 
 def _store(value):
@@ -300,6 +400,7 @@ class _StubController:
     def __init__(self, obeys):
         self.obeys = obeys
         self.num_threads = 8
+        self.limits = []
 
     def info(self):
         return [
@@ -314,9 +415,17 @@ class _StubController:
     def select(self, filepath):
         return self
 
+    @contextmanager
+    def _limiter(self, before):
+        yield
+        self.num_threads = before
+
     def limit(self, limits):
+        self.limits.append(limits)
+        before = self.num_threads
         if self.obeys:
             self.num_threads = limits
+        return self._limiter(before)
 
 
 @pytest.fixture(name="own_environment")
@@ -365,14 +474,84 @@ def test_a_failed_cap_is_warned_about_and_the_initializer_still_runs(
     assert threads.blas_threads(4) is None
 
 
+def test_starting_workers_holds_only_a_pool_above_the_cap(monkeypatch):
+    controller = _StubController(obeys=True)
+    monkeypatch.setattr(threads, "_controller", lambda: controller)
+
+    with threads.starting_workers(4):
+        assert controller.num_threads == 1
+    assert controller.num_threads == 8
+    assert controller.limits == [1]
+
+    # At the cap already, e.g. because the user limited it: setting it would start its threads.
+    controller.num_threads = 1
+    with threads.starting_workers(4):
+        pass
+    assert controller.num_threads == 1
+    assert controller.limits == [1]
+
+    # Nothing is held below the value the user set.
+    controller.num_threads = 8
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "8")
+    with threads.starting_workers(4):
+        assert controller.num_threads == 8
+
+
+def test_workers_start_even_if_the_parent_cannot_be_held(monkeypatch):
+    def fail():
+        raise OSError("no such library")
+
+    monkeypatch.setattr(threads, "_controller", fail)
+    with threads.starting_workers(4):
+        started = True
+    assert started
+
+
+class _NumExpr:
+    """
+    numexpr's thread functions. ``nthreads`` is the number it started with and never changes.
+    """
+
+    def __init__(self, nthreads):
+        self.nthreads = self.current = nthreads
+
+    def set_num_threads(self, n):
+        previous, self.current = self.current, n
+        return previous
+
+
 def test_numexpr_is_capped(monkeypatch, own_environment):
-    calls = []
-    numexpr = SimpleNamespace(nthreads=8, set_num_threads=calls.append)
+    numexpr = _NumExpr(8)
     monkeypatch.setitem(threads.sys.modules, "numexpr", numexpr)
     monkeypatch.setattr(threads, "_controller", lambda: _StubController(obeys=True))
 
-    threads.cap_worker_threads(1)
-    assert calls == [1]
+    threads.cap_worker_threads(2)
+    assert numexpr.current == 2
+
+    # The user had lowered it.
+    numexpr.set_num_threads(1)
+    threads.cap_worker_threads(2)
+    assert numexpr.current == 1
+
+
+@pytest.mark.parametrize(
+    "variables, expected",
+    [
+        ({}, "16"),
+        ({"NUMEXPR_MAX_THREADS": "4"}, "4"),
+        # numexpr reads this itself.
+        ({"OMP_NUM_THREADS": "8"}, None),
+    ],
+)
+def test_the_numexpr_variable_is_not_above_its_maximum(
+    monkeypatch, own_environment, variables, expected
+):
+    monkeypatch.delenv("NUMEXPR_MAX_THREADS", raising=False)
+    monkeypatch.setattr(threads.os, "environ", {**os.environ, **variables})
+    monkeypatch.setattr(threads, "_controller", lambda: _StubController(obeys=True))
+
+    threads.cap_worker_threads(32)
+    assert threads.os.environ.get("NUMEXPR_NUM_THREADS") == expected
 
 
 # ------------------------------------------------------- the banner and the warnings

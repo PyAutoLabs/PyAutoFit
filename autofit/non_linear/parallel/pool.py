@@ -52,7 +52,7 @@ from .resources import (
     is_auto,
     validate_number_of_cores,
 )
-from .threads import BlasThreads, wrap_initializer
+from .threads import BlasThreads, starting_workers, wrap_initializer
 from .watched import WatchedPool
 
 logger = logging.getLogger(__name__)
@@ -598,7 +598,7 @@ class PoolFactory:
         )
 
         getattr(self.search, "logger", logger).info("...using pool")
-        with exit_held():
+        with starting_workers(n_cores), exit_held():
             pool = WatchedPool(fork_context().Pool(processes=n_cores, **pool_kwargs))
             self._created.append(pool)
         return pool

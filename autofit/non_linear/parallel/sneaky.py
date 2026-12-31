@@ -18,7 +18,7 @@ from .process import (
     _PickledResult,
     dead_worker_error,
 )
-from .threads import wrap_initializer
+from .threads import starting_workers, wrap_initializer
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +257,7 @@ class SneakyPool:
         ]
         self._closed = False
         try:
-            with exit_held():
+            with starting_workers(processes), exit_held():
                 for process in self.processes:
                     process.start()
         except BaseException:

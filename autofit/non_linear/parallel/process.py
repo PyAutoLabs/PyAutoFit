@@ -9,7 +9,7 @@ from multiprocessing.reduction import ForkingPickler
 from typing import Iterable
 
 from .context import fork_context
-from .threads import wrap_initializer
+from .threads import starting_workers, wrap_initializer
 
 logger = logging.getLogger(
     __name__
@@ -250,8 +250,9 @@ class Process(fork_context().Process):
             f"Running {total} jobs across {number_of_cores} processes"
         )
 
-        for process in processes:
-            process.start()
+        with starting_workers(len(processes)):
+            for process in processes:
+                process.start()
 
         logger.debug("Starting processes")
 
