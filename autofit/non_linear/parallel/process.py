@@ -9,6 +9,7 @@ from multiprocessing.reduction import ForkingPickler
 from typing import Iterable
 
 from .context import fork_context
+from .threads import wrap_initializer
 
 logger = logging.getLogger(
     __name__
@@ -221,6 +222,11 @@ class Process(fork_context().Process):
             )
 
         job_queue = fork_context().Queue()
+
+        # Each process caps its BLAS threads before it runs its own initializer.
+        initializer, initargs = wrap_initializer(
+            initializer, initargs, number_of_cores - 1
+        )
 
         processes = [
             cls(

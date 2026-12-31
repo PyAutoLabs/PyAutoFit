@@ -18,6 +18,7 @@ from .process import (
     _PickledResult,
     dead_worker_error,
 )
+from .threads import wrap_initializer
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +240,9 @@ class SneakyPool:
 
         if processes > 1 and prepare is not None:
             prepare()
+
+        # Each process caps its BLAS threads before it runs its own initializer.
+        initializer, initargs = wrap_initializer(initializer, initargs, processes)
 
         logger.info(f"Creating pool with {processes} processes")
         self._processes = [

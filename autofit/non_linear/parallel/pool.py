@@ -52,6 +52,7 @@ from .resources import (
     is_auto,
     validate_number_of_cores,
 )
+from .threads import BlasThreads, wrap_initializer
 from .watched import WatchedPool
 
 logger = logging.getLogger(__name__)
@@ -184,6 +185,9 @@ class ParallelResolution:
         The analysis's ``resources_per_eval()`` (``None`` when it declares none).
     is_jax
         Whether the analysis is JAX (the banner then reports the JAX device).
+    blas_threads
+        The BLAS threads of each worker (``threads.blas_threads``), set by the fit for its
+        banner; ``None`` for one worker or when they are not known.
     """
 
     requested: Union[int, str]
@@ -195,6 +199,7 @@ class ParallelResolution:
     cpus_per_eval: Optional[float] = None
     peak_rss_gb: Optional[float] = None
     is_jax: bool = False
+    blas_threads: Optional[BlasThreads] = None
 
     @property
     def reason_text(self) -> str:
@@ -225,7 +230,8 @@ class ParallelResolution:
         """
         The one INFO line a fit logs once its compute setup is resolved, e.g.
         ``Parallel: 64 workers (auto: detected cores)``, ``Parallel: 4 workers (requested 4)``
-        or ``Parallel: 1 worker (JAX on GPU: NVIDIA A100-SXM4-80GB)``.
+        or ``Parallel: 1 worker (JAX on GPU: NVIDIA A100-SXM4-80GB)``. With ``blas_threads`` it
+        is e.g. ``Parallel: 4 workers x 1 BLAS thread (requested 4; OpenBLAS, capped from 236)``.
 
         The compute setup is not repeated here (the fit's ``Setup:`` line reports it);
         ``search.summary`` and ``files/parallel.json`` still record ``setup_id``.
@@ -243,6 +249,10 @@ class ParallelResolution:
             detail = f"requested {self.requested}"
         else:
             detail = f"auto: {self.reason_text}"
+
+        if self.blas_threads is not None:
+            workers += f" x {self.blas_threads.count_text}"
+            detail += f"; {self.blas_threads.reason_text}"
 
         return f"Parallel: {self.number_of_cores} {workers} ({detail})"
 
@@ -562,7 +572,8 @@ class PoolFactory:
         A ``fork_context().Pool`` of ``n_cores`` workers, or ``None`` when the fit runs
         on one core (no pool at all: a ``Pool(1)`` would push every likelihood call
         through a forked worker). It is wrapped in a ``WatchedPool``, whose ``map`` raises
-        a ``JobError`` when a worker dies rather than waiting forever for its job.
+        a ``JobError`` when a worker dies rather than waiting forever for its job. Each worker
+        caps its BLAS threads before it runs ``initializer`` (``threads.wrap_initializer``).
 
         Parameters
         ----------
@@ -581,6 +592,10 @@ class PoolFactory:
             return None
 
         self.prepare_for_fork()
+
+        pool_kwargs["initializer"], pool_kwargs["initargs"] = wrap_initializer(
+            pool_kwargs.get("initializer"), pool_kwargs.get("initargs"), n_cores
+        )
 
         getattr(self.search, "logger", logger).info("...using pool")
         with exit_held():

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import autofit as af
+from autofit.non_linear.parallel import threads
 from autonerves.conf import with_config
 
 pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
@@ -319,8 +320,11 @@ def test__multi_core_passes_watched_sampler_pool(monkeypatch):
         search.fit(model=model, analysis=analysis)
 
     assert captured["number_of_cores"] == 2
-    assert captured["initializer"] is nautilus_search._initialize_worker
-    assert len(captured["initargs"]) == 1
+    # The worker caps its threads, then runs the search's own initializer.
+    assert captured["initializer"] is threads._initialize_worker
+    _, initializer, initargs = captured["initargs"]
+    assert initializer is nautilus_search._initialize_worker
+    assert len(initargs) == 1
 
     pool = captured["pool"]
 

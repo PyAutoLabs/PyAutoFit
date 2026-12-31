@@ -27,6 +27,7 @@ from autofit.non_linear.checkpoint import (
     quarantine_search_internal,
 )
 from autofit.non_linear.parallel import fork_context
+from autofit.non_linear.parallel.threads import wrap_initializer
 from autofit.non_linear.parallel.watched import (
     WatchedPool,
     is_result_lost,
@@ -950,14 +951,19 @@ class Nautilus(NonLinearSearch):
             if prepare_for_fork is not None:
                 prepare_for_fork()
 
+            # Each worker caps its BLAS threads before it runs nautilus's initializer.
+            initializer, initargs = wrap_initializer(
+                _initialize_worker, (fitness.call_wrap,), pools.number_of_cores
+            )
+
             with exit_held():
                 # A plain pool blocks forever as it is stopped if a killed worker
                 # held one of its locks, e.g. after SIGTERM to the process group.
                 worker_pool = WatchedPool(
                     fork_context().Pool(
                         pools.number_of_cores,
-                        initializer=_initialize_worker,
-                        initargs=(fitness.call_wrap,),
+                        initializer=initializer,
+                        initargs=initargs,
                     )
                 )
                 # Stopped with the fit's other pools if the exit comes before the

@@ -17,7 +17,7 @@ import pytest
 
 import autofit as af
 from autofit.non_linear.parallel import pool as pool_module
-from autofit.non_linear.parallel import resources
+from autofit.non_linear.parallel import resources, threads
 from autofit.non_linear.parallel import (
     PoolFactory,
     check_factor_search_cores,
@@ -31,11 +31,14 @@ pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
 @pytest.fixture(autouse=True)
 def fake_machine(monkeypatch):
     """
-    A fake 64-core machine with 120 GB available, and no forking allowed.
+    A fake 64-core machine with 120 GB available, 64 BLAS threads and no forking allowed.
     """
     monkeypatch.setattr(pool_module, "detected_cores", lambda: 64)
     monkeypatch.setattr(resources, "detected_cores", lambda: 64)
     monkeypatch.setattr(pool_module, "available_memory_gb", lambda: 120.0)
+    monkeypatch.setattr(
+        threads, "blas_threads", lambda n: threads.BlasThreads("OpenBLAS", 1, 64)
+    )
 
     def no_fork(*args, **kwargs):
         raise AssertionError("must not fork")
@@ -392,7 +395,8 @@ def test_fit_logs_one_banner_after_modify_before_fit_and_writes_parallel_json(
 
     banners = _banner_records(caplog)
     assert [r.getMessage() for r in banners] == [
-        "Parallel: 64 workers (auto: detected cores)"
+        "Parallel: 64 workers x 1 BLAS thread "
+        "(auto: detected cores; OpenBLAS, capped from 64)"
     ]
     starts = [r.getMessage() for r in caplog.records
               if r.getMessage().startswith("Starting non-linear search")]

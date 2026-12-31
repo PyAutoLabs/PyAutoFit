@@ -1,0 +1,457 @@
+"""
+The BLAS / OpenMP threads of worker processes (``autofit.non_linear.parallel.threads``).
+
+A test which starts workers does so in a fresh interpreter (``call_in_fresh_interpreter``), as
+this pytest process usually has JAX threads. There, the BLAS pools are first raised to 8 threads,
+as on a large node, while the job is allocated 4 cores.
+"""
+import logging
+import multiprocessing
+import os
+import pickle
+import time
+from functools import partial
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import autofit as af
+from autofit.non_linear.analysis.multiprocessing import AnalysisPool
+from autofit.non_linear.parallel import (
+    AbstractJob,
+    PoolFactory,
+    Process,
+    SneakyPool,
+    resources,
+    threads,
+)
+from autofit.non_linear.parallel.pool import ParallelResolution
+from autofit.non_linear.paths.null import NullPaths
+from autofit.non_linear.search import runtime
+from autonerves import conf
+
+pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
+
+VARIABLES = (*threads.THREAD_VARIABLES, "BLIS_NUM_THREADS")
+
+
+@pytest.fixture(autouse=True)
+def four_cores(monkeypatch):
+    """
+    A job allocated 4 cores, with no thread variable set.
+    """
+    for name in (*VARIABLES, threads.LIBRARY_SET_VARIABLE):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "4")
+    monkeypatch.setattr(resources, "detected_cores", lambda: 4)
+    monkeypatch.setattr(threads, "_worker_limit", None)
+
+
+@pytest.fixture(name="warnings_on")
+def make_warnings_on():
+    parallel = conf.instance["general"]["parallel"]
+    parallel["warn_environment_variables"] = True
+    yield
+    parallel["warn_environment_variables"] = False
+
+
+def raise_threads(n=8):
+    """
+    Give this process's pools ``n`` threads each, and return how many it has.
+    """
+    import threadpoolctl
+
+    threadpoolctl.threadpool_limits(n)
+    return seen_threads()
+
+
+def seen_threads(*_):
+    """
+    ``(pid, the largest pool)`` of this process, after it has used BLAS.
+    """
+    import threadpoolctl
+
+    np.ones((200, 200)) @ np.ones((200, 200))
+    info = threadpoolctl.threadpool_info()
+    assert any(library["user_api"] == "blas" for library in info)
+    return os.getpid(), max(library["num_threads"] for library in info)
+
+
+def slow_seen_threads(*_):
+    """
+    ``seen_threads``, slow enough that no worker does the work of another.
+    """
+    time.sleep(0.1)
+    return seen_threads()
+
+
+class _Job(AbstractJob):
+    def perform(self, *_):
+        return slow_seen_threads()
+
+
+class _Analysis(af.Analysis):
+    def log_likelihood_function(self, instance):
+        return seen_threads()[1]
+
+
+def _pool_factory():
+    pools = PoolFactory(af.Emcee(number_of_cores=4))
+    try:
+        return pools().map(slow_seen_threads, range(8))
+    finally:
+        pools.close()
+
+
+def _sneaky():
+    with SneakyPool(4, slow_seen_threads, NullPaths()) as pool:
+        return list(pool.map(slow_seen_threads, range(4)))
+
+
+def _process():
+    return list(Process.run_jobs([_Job() for _ in range(8)], number_of_cores=5))
+
+
+def _analysis_pool():
+    pool = AnalysisPool([_Analysis(use_jax=False) for _ in range(4)], n_cores=4)
+    try:
+        # The sum of the four workers' threads.
+        return [(None, pool(None) / 4)]
+    finally:
+        pool.terminate()
+
+
+def _in_large_node(start_workers):
+    before = raise_threads()
+    seen = start_workers()
+    return before, seen, seen_threads()
+
+
+@pytest.mark.parametrize(
+    "start_workers", [_pool_factory, _sneaky, _process, _analysis_pool]
+)
+def test_every_pool_caps_its_workers_and_not_the_parent(
+    fresh_interpreter, start_workers
+):
+    before, seen, after = fresh_interpreter(partial(_in_large_node, start_workers))
+
+    assert before[1] == after[1] == 8
+    assert before[0] not in {pid for pid, _ in seen}
+    assert {n for _, n in seen} == {1}
+
+
+class _RecordingAnalysis(af.ex.Analysis):
+    """
+    Writes the threads of each process which evaluates its likelihood to a file named by its pid.
+    """
+
+    folder = None
+
+    def log_likelihood_function(self, instance):
+        path = self.folder / str(os.getpid())
+        if not path.exists():
+            path.write_text(str(seen_threads()[1]))
+        return super().log_likelihood_function(instance)
+
+
+def _fit(search_cls, folder, kwargs):
+    raise_threads()
+    os.environ["PYAUTO_TEST_MODE"] = "1"
+    analysis = _RecordingAnalysis(data=np.full(100, 5.0), noise_map=np.ones(100))
+    analysis.folder = folder
+    search_cls(name=f"threads_{search_cls.__name__}", number_of_cores="auto", **kwargs).fit(
+        model=af.Model(af.ex.Gaussian), analysis=analysis
+    )
+    return os.getpid(), {
+        int(path.name): int(path.read_text()) for path in folder.iterdir()
+    }
+
+
+@pytest.mark.parametrize(
+    "search_cls, kwargs",
+    [
+        (af.Nautilus, {"n_live": 50}),
+        (af.DynestyStatic, {"nlive": 50}),
+        (af.Emcee, {"nwalkers": 10, "nsteps": 5}),
+    ],
+)
+def test_a_parallel_search_evaluates_its_likelihood_with_one_thread(
+    fresh_interpreter, tmp_path, search_cls, kwargs
+):
+    parent, seen = fresh_interpreter(partial(_fit, search_cls, tmp_path, kwargs))
+
+    workers = {pid: n for pid, n in seen.items() if pid != parent}
+    assert workers
+    assert set(workers.values()) == {1}
+
+
+def _store(value):
+    os.environ["STORED"] = value
+
+
+def _stored_and_threads(_):
+    return os.environ["STORED"], slow_seen_threads()[1]
+
+
+def _pool_with_start_method(method):
+    raise_threads()
+    # A spawned worker does not inherit the 8 threads, but sizes its pools to the machine.
+    initializer, initargs = threads.wrap_initializer(_store, ("stored",), 2)
+    with multiprocessing.get_context(method).Pool(
+        2, initializer=initializer, initargs=initargs
+    ) as pool:
+        return threads.blas_threads_per_worker(2), pool.map(_stored_and_threads, range(4))
+
+
+@pytest.mark.parametrize("method", multiprocessing.get_all_start_methods())
+def test_the_cap_and_the_own_initializer_run_for_every_start_method(
+    fresh_interpreter, method
+):
+    limit, seen = fresh_interpreter(partial(_pool_with_start_method, method))
+
+    assert limit == 2
+    assert {stored for stored, _ in seen} == {"stored"}
+    assert max(n for _, n in seen) <= 2
+
+
+def test_wrap_initializer():
+    initializer, initargs = threads.wrap_initializer(_store, ("a",), 2)
+    assert pickle.loads(pickle.dumps((initializer, initargs))) == (initializer, initargs)
+    assert initargs == (2, _store, ("a",))
+
+    assert threads.wrap_initializer(None, None, 8)[1] == (1, None, ())
+    # `Process` accepts one argument which is not in a tuple.
+    assert threads.wrap_initializer(_store, 3, 1)[1] == (4, _store, (3,))
+
+
+def test_blas_threads_per_worker(monkeypatch):
+    assert [threads.blas_threads_per_worker(n) for n in (1, 2, 3, 4, 64)] == [4, 2, 1, 1, 1]
+
+    # The workers of a search run by a worker share that worker's threads.
+    monkeypatch.setattr(threads, "_worker_limit", 2)
+    assert threads.blas_threads_per_worker(2) == 1
+
+
+# ------------------------------------------------------- whose value a variable is
+
+
+def test_user_threads(monkeypatch):
+    monkeypatch.setenv("OMP_NUM_THREADS", "4,2")
+    monkeypatch.setenv("MKL_NUM_THREADS", "")
+    monkeypatch.setenv("NUMEXPR_NUM_THREADS", "many")
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "4")
+    assert threads.user_threads() == {"OMP_NUM_THREADS": 4, "OPENBLAS_NUM_THREADS": 4}
+
+    monkeypatch.setenv(
+        threads.LIBRARY_SET_VARIABLE, "OPENBLAS_NUM_THREADS=4,OMP_NUM_THREADS=8"
+    )
+    # OMP_NUM_THREADS is no longer what the library set, so the user changed it.
+    assert threads.user_threads() == {"OMP_NUM_THREADS": 4}
+
+
+def _capped_worker(environment):
+    """
+    The threads and variables of a worker with a limit of 1, given ``environment``.
+    """
+    raise_threads()
+    os.environ.update(environment)
+    threads.cap_worker_threads(1)
+    return seen_threads()[1], {name: os.environ.get(name) for name in VARIABLES}
+
+
+def test_a_value_the_user_set_is_respected(fresh_interpreter):
+    # The user's OMP_NUM_THREADS is what OpenBLAS reads when it has no variable of its own.
+    seen, variables = fresh_interpreter(partial(_capped_worker, {"OMP_NUM_THREADS": "3"}))
+    assert seen == 3
+    assert variables["OMP_NUM_THREADS"] == "3"
+    assert variables["OPENBLAS_NUM_THREADS"] == "3"
+    assert variables["VECLIB_MAXIMUM_THREADS"] == "1"
+
+
+def test_a_value_the_library_set_is_capped(fresh_interpreter):
+    names = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+    environment = {name: "4" for name in names}
+    environment[threads.LIBRARY_SET_VARIABLE] = ",".join(f"{name}=4" for name in names)
+
+    seen, variables = fresh_interpreter(partial(_capped_worker, environment))
+    assert seen == 1
+    assert {variables[name] for name in names} == {"1"}
+
+
+def _cap_two_threads_to_four():
+    raise_threads(2)
+    threads.cap_worker_threads(4)
+    return seen_threads()[1]
+
+
+def test_a_pool_is_never_made_larger(fresh_interpreter):
+    assert fresh_interpreter(_cap_two_threads_to_four) == 2
+
+
+# ----------------------------------------------- failures are logged and stop nothing
+
+
+class _StubController:
+    """
+    One OpenBLAS library with 8 threads, which obeys its limit only if ``obeys``.
+    """
+
+    def __init__(self, obeys):
+        self.obeys = obeys
+        self.num_threads = 8
+
+    def info(self):
+        return [
+            {
+                "user_api": "blas",
+                "internal_api": "openblas",
+                "num_threads": self.num_threads,
+                "filepath": "x",
+            }
+        ]
+
+    def select(self, filepath):
+        return self
+
+    def limit(self, limits):
+        if self.obeys:
+            self.num_threads = limits
+
+
+@pytest.fixture(name="own_environment")
+def make_own_environment(monkeypatch):
+    """
+    Undo the variables a cap applied in this process sets.
+    """
+    monkeypatch.setattr(threads.os, "environ", dict(os.environ))
+
+
+def test_a_library_which_ignores_the_cap_is_warned_about(
+    monkeypatch, own_environment, caplog
+):
+    monkeypatch.setattr(threads, "_controller", lambda: _StubController(obeys=True))
+    threads.cap_worker_threads(1)
+    assert not caplog.records
+
+    monkeypatch.setattr(threads, "_controller", lambda: _StubController(obeys=False))
+    threads.cap_worker_threads(1)
+
+    (record,) = caplog.records
+    assert record.levelno == logging.WARNING
+    assert "openblas: 8" in record.getMessage()
+    for name in threads.THREAD_VARIABLES:
+        assert name in record.getMessage()
+
+
+def test_a_failed_cap_is_warned_about_and_the_initializer_still_runs(
+    monkeypatch, own_environment, caplog
+):
+    def fail():
+        raise OSError("no such library")
+
+    monkeypatch.setattr(threads, "_controller", fail)
+
+    ran = []
+    initializer, initargs = threads.wrap_initializer(ran.append, (1,), 4)
+    initializer(*initargs)
+
+    assert ran == [1]
+    (record,) = caplog.records
+    assert "no such library" in record.getMessage()
+    assert "OPENBLAS_NUM_THREADS" in record.getMessage()
+
+    # The banner's probe of the parent fails quietly.
+    assert threads.blas_threads(4) is None
+
+
+def test_numexpr_is_capped(monkeypatch, own_environment):
+    calls = []
+    numexpr = SimpleNamespace(nthreads=8, set_num_threads=calls.append)
+    monkeypatch.setitem(threads.sys.modules, "numexpr", numexpr)
+    monkeypatch.setattr(threads, "_controller", lambda: _StubController(obeys=True))
+
+    threads.cap_worker_threads(1)
+    assert calls == [1]
+
+
+# ------------------------------------------------------- the banner and the warnings
+
+
+def _banner(n_workers):
+    return ParallelResolution(
+        requested=n_workers,
+        number_of_cores=n_workers,
+        reason="requested",
+        blas_threads=threads.blas_threads(n_workers),
+    ).banner
+
+
+def test_banner_reports_the_threads_of_each_worker(monkeypatch):
+    monkeypatch.setattr(threads, "_controller", lambda: _StubController(obeys=True))
+
+    assert _banner(4) == (
+        "Parallel: 4 workers x 1 BLAS thread (requested 4; OpenBLAS, capped from 8)"
+    )
+    assert _banner(2) == (
+        "Parallel: 2 workers x 2 BLAS threads (requested 2; OpenBLAS, capped from 8)"
+    )
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    assert _banner(4) == (
+        "Parallel: 4 workers x 8 BLAS threads "
+        "(requested 4; OpenBLAS, set by OMP_NUM_THREADS)"
+    )
+
+
+def _resolve(number_of_cores):
+    search = SimpleNamespace(number_of_cores=number_of_cores)
+    return runtime.resolve_fit_parallel(search=search, analysis=None)
+
+
+def test_one_process_probes_and_caps_nothing(monkeypatch):
+    def fail():
+        raise AssertionError("must not look at the threads")
+
+    monkeypatch.setattr(threads, "blas_threads", lambda n: fail())
+    monkeypatch.setattr(threads, "cap_worker_threads", lambda n: fail())
+
+    assert _resolve(1).banner == "Parallel: 1 worker (requested 1)"
+
+
+def test_only_user_values_which_oversubscribe_are_warned_about(
+    monkeypatch, warnings_on, caplog
+):
+    # Nothing set by the user: the workers cap themselves, so there is nothing to warn about.
+    runtime.warn_if_threads_oversubscribed(4)
+
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "2")
+    runtime.warn_if_threads_oversubscribed(2)
+    runtime.warn_if_threads_oversubscribed(1)
+    runtime.warn_if_threads_oversubscribed("auto")
+    assert not caplog.records
+
+    runtime.warn_if_threads_oversubscribed(4)
+    (record,) = caplog.records
+    assert "OPENBLAS_NUM_THREADS=2" in record.getMessage()
+    assert "export OPENBLAS_NUM_THREADS=1" in record.getMessage()
+
+
+def test_a_blas_library_which_cannot_be_capped_is_warned_about(
+    monkeypatch, warnings_on, caplog
+):
+    monkeypatch.setattr(threads, "_controller", lambda: SimpleNamespace(info=list))
+
+    _resolve(1)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    _resolve(4)
+    (record,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "export VECLIB_MAXIMUM_THREADS=1" in record.getMessage()
+
+    # The user has followed that advice.
+    caplog.clear()
+    for name in threads.THREAD_VARIABLES:
+        monkeypatch.setenv(name, "1")
+    _resolve(4)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

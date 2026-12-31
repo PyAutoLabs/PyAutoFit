@@ -14,7 +14,7 @@ import autofit.graphical as g
 from autofit import exc
 from autofit.graphical.declarative.factor.analysis import FactorCallable
 from autofit.non_linear.parallel import pool as pool_module
-from autofit.non_linear.parallel import setup_id_of
+from autofit.non_linear.parallel import setup_id_of, threads
 
 pytestmark = pytest.mark.filterwarnings("ignore::FutureWarning")
 
@@ -158,6 +158,9 @@ def test_runtime_gates_check_setup_agreement():
 def test_whole_graph_fit_banner_reports_the_agreed_setup(monkeypatch, caplog, tmp_path):
     monkeypatch.setenv("PYAUTO_TEST_MODE", "2")
     monkeypatch.setattr(pool_module, "detected_cores", lambda: 8)
+    monkeypatch.setattr(
+        threads, "blas_threads", lambda n: threads.BlasThreads("OpenBLAS", 1, 8)
+    )
 
     class _FitAnalysis(_Analysis):
         def log_likelihood_function(self, instance):
@@ -179,7 +182,7 @@ def test_whole_graph_fit_banner_reports_the_agreed_setup(monkeypatch, caplog, tm
 
     banners = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Parallel:")]
     assert banners == [
-        "Parallel: 8 workers (auto: detected cores)"
+        "Parallel: 8 workers x 1 BLAS thread (auto: detected cores; OpenBLAS, capped from 8)"
     ]
 
 
