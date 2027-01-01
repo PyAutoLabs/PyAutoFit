@@ -1,3 +1,5 @@
+import copy
+import functools
 import importlib.util
 import json
 import multiprocessing
@@ -437,6 +439,14 @@ def _sleepy_likelihood(args):
     return args
 
 
+def _brief_likelihood(args):
+    """
+    As `_sleepy_likelihood`, but only slow enough that a map of 40 outlasts several polls.
+    """
+    time.sleep(0.02)
+    return args
+
+
 def _ignored(*args):
     raise AssertionError("the mapped function must be ignored")
 
@@ -584,7 +594,7 @@ def test__likelihood_pool_healthy_map_completes(monkeypatch):
     if "fork" not in multiprocessing.get_all_start_methods():
         pytest.skip("requires the fork start method")
 
-    monkeypatch.setattr(nautilus_search, "LIKELIHOOD_POOL_POLL_INTERVAL", 0.1)
+    monkeypatch.setattr(nautilus_search, "LIKELIHOOD_POOL_POLL_INTERVAL", 0.05)
 
     # ``forkserver``, not ``fork``: the likelihood pickles, and forking this (by now
     # JAX-threaded) pytest process can deadlock a worker (PyAutoLabs/PyAutoFit#1828).
@@ -592,7 +602,7 @@ def test__likelihood_pool_healthy_map_completes(monkeypatch):
     pool = context.Pool(
         2,
         initializer=initialize_worker,
-        initargs=(_sleepy_likelihood,),
+        initargs=(_brief_likelihood,),
     )
 
     try:
@@ -737,13 +747,20 @@ def _identity(x):
     return x
 
 
-def _nautilus_bound(rng=None):
+def _nautilus_bound():
     """
     A real nautilus bound around the peak of `_corner_likelihood`.
+
+    It is computed once. Drawing changes a bound, so each caller has a copy, whose random
+    numbers start where those of a newly computed one do.
     """
+    return copy.deepcopy(_computed_nautilus_bound())
+
+
+@functools.lru_cache(maxsize=None)
+def _computed_nautilus_bound():
     from nautilus.bounds.neural import NautilusBound
 
-    rng = np.random.default_rng(1) if rng is None else rng
     points = np.random.default_rng(0).random((400, 3))
     log_l = np.array([_corner_likelihood(point) for point in points])
 
@@ -754,7 +771,7 @@ def _nautilus_bound(rng=None):
         np.log(0.25),
         n_networks=1,
         neural_network_kwargs={"max_iter": 5},
-        rng=rng,
+        rng=np.random.default_rng(1),
     )
 
 
@@ -769,8 +786,6 @@ class _RecordingPool:
         self.calls = []
 
     def map(self, func, iterable):
-        import copy
-
         items = list(iterable)
         self.calls.append((func, items))
         return [copy.deepcopy(func)(item) for item in items]

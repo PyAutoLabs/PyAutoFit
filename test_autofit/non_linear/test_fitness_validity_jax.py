@@ -201,7 +201,8 @@ def test__minimizers_that_follow_the_gradient_do_not_apply_it(search_cls, reject
 def test__nautilus_samples_no_invalid_point():
     pytest.importorskip("nautilus")
 
-    search = af.Nautilus(n_live=50, n_batch=20, n_like_max=400, seed=1)
+    # One network for each bound, as training them takes nearly all of the time.
+    search = af.Nautilus(n_live=50, n_batch=20, n_like_max=400, n_networks=1, seed=1)
     result = search.fit(model=_model(), analysis=Analysis(use_jax=True))
 
     x, y, z, w = np.array(result.samples.parameter_lists).T

@@ -102,6 +102,27 @@ def make_fit(monkeypatch):
     return fit
 
 
+@pytest.fixture(name="uninterrupted_fits", scope="module")
+def make_uninterrupted_fits():
+    return {}
+
+
+@pytest.fixture(name="uninterrupted")
+def make_uninterrupted(fit, uninterrupted_fits):
+    """
+    The log likelihood and the number of likelihood calls of a fit which is not stopped, to
+    compare the others with. It is seeded, so it is run once for each search.
+    """
+
+    def uninterrupted(search_cls, settings):
+        if search_cls not in uninterrupted_fits:
+            _, result, calls = fit(search_cls, settings, session=None, name="new")
+            uninterrupted_fits[search_cls] = result.log_likelihood, calls
+        return uninterrupted_fits[search_cls]
+
+    return uninterrupted
+
+
 def _checkpoint_of(search):
     return search.paths.search_internal_path / search.resume_state.filename
 
@@ -112,8 +133,10 @@ def _moved_aside(search):
 
 
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
-def test_a_stopped_fit_resumes(session, fit, search_cls, settings, stops_after):
-    _, _, calls = fit(search_cls, settings, session=None, name="new")
+def test_a_stopped_fit_resumes(
+    session, fit, uninterrupted, search_cls, settings, stops_after
+):
+    _, calls = uninterrupted(search_cls, settings)
 
     stopped, result, _ = fit(search_cls, settings, session, stops_after=stops_after)
     assert result is None
@@ -163,13 +186,13 @@ def test_a_checkpoint_of_other_data_is_refused(
 @pytest.mark.parametrize("search_cls, settings, stops_after", SEARCHES)
 @pytest.mark.parametrize("has_database", [True, False])
 def test_a_fit_without_a_database_refuses_a_checkpoint_of_other_data(
-    session, fit, search_cls, settings, stops_after, has_database
+    session, fit, uninterrupted, search_cls, settings, stops_after, has_database
 ):
     """
     The folder has no result of the first fit which could be compared: that fit had a database,
     or was killed before its first result.
     """
-    _, expected, _ = fit(search_cls, settings, session=None, name="new")
+    expected, _ = uninterrupted(search_cls, settings)
 
     first, _, _ = fit(
         search_cls,
@@ -191,7 +214,7 @@ def test_a_fit_without_a_database_refuses_a_checkpoint_of_other_data(
 
     _, result, calls = fit(search_cls, settings, session=None)
     assert calls < stops_after
-    assert result.log_likelihood == pytest.approx(expected.log_likelihood, abs=0.5)
+    assert result.log_likelihood == pytest.approx(expected, abs=0.5)
 
 
 @pytest.mark.skipif(

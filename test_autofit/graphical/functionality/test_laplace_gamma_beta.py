@@ -20,6 +20,22 @@ from autofit.messages.truncated_normal import TruncatedNormalMessage
 x, y = g.variables("x, y")
 
 
+def normal_logpdf(x, loc=0.0, scale=1.0):
+    """
+    ``stats.norm.logpdf``, bit for bit, without the checks of its arguments. The projections call
+    it many thousands of times for a few points, where the checks take most of the time.
+    """
+    return -(((x - loc) / scale) ** 2) / 2.0 - np.log(np.sqrt(2 * np.pi)) - np.log(scale)
+
+
+def test__normal_logpdf():
+    rng = np.random.default_rng(1)
+    x, loc = rng.normal(0.0, 5.0, (2, 10000))
+    scale = 10.0 ** rng.uniform(-3.0, 3.0, 10000)
+    assert np.array_equal(normal_logpdf(x, loc, scale), stats.norm.logpdf(x, loc, scale))
+    assert normal_logpdf(4.0, 1.5, 0.3) == stats.norm.logpdf(4.0, 1.5, 0.3)
+
+
 def project(function, cavity, optimiser=None, **factor_kwargs):
     factor = g.Factor(function, *cavity, name="factor", **factor_kwargs)
     dist = MeanField(cavity)
@@ -38,7 +54,7 @@ def density_of_logit(u, message):
 
 
 def density_of_normal(u, message):
-    return stats.norm.logpdf(u, message.mean, message.std)
+    return normal_logpdf(u, message.mean, message.std)
 
 
 COORDINATES = {
@@ -81,14 +97,14 @@ def assert_moments(projection, cavity, expected, tol):
 
 
 GAMMA_FACTORS = [
-    lambda x: stats.norm.logpdf(1.0, x, 0.5),
-    lambda x: stats.norm.logpdf(4.0, x, 1.0),
+    lambda x: normal_logpdf(1.0, x, 0.5),
+    lambda x: normal_logpdf(4.0, x, 1.0),
     # A count of 3 above a background of 2
     lambda x: 3 * np.log(x + 2) - x,
 ]
 BETA_FACTORS = [
-    lambda x: stats.norm.logpdf(0.3, x, 0.2),
-    lambda x: stats.norm.logpdf(0.9, x, 0.05),
+    lambda x: normal_logpdf(0.3, x, 0.2),
+    lambda x: normal_logpdf(0.9, x, 0.05),
     # 5 of 7 trials, a tenth of which are reported wrongly
     lambda x: 5 * np.log(0.05 + 0.9 * x) + 2 * np.log(0.95 - 0.9 * x),
 ]
@@ -167,7 +183,7 @@ def test__laplace_alone_is_exact_for_the_family(alpha):
     [
         (
             {x: GammaMessage(3.0, 1.0), y: NormalMessage(1.0, 1.0)},
-            lambda x, y: stats.norm.logpdf(3.0, x + y, 0.5),
+            lambda x, y: normal_logpdf(3.0, x + y, 0.5),
         ),
         (
             {x: GammaMessage(3.0, 1.0), y: BetaMessage(2.0, 3.0)},
@@ -189,7 +205,7 @@ def test__two_parameters(cavity, function):
         # Along a curve, as x + y is known well
         (
             {x: GammaMessage(1.0, 1.0), y: NormalMessage(1.0, 1.0)},
-            lambda x, y: stats.norm.logpdf(3.0, x + y, 0.1),
+            lambda x, y: normal_logpdf(3.0, x + y, 0.1),
         ),
         # A Poisson count of zero, whose y is far from a Gaussian given x
         (
@@ -232,7 +248,7 @@ def test__scale_of_two_other_variables(change):
     }
 
     def function(x, y, z):
-        return stats.norm.logpdf(z, y, x) * (1 + change)
+        return normal_logpdf(z, y, x) * (1 + change)
 
     dist = MeanField(cavity)
     projection, status = af.LaplaceOptimiser().optimise(
@@ -241,7 +257,7 @@ def test__scale_of_two_other_variables(change):
 
     # With y and z integrated out
     u = np.linspace(-40, 6, 200001)
-    weights = u - np.exp(u) + stats.norm.logpdf(1.0, 0.0, np.sqrt(10 + np.exp(2 * u)))
+    weights = u - np.exp(u) + normal_logpdf(1.0, 0.0, np.sqrt(10 + np.exp(2 * u)))
     log_norm = np.log(np.sum(np.exp(weights)) * (u[1] - u[0]))
     weights = np.exp(weights) / np.sum(np.exp(weights))
     mean = weights @ np.exp(u)
@@ -261,14 +277,14 @@ def test__scale_of_a_variable_with_two_peaks(width):
     wide, and has to be followed to where it is narrow.
     """
     projection, status = project(
-        lambda s, m: stats.norm.logpdf(1.0, m**2, width * s + 1e-3),
+        lambda s, m: normal_logpdf(1.0, m**2, width * s + 1e-3),
         {x: GammaMessage(1.0, 1.0), y: NormalMessage(0.0, 1.0)},
     )
     u, m = np.linspace(-14.0, 4.0, 1201)[:, None], np.linspace(0.0, 6.0, 40001)
     s = np.exp(u)
     # Half of the plane, as the density is even in `m`
     weights = 2 * np.exp(
-        stats.norm.logpdf(1.0, m**2, width * s + 1e-3) + stats.norm.logpdf(m) - s + u
+        normal_logpdf(1.0, m**2, width * s + 1e-3) + normal_logpdf(m) - s + u
     )
     total = weights.sum()
     mean = (weights * s).sum() / total
@@ -301,7 +317,7 @@ def test__scale_of_a_variable_with_peaks_of_different_widths(
 
     projection, status = project(
         lambda s, m: special.logsumexp(
-            log_weights + stats.norm.logpdf(m, centres, widths * s + 1e-3)
+            log_weights + normal_logpdf(m, centres, widths * s + 1e-3)
         ),
         {x: GammaMessage(1.0, 1.0), y: NormalMessage(0.0, 1.0)},
     )
@@ -309,7 +325,7 @@ def test__scale_of_a_variable_with_peaks_of_different_widths(
     s = np.exp(np.linspace(-25.0, 4.0, 20001))[:, None]
     variances = (widths * s + 1e-3) ** 2
     weights = s * np.exp(
-        log_weights - s + stats.norm.logpdf(centres, 0.0, np.sqrt(1 + variances))
+        log_weights - s + normal_logpdf(centres, 0.0, np.sqrt(1 + variances))
     )
     weights /= weights.sum()
     means = centres / (1 + variances)
@@ -336,8 +352,8 @@ def test__scale_of_a_variable_with_peaks_that_move():
     def log_density(s, m):
         width = 0.1 * s + 1e-3
         return np.logaddexp(
-            stats.norm.logpdf(m, np.sin(3 * s) + 0.1, width),
-            stats.norm.logpdf(m, -1.0 - s, width),
+            normal_logpdf(m, np.sin(3 * s) + 0.1, width),
+            normal_logpdf(m, -1.0 - s, width),
         )
 
     projection, status = project(
@@ -345,7 +361,7 @@ def test__scale_of_a_variable_with_peaks_that_move():
     )
     u, m = np.linspace(-9.0, 3.5, 2001)[:, None], np.linspace(-9.0, 5.0, 8001)
     s = np.exp(u)
-    weights = np.exp(log_density(s, m) + stats.norm.logpdf(m) - s + u)
+    weights = np.exp(log_density(s, m) + normal_logpdf(m) - s + u)
     weights /= weights.sum()
     mean_s, mean_m = (weights * s).sum(), (weights * m).sum()
 
@@ -365,7 +381,7 @@ def test__scale_of_a_variable_with_peaks_that_move():
     "function",
     [
         lambda z: -0.5 * np.sum((np.diff(np.log(z)) / 0.05) ** 2),
-        lambda z: stats.norm.logpdf(4.05, np.mean(z), 0.03),
+        lambda z: normal_logpdf(4.05, np.mean(z), 0.03),
     ],
 )
 def test__a_large_array_that_is_not_independent(n, function):
@@ -384,14 +400,14 @@ def test__more_elements_than_the_hessian_takes():
     dist = MeanField({x: GammaMessage(np.full(n, 2.0), np.full(n, 0.5))})
     projection, status = af.LaplaceOptimiser().optimise(
         FactorApproximation(
-            g.Factor(lambda x: np.sum(stats.norm.logpdf(3.0, x, 1.0)), x),
+            g.Factor(lambda x: np.sum(normal_logpdf(3.0, x, 1.0)), x),
             dist,
             dist,
             dist,
         )
     )
     _, mean, variance = exact(
-        lambda x: stats.norm.logpdf(3.0, x, 1.0), {x: GammaMessage(2.0, 0.5)}, 200001
+        lambda x: normal_logpdf(3.0, x, 1.0), {x: GammaMessage(2.0, 0.5)}, 200001
     )
 
     assert status.success
@@ -403,13 +419,13 @@ def test__more_elements_than_the_hessian_takes():
     "message, function",
     [
         # The width of the likelihood in x is far below that of the message
-        (GammaMessage(2.0, 0.02), lambda x: stats.norm.logpdf(1.0, x, 0.05)),
-        (BetaMessage(1.0, 1.0), lambda x: stats.norm.logpdf(0.9, x, 0.01)),
-        (BetaMessage(1.0, 1.0), lambda x: stats.norm.logpdf(0.5, x, 0.003)),
+        (GammaMessage(2.0, 0.02), lambda x: normal_logpdf(1.0, x, 0.05)),
+        (BetaMessage(1.0, 1.0), lambda x: normal_logpdf(0.9, x, 0.01)),
+        (BetaMessage(1.0, 1.0), lambda x: normal_logpdf(0.5, x, 0.003)),
         # The density of log x is far from a parabola within a step of the search
-        (GammaMessage(0.2, 1.0), lambda x: stats.norm.logpdf(4.0, x, 1.0)),
+        (GammaMessage(0.2, 1.0), lambda x: normal_logpdf(4.0, x, 1.0)),
         # x rounds to 1 in the tail
-        (BetaMessage(1.0, 0.2), lambda x: stats.norm.logpdf(0.9, x, 0.05)),
+        (BetaMessage(1.0, 0.2), lambda x: normal_logpdf(0.9, x, 0.05)),
     ],
 )
 def test__hard_searches(message, function):
@@ -427,7 +443,7 @@ def test__quadrature_that_does_not_apply_is_reported(caplog):
     """
     cavity = {v: GammaMessage(1.0, 1.0) for v in g.variables("p, q, r, s")}
     factor = g.Factor(
-        lambda *args: stats.norm.logpdf(6.0, sum(args), 0.5), *cavity, name="factor"
+        lambda *args: normal_logpdf(6.0, sum(args), 0.5), *cavity, name="factor"
     )
     dist = MeanField(cavity)
     optimiser = af.LaplaceOptimiser()
@@ -517,7 +533,7 @@ def test__moments_projection():
         y: TruncatedNormalMessage(1.0, 1.0, lower_limit=0.0, upper_limit=np.inf),
     }
     projection, status = project(
-        lambda x, y: stats.norm.logpdf(2.0, x * y, 0.5),
+        lambda x, y: normal_logpdf(2.0, x * y, 0.5),
         cavity,
         af.LaplaceOptimiser(projection="moments"),
     )
