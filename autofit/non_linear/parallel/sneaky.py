@@ -168,9 +168,15 @@ class SneakyProcess(Process):
 
         The process continues to execute until a StopCommand is passed.
         This occurs when the SneakyMap goes out of scope.
+
+        If `profiling.parallel_profile` is on in the general config, the process is
+        profiled and its profile is written to the `profile` folder of the search's
+        output when it stops.
         """
 
-        if conf.instance["general"]["profiling"]["parallel_profile"]:
+        parallel_profile = conf.instance["general"]["profiling"]["parallel_profile"]
+
+        if parallel_profile:
             pr = cProfile.Profile()
             pr.enable()
 
@@ -190,7 +196,7 @@ class SneakyProcess(Process):
         self.logger.debug("terminating process {}".format(self.name))
         self.job_queue.close()
 
-        if conf.instance["general"]["test"]["parallel_profile"]:
+        if parallel_profile:
             try:
                 os.makedirs(self.paths.profile_path)
             except FileExistsError:
@@ -200,11 +206,6 @@ class SneakyProcess(Process):
 
             pr.dump_stats(sneaky_path)
             pr.disable()
-
-    def open_profiler(self):
-        if conf.instance["general"]["test"]["parallel_profile"]:
-            pr = cProfile.Profile()
-            pr.enable()
 
 
 class SneakyPool:
