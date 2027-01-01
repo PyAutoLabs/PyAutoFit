@@ -284,6 +284,10 @@ model.add_assertion(model.sigma > 5.0)
 model.add_assertion(model.centre > model.normalization)
 ```
 
+An MCMC or maximum likelihood search starts at points near the centre of every prior. If an assertion excludes that
+centre, the search raises an error which says so. Change the priors so that their centres meet the assertion, or pass
+the search `initializer=af.InitializerPrior()`, which draws its start points from the whole of the priors.
+
 The customized model can be inspected by printing its `info` attribute.
 
 ```python

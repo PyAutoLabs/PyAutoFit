@@ -1,6 +1,7 @@
 import os
 from random import random
 
+import numpy as np
 import pytest
 
 import autofit as af
@@ -418,3 +419,118 @@ class TestRejectedDraws:
 
         assert len(calls) == 2501 and len(parameter_lists) == 1
         assert len([r for r in caplog.records if "all rejected" in r.message]) == 2
+
+
+class TestUnmetAssertion:
+    """
+    A ball around the centres of the priors which an assertion excludes has no start point, so to
+    draw from it would never end.
+    """
+
+    LIMIT = 10_000
+
+    @staticmethod
+    def make_model(upper_limit=10.0):
+        model = af.Model(af.ex.Gaussian)
+        model.centre = af.UniformPrior(lower_limit=0.0, upper_limit=100.0)
+        model.normalization = af.UniformPrior(lower_limit=0.0, upper_limit=50.0)
+        model.sigma = af.UniformPrior(lower_limit=0.0, upper_limit=upper_limit)
+        return model
+
+    @classmethod
+    def draw(cls, initializer, model):
+        """
+        Draw 4 points, with the fitness of a fit on NumPy. To draw far more than the limit
+        fails, as the code without one never ended.
+        """
+        generate = initializer._generate_unit_parameter_list
+        n_drawn = 0
+
+        def count_and_generate(model):
+            nonlocal n_drawn
+            n_drawn += 1
+            assert n_drawn <= 5 * cls.LIMIT, "the draws do not end"
+            return generate(model)
+
+        initializer._generate_unit_parameter_list = count_and_generate
+
+        def fitness(parameters):
+            model.instance_from_vector(vector=parameters)
+            return -float(np.sum(parameters))
+
+        _, parameter_lists, _ = initializer.samples_from_model(
+            total_points=4,
+            model=model,
+            fitness=fitness,
+            paths=af.DirectoryPaths(),
+            rng=np.random.default_rng(1),
+        )
+        return parameter_lists, n_drawn
+
+    @pytest.mark.parametrize(
+        "make_initializer",
+        [
+            lambda model: af.Emcee().initializer,
+            lambda model: af.InitializerParamBounds({model.sigma: (5.0, 6.0)}),
+        ],
+    )
+    def test__raises_and_names_the_assertion(self, make_initializer):
+        model = self.make_model()
+        # Met by half of the points, so it is not the one to name.
+        model.add_assertion(model.centre > 2.0 * model.normalization)
+        model.add_assertion(model.sigma < 4.5)
+
+        with pytest.raises(
+            af.exc.InvalidStartException,
+            match=f"the assertion on sigma is not met by any of the {self.LIMIT}",
+        ):
+            self.draw(make_initializer(model), model)
+
+    def test__raises_for_part_of_a_chained_assertion(self):
+        model = self.make_model()
+        model.add_assertion((2.0 < model.sigma) < 4.5)
+
+        with pytest.raises(af.exc.InvalidStartException, match="sigma"):
+            self.draw(af.Emcee().initializer, model)
+
+    def test__raises_in_test_mode(self, monkeypatch):
+        monkeypatch.setenv("PYAUTO_TEST_MODE", "1")
+        model = self.make_model()
+        model.add_assertion(model.sigma < 4.5, name="narrow")
+
+        with pytest.raises(af.exc.InvalidStartException, match="'narrow'"):
+            self.draw(af.Emcee().initializer, model)
+
+    def test__a_ball_which_meets_the_assertion_starts(self):
+        model = self.make_model(upper_limit=9.0)
+        model.add_assertion(model.sigma < 4.5)
+
+        parameter_lists, _ = self.draw(af.Emcee().initializer, model)
+
+        assert len(parameter_lists) == 4
+        assert all(parameters[2] < 4.5 for parameters in parameter_lists)
+
+    def test__draws_from_the_whole_of_the_priors_start(self):
+        model = self.make_model()
+        model.add_assertion(model.sigma < 4.5)
+
+        parameter_lists, _ = self.draw(af.InitializerPrior(), model)
+
+        assert all(parameters[2] < 4.5 for parameters in parameter_lists)
+
+    def test__assertions_which_are_only_rarely_met_together_go_on(self):
+        """
+        Seven parameters in a given order: each assertion is met by half of the points of the
+        ball, and all of them by one in 5,040, so more points than the limit are drawn.
+        """
+        model = af.Collection(
+            [af.UniformPrior(lower_limit=0.0, upper_limit=1.0) for _ in range(7)]
+        )
+        priors = model.priors_ordered_by_id
+        for lower, upper in zip(priors, priors[1:]):
+            model.add_assertion(lower < upper)
+
+        parameter_lists, n_drawn = self.draw(af.Emcee().initializer, model)
+
+        assert n_drawn > self.LIMIT
+        assert all(list(p) == sorted(p) for p in parameter_lists)

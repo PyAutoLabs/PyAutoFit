@@ -56,7 +56,8 @@ class InitializerException(Exception):
 
 class InvalidStartException(InitializerException, FitException):
     """
-    Raised when an initializer with fixed start points has no point that can be fitted.
+    Raised when an initializer has no start point that can be fitted: its points are fixed, or
+    an assertion of the model is not met in the part of the priors it draws from.
     """
 
 

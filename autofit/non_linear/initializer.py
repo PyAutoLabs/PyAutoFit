@@ -6,6 +6,7 @@ from typing import Dict, Tuple, List, Optional
 
 import numpy as np
 
+from autonerves import conf
 from autofit import exc
 from autofit.non_linear.test_mode import is_test_mode
 from autofit.non_linear.paths.abstract import AbstractPaths
@@ -41,7 +42,13 @@ class RejectedDraws:
     # A warning is logged each time this many points in a row are rejected.
     warning_interval = 1000
 
-    def __init__(self, limit: Optional[int], fitness=None):
+    def __init__(
+        self,
+        limit: Optional[int],
+        fitness=None,
+        model: Optional[AbstractPriorModel] = None,
+        unmet_assertion_limit: Optional[int] = None,
+    ):
         """
         Counts the points in a row which an initializer draws and cannot use, so that a
         fit does not wait for ever, or without a message, for a point that it can start at.
@@ -53,16 +60,88 @@ class RejectedDraws:
             or ``None`` for no limit.
         fitness
             The ``Fitness``, if there is one, which can say if a point is outside the valid models.
+        model
+            The model the points are drawn for, whose assertions ``unmet_assertion_limit`` is about.
+        unmet_assertion_limit
+            The number of points after which an ``InvalidStartException`` is raised if one of the
+            assertions of the model is not met by any of them, or ``None`` for no limit. Each
+            assertion is looked at alone, as many which are easy to meet can together reject nearly
+            every point: one point in 40,000 has eight parameters in a given order.
         """
         self.limit = limit
         self.fitness = fitness
+        self.model = model
+        self.unmet_assertion_limit = unmet_assertion_limit
         self.count = 0
+        # The assertions which no point has met so far.
+        self._unmet = (
+            self._single_assertions() if unmet_assertion_limit is not None else []
+        )
 
     def accept(self):
         self.count = 0
+        self._unmet = []
+
+    def _single_assertions(self) -> list:
+        """
+        The assertions of the model, with a chained one (``a < b < c``) as its parts.
+        """
+        if (
+            not hasattr(self.model, "gathered_assertions")
+            or conf.instance["general"]["test"]["exception_override"]
+        ):
+            return []
+
+        single, assertions = [], list(self.model.gathered_assertions())
+        while assertions:
+            assertion = assertions.pop(0)
+            if hasattr(assertion, "assertion_1"):
+                assertions += [assertion.assertion_1, assertion.assertion_2]
+            else:
+                single.append(assertion)
+        return single
+
+    def _is_unmet(self, assertion, parameter_list: List[float]) -> bool:
+        try:
+            return not self.model.assertions_satisfied_from_vector(
+                parameter_list, assertions=[assertion]
+            )
+        except Exception as e:
+            # It is not known, so the assertion is not blamed.
+            logger.debug("an assertion was not checked: %s", e)
+            return False
+
+    def _name_of(self, assertion) -> str:
+        name = getattr(assertion, "name", "")
+        if name:
+            return f"the assertion '{name}'"
+        paths = [
+            ".".join(map(str, self.model.path_for_prior(prior) or ()))
+            for prior in getattr(assertion, "priors_ordered_by_id", [])
+        ]
+        return f"the assertion on {' and '.join(filter(None, paths)) or 'the model'}"
 
     def reject(self, parameter_list: List[float]):
         self.count += 1
+
+        if self._unmet:
+            self._unmet = [
+                assertion
+                for assertion in self._unmet
+                if self._is_unmet(assertion, parameter_list)
+            ]
+            if self._unmet and self.count >= self.unmet_assertion_limit:
+                raise exc.InvalidStartException(
+                    f"The search cannot start: {self._name_of(self._unmet[0])} is not met by "
+                    f"any of the {self.count} start points drawn. The last one is "
+                    f"{[float(value) for value in parameter_list]}. The initializer draws them "
+                    "from a part of the priors: `af.InitializerBall`, the default of the MCMC "
+                    "and maximum likelihood searches, from near the centre of every prior. "
+                    "Change the priors so that their centres meet the assertion, or pass the "
+                    "search an initializer which starts where it is met: "
+                    "`af.InitializerParamBounds` with a range for each parameter, or "
+                    "`af.InitializerPrior()`, which draws from the whole of the priors."
+                )
 
         if self.limit is not None and self.count >= self.limit:
             raise exc.InvalidStartException(
@@ -96,6 +175,19 @@ class AbstractInitializer(ABC):
     # The number of rejected points in a row at which an exception is raised. ``None`` is no
     # limit, for the initializers which draw a new random point every time.
     max_rejected_draws: Optional[int] = None
+
+    # The number of points after which an exception is raised if an assertion of the model is not
+    # met by any of them. ``None`` is no limit, for the draws from the whole of the priors. Those
+    # from a part of it never meet an assertion which holds elsewhere.
+    max_unmet_assertion_draws: Optional[int] = None
+
+    def _rejected_draws(self, model: AbstractPriorModel, fitness=None) -> RejectedDraws:
+        return RejectedDraws(
+            limit=self.max_rejected_draws,
+            fitness=fitness,
+            model=model,
+            unmet_assertion_limit=self.max_unmet_assertion_draws,
+        )
 
     @abstractmethod
     def _generate_unit_parameter_list(self, model):
@@ -175,7 +267,7 @@ class AbstractInitializer(ABC):
         unit_parameter_lists = []
         parameter_lists = []
         figures_of_merit_list = []
-        rejected = RejectedDraws(limit=self.max_rejected_draws, fitness=fitness)
+        rejected = self._rejected_draws(model=model, fitness=fitness)
 
         with SneakyPool(n_cores, fitness, paths) as sneaky_pool:
             logger.info(f"Generating initial samples of model using {n_cores} cores")
@@ -248,7 +340,7 @@ class AbstractInitializer(ABC):
         unit_parameter_lists = []
         parameter_lists = []
         figures_of_merit_list = []
-        rejected = RejectedDraws(limit=self.max_rejected_draws, fitness=fitness)
+        rejected = self._rejected_draws(model=model, fitness=fitness)
 
         logger.info(f"Generating initial samples of model using JAX LH Function cores")
 
@@ -309,7 +401,7 @@ class AbstractInitializer(ABC):
         unit_parameter_lists = []
         parameter_lists = []
         figure_of_merit_list = []
-        rejected = RejectedDraws(limit=self.max_rejected_draws)
+        rejected = self._rejected_draws(model=model)
         parameter_list = []
 
         point_index = 0
@@ -336,6 +428,8 @@ class AbstractInitializer(ABC):
 
 
 class InitializerParamBounds(AbstractInitializer):
+    max_unmet_assertion_draws = 10_000
+
     def __init__(
         self,
         parameter_dict: Dict[Prior, Tuple[float, float]],
@@ -774,6 +868,8 @@ class InitializerPrior(Initializer):
 
 
 class InitializerBall(Initializer):
+    max_unmet_assertion_draws = 10_000
+
     def __init__(self, lower_limit: float, upper_limit: float):
         """
         The Initializer creates the initial set of samples in non-linear parameter space that can be passed into a
@@ -784,6 +880,10 @@ class InitializerBall(Initializer):
 
         The InitializerBall class generates the samples in a small compact volume or 'ball' in parameter space, which is
         the recommended initialization strategy for the MCMC `NonLinearSearch` Emcee.
+
+        If no point of the ball meets an assertion of the model (e.g. `sigma < 4.5` where the prior of `sigma` is
+        uniform between 0.0 and 10.0, so that the default ball is between 4.9 and 5.1), an `InvalidStartException`
+        is raised after `max_unmet_assertion_draws` points.
 
         Parameters
         ----------
