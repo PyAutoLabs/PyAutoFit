@@ -129,7 +129,7 @@ class AbstractDynesty(NonLinearSearch, ABC):
         sample: str = "auto",
         bootstrap: Optional[int] = None,
         enlarge: Optional[float] = None,
-        walks: int = 5,
+        walks: int = 30,
         facc: float = 0.2,
         slices: int = 5,
         fmove: float = 0.9,
@@ -167,6 +167,10 @@ class AbstractDynesty(NonLinearSearch, ABC):
             Method used to approximately bound the prior using the current set of live points.
         sample
             Method used to sample uniformly within the likelihood constraint.
+        walks
+            The number of steps of the random walk that proposes each new point. Dynesty only walks if
+            `sample="rwalk"`, which `sample="auto"` chooses for models of 10 to 20 free parameters. It is part of the
+            search's identifier for every model, so a fit with another value is output to another folder.
         maxcall
             Maximum number of likelihood evaluations.
         iterations_per_full_update

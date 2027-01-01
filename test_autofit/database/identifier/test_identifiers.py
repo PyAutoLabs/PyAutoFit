@@ -404,7 +404,7 @@ def test_dynesty_static():
         "bootstrap",
         "enlarge",
         "walks",
-        "5",
+        "30",
         "facc",
         "0.2",
         "slices",
@@ -416,6 +416,21 @@ def test_dynesty_static():
     ]
 
 
+def test_dynesty_walks_5_keeps_the_identifier_of_the_old_default():
+    """
+    `walks` was 5 by default up to the end of 2026. A search which passes 5 resumes a fit
+    which that default started; one on the new default has an identifier of its own.
+    """
+    old_static = "d75351d847c453ff56e2a64b2d071d6f"
+    old_dynamic = "d39dcd32c65eb17c624b91343a46ee17"
+
+    assert str(Identifier(af.DynestyStatic(walks=5))) == old_static
+    assert str(Identifier(af.DynestyDynamic(walks=5))) == old_dynamic
+
+    assert str(Identifier(af.DynestyStatic())) != old_static
+    assert str(Identifier(af.DynestyDynamic())) != old_dynamic
+
+
 def test_integer_keys():
     assert str(Identifier({1: 1}))
 
@@ -424,7 +439,8 @@ def test_nested_sampler_identifiers_unchanged_by_clipper():
     """
     The clipper entering the MLE search identifiers (PyAutoFit#1493) must not
     re-key any nested sampler: these hash lists were captured on main before
-    the change and pin the archived nested-sampling results' directories.
+    the change and pin the archived nested-sampling results' directories. Dynesty's
+    `walks` was 5 then, and changed on purpose.
     """
     assert Identifier(af.Nautilus()).hash_list == [
         "Nautilus",
@@ -454,7 +470,7 @@ def test_nested_sampler_identifiers_unchanged_by_clipper():
         "enlarge",
         "bootstrap",
         "walks",
-        "5",
+        "30",
         "facc",
         "0.2",
         "slices",
