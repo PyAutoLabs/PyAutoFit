@@ -100,29 +100,60 @@ def test_nested_factor():
     assert grad[c] == pytest.approx(3)
 
 
-# def test_nested_factor_jax():
-#     def func(a, b):
-#         a0 = a[0]
-#         c = a[1]["c"]
-#         return a0 * c * b
-#
-#     a, b, c = graph.variables("a, b, c")
-#
-#     f = func((1, {"c": 2}), 3)
-#     values = {a: 1.0, b: 3.0, c: 2.0}
-#
-#     pytest.importorskip("jax")
-#
-#     factor = graph.Factor(func, (a, {"c": c}), b, vjp=True)
-#
-#     assert factor(values) == pytest.approx(f)
-#
-#     fval, grad = factor.func_gradient(values)
-#
-#     assert fval == pytest.approx(f)
-#     assert grad[a] == pytest.approx(6)
-#     assert grad[b] == pytest.approx(2)
-#     assert grad[c] == pytest.approx(3)
+def test_nested_factor_jax():
+    pytest.importorskip("jax")
+
+    def func(a, b):
+        a0 = a[0]
+        c = a[1]["c"]
+        return a0 * c * b
+
+    a, b, c = graph.variables("a, b, c")
+
+    f = func((1, {"c": 2}), 3)
+    values = {a: 1.0, b: 3.0, c: 2.0}
+
+    factor = graph.Factor(func, (a, {"c": c}), b, vjp=True)
+
+    assert factor(values) == pytest.approx(f)
+
+    fval, grad = factor.func_gradient(values)
+
+    assert fval == pytest.approx(f)
+    assert grad[a] == pytest.approx(6)
+    assert grad[b] == pytest.approx(2)
+    assert grad[c] == pytest.approx(3)
+
+
+def test_vjp_gradient_is_that_of_the_numerical_default(x):
+    pytest.importorskip("jax")
+
+    def func(x):
+        return (x**2).sum()
+
+    values = {x: np.array([1.0, 2.0, 3.0])}
+
+    fval, grad = graph.Factor(func, x, vjp=True).func_gradient(values)
+    numerical_fval, numerical_grad = graph.Factor(func, x).func_gradient(values)
+
+    assert fval == pytest.approx(numerical_fval)
+    assert np.allclose(grad[x], numerical_grad[x], rtol=0, atol=1e-6)
+
+
+def test_a_given_factor_vjp_is_used(x):
+    def func(x):
+        return (x**2).sum()
+
+    def factor_vjp(x):
+        return func(x), lambda cotangent: (2 * x * cotangent,)
+
+    factor = graph.Factor(func, x, vjp=True, factor_vjp=factor_vjp)
+
+    assert factor._factor_vjp is factor_vjp
+
+    _, grad = factor.func_gradient({x: np.array([1.0, 2.0, 3.0])})
+
+    assert np.allclose(grad[x], [2.0, 4.0, 6.0])
 
 
 class TestFactorGraph:
