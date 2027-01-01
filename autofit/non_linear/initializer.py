@@ -44,6 +44,13 @@ class AssertionCheck:
     n_draws = 10_000_000
     batch = 100_000
 
+    # How far inside the range the corners are: this fraction of it, and at least this unit
+    # value. Without it the rounding of a prior can put a corner outside of the range, where an
+    # assertion which touches it is met. A fit which needs a point nearer to the end than this
+    # does not start in practice.
+    corner_margin = 1.0e-9
+    min_unit_margin = 1.0e-13
+
     # An assertion on more parameters than this has too many corners, and is not checked.
     max_priors = 12
 
@@ -59,12 +66,14 @@ class AssertionCheck:
         which is rarely met is not impossible, as a fit starts after enough draws, so it is
         looked for in two ways:
 
-        - At the corners of the range of its parameters. Comparisons of parameters, and of their
-          sums and differences, have their extremes there, so for them the answer is exact.
+        - Just inside the corners of the range of its parameters. Comparisons of parameters, and
+          of their sums and differences, have their extremes at the corners.
         - At ``n_draws`` random points, for an assertion with its extremes elsewhere.
 
-        Each assertion is looked at alone. Many which are each easy to meet can together reject
-        nearly every point: one point in 40,000 has eight parameters in a given order.
+        Each assertion, and each part of a chained one, is looked at alone. Many which are each
+        easy to meet can together reject nearly every point: one point in 40,000 has eight
+        parameters in a given order. Those which can each be met but never together (``a > 2``
+        and ``a < 1``) are therefore not found.
 
         Parameters
         ----------
@@ -126,7 +135,7 @@ class AssertionCheck:
             return True
 
         ends = [
-            [prior.value_for(unit) for unit in unit_range]
+            [prior.value_for(unit) for unit in self._inside(*unit_range)]
             for prior, unit_range in zip(priors, ranges)
         ]
         corners = np.array(list(itertools.product(*ends)))
@@ -145,6 +154,17 @@ class AssertionCheck:
             if self._is_any_met(assertion, arguments):
                 return True
         return False
+
+    def _inside(self, lower: float, upper: float) -> Tuple[float, float]:
+        """
+        The ends of a range of unit values, moved into it by the margin.
+        """
+        width = upper - lower
+        if width == 0.0:
+            return lower, upper
+        margin = max(self.corner_margin, self.min_unit_margin / abs(width))
+        margin = min(margin, 0.5) * width
+        return lower + margin, upper - margin
 
     def _is_any_met(self, assertion, arguments) -> bool:
         with np.errstate(all="ignore"):
@@ -960,7 +980,8 @@ class InitializerBall(Initializer):
 
         If no point of the ball meets an assertion of the model (e.g. `sigma < 4.5` where the prior of `sigma` is
         uniform between 0.0 and 10.0, so that the default ball is between 4.9 and 5.1), an `InvalidStartException`
-        is raised.
+        is raised. Assertions which can each be met in the ball, but not together, are not found: the draws go on,
+        with a warning for every 1000 points.
 
         Parameters
         ----------

@@ -6,6 +6,7 @@ import pytest
 
 import autofit as af
 from autonerves import conf
+from autofit.non_linear.initializer import AssertionCheck
 
 
 class MockFitness:
@@ -538,7 +539,7 @@ class TestUnmetAssertion:
         However few they are: each of these fits starts, after enough draws.
         """
         model = self.make_model()
-        model.add_assertion(model.sigma < 4.9 + 1.0e-12)
+        model.add_assertion(model.sigma < 4.9 + 1.0e-8)
         assert not self.is_impossible(af.Emcee().initializer, model)
 
         model = self.make_model()
@@ -560,6 +561,55 @@ class TestUnmetAssertion:
         model = self.make_model()
         model.add_assertion(model.sigma < 4.9)
         assert self.is_impossible(af.Emcee().initializer, model)
+
+    @pytest.mark.parametrize(
+        "prior",
+        [
+            af.UniformPrior(lower_limit=0.1, upper_limit=100.0),
+            af.LogUniformPrior(lower_limit=0.1, upper_limit=100.0),
+            af.GaussianPrior(mean=1.0, sigma=1.0),
+            af.TruncatedGaussianPrior(
+                mean=1.0, sigma=1.0, lower_limit=0.0, upper_limit=5.0
+            ),
+            af.LogGaussianPrior(mean=0.0, sigma=1.0),
+        ],
+        ids=lambda prior: type(prior).__name__,
+    )
+    @pytest.mark.parametrize("bounds", [(1.1, 1.15), (0.7, 2.3)])
+    def test__an_assertion_which_touches_the_bounds_is_impossible(
+        self, prior, bounds, monkeypatch
+    ):
+        """
+        The rounding of a prior must not put a corner on the other side of the bound. An
+        assertion which is met by one point in 10,000 or so is possible.
+        """
+        monkeypatch.setattr(AssertionCheck, "n_draws", 100_000)
+        lower, upper = bounds
+        initial = {prior: bounds}
+        step = 1.0e-4 * (upper - lower)
+
+        for assertion, is_impossible in (
+            (prior < lower, True),
+            (prior <= lower, True),
+            (prior > upper, True),
+            (prior >= upper, True),
+            (prior < lower + step, False),
+            (prior > upper - step, False),
+        ):
+            model = self.make_model()
+            model.sigma = prior
+            model.add_assertion(assertion)
+            initializer = af.InitializerParamBounds(initial)
+            assert self.is_impossible(initializer, model) is is_impossible, assertion
+
+    def test__assertions_which_exclude_each_other_are_not_found(self):
+        """
+        Each is met by a part of the ball, so the draws go on with a warning.
+        """
+        model = self.make_model()
+        model.add_assertion(model.sigma > 5.05)
+        model.add_assertion(model.sigma < 4.95)
+        assert not self.is_impossible(af.Emcee().initializer, model)
 
     def test__an_assertion_is_checked_for_every_prior(self):
         """

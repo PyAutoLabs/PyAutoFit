@@ -284,10 +284,11 @@ model.add_assertion(model.sigma > 5.0)
 model.add_assertion(model.centre > model.normalization)
 ```
 
-Emcee, Zeus, BlackJAXNUTS, BFGS, LBFGS and Drawer start at points near the centre of every prior. If an assertion
-excludes that centre, the search raises an error which says so. Change the priors so that their centres meet the
-assertion, or pass the search `initializer=af.InitializerPrior()`, which draws its start points from the whole of the
-priors.
+Emcee, Zeus, BlackJAXNUTS, BFGS, LBFGS and Drawer start at points near the centre of every prior. If one assertion
+excludes all of these points, the search raises an error which names it. Change the priors so that their centres meet
+the assertion, or pass the search `initializer=af.InitializerPrior()`, which draws its start points from the whole of
+the priors. Assertions which can each be met near the centres, but not together, give no error: the search goes on
+drawing start points, and logs a warning for every 1000 points in a row that are rejected.
 
 The customized model can be inspected by printing its `info` attribute.
 
