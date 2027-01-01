@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import textwrap
 from abc import ABCMeta
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -253,21 +254,50 @@ class SearchExecutionMixin:
     # (``SearchFactorOptimiser``); otherwise ``None``.
     _compiled_objectives = None
 
-    # Whether ``check_completed_fit`` runs. Set per factor search by EP
-    # (``SearchFactorOptimiser``); otherwise False. Class-level for the same reason as
-    # ``NonLinearSearch._visualize_fit``.
+    # Whether ``check_completed_fit`` raises an error instead of logging a warning. Set per
+    # factor search by EP (``SearchFactorOptimiser``); otherwise False. Class-level for the
+    # same reason as ``NonLinearSearch._visualize_fit``.
     _check_completed_likelihood = False
+
+    def _how_to_fit_again(self) -> str:
+        """
+        What the user can do so that a completed fit is not loaded but run again.
+        """
+        from autofit.non_linear.paths.database import DatabasePaths
+
+        if isinstance(self.paths, DatabasePaths):
+            # The result is in the database, which refuses another name for the same row.
+            return "To fit again, use another unique_tag."
+
+        # The folder is restored from its .zip if only the folder is deleted.
+        return (
+            f"To fit again, use another name or unique_tag, or delete both that folder and "
+            f"{self.paths._zip_path} (those which exist)."
+        )
 
     def check_completed_fit(self, analysis: Analysis, model: AbstractPriorModel):
         """
-        Raise a ``SearchException`` if a completed fit is about to be reloaded but its
-        likelihood has changed, for example because the data have.
+        Compare the likelihood of a completed fit which is about to be loaded with its
+        likelihood now, which is another one if, for example, the data were changed.
+
+        If they differ a warning is logged and the result is still loaded. The first step of
+        an EP factor raises a ``SearchException`` instead, because the wrong result would
+        change all other factors. Its later steps are not checked again.
 
         This is the check a resumed search makes (``Fitness.check_log_likelihood``, config
-        ``check_likelihood_function``), which runs when a ``Fitness`` is built with paths.
-        Test-mode results are not real fits, so they are not checked.
+        ``check_likelihood_function``), which runs when a ``Fitness`` is built with paths. It
+        costs one likelihood evaluation, and with JAX its compilation. Test-mode results are
+        not real fits, so they are not checked.
         """
-        if not self._check_completed_likelihood or test_mode_level() > 0:
+        raises = self._check_completed_likelihood
+
+        if test_mode_level() > 0:
+            return
+
+        if not raises and (
+            getattr(self, "_ep_factor_search", False)
+            or not conf.instance["general"]["test"]["check_likelihood_function"]
+        ):
             return
 
         try:
@@ -279,11 +309,31 @@ class SearchExecutionMixin:
                 live_visual_update=False,
             )
         except SearchException as e:
-            raise SearchException(
-                f"The finished fit at {self.paths.output_path} does not match the data or "
-                f"likelihood it is being reloaded for. Use another output name, or delete "
-                f"that output to fit again.\n{e}"
-            ) from e
+            if raises:
+                raise SearchException(
+                    f"The finished fit at {self.paths.output_path} does not match the data or "
+                    f"likelihood it is being reloaded for. Use another output name, or delete "
+                    f"{self.paths.parent.output_path} to fit again. Deleting the output of only "
+                    f"this factor is not enough: its later steps would be loaded unchecked.\n{e}"
+                ) from e
+
+            self.logger.warning(
+                f"The result of the completed fit at {self.paths.output_path} is loaded, but "
+                f"it does not match the likelihood of this fit. The data, the settings of the "
+                f"analysis or the version of the code may be different. "
+                f"{self._how_to_fit_again()}\n\n"
+                f"{textwrap.dedent(str(e)).strip()}"
+            )
+        except Exception as e:
+            # The completed result can still be loaded, as it does not need the likelihood.
+            if raises:
+                raise
+
+            self.logger.warning(
+                f"The result of the completed fit at {self.paths.output_path} is loaded, but "
+                f"it could not be compared with the likelihood of this fit "
+                f"({type(e).__name__}: {e})."
+            )
 
     @property
     def should_plot_start_point(self) -> bool:

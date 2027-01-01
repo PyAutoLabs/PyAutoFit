@@ -9,6 +9,11 @@ Each test runs EP twice in one output folder. A run that differs must match the 
 an empty folder exactly, which the fixed seed allows.
 """
 
+import re
+import shutil
+import sys
+from pathlib import Path
+
 import pytest
 
 from autonerves import conf
@@ -171,11 +176,28 @@ def make_check_likelihood():
     section["check_likelihood_function"] = original
 
 
-def test_changed_data_is_refused(check_likelihood):
+@pytest.mark.parametrize("changed", [0, 1])
+def test_changed_data_is_refused(check_likelihood, monkeypatch, changed):
+    """
+    Deleting the folder which the error names gives the result of a run in an empty folder.
+    Deleting that of the factor alone would load its later steps, which are not checked.
+    """
     run()
 
-    with pytest.raises(af.exc.SearchException, match="Use another output name"):
-        run(shift=-0.8)
+    data = list(DATA)
+    data[changed] = (0.8, 0.3)
+    monkeypatch.setattr(sys.modules[__name__], "DATA", tuple(data))
+
+    with pytest.raises(af.exc.SearchException, match="Use another output name") as error:
+        run()
+
+    folder = Path(re.search(r"or delete (.*) to fit again", str(error.value)).group(1))
+    assert (folder / "factor_0").is_dir() and (folder / "factor_1").is_dir()
+    shutil.rmtree(folder)
+
+    again, _ = run()
+    expected, _ = run(name="empty")
+    assert again == expected
 
 
 def test_unchanged_data_costs_one_likelihood_per_factor(check_likelihood):
