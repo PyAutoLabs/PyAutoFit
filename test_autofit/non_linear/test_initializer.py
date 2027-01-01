@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import autofit as af
+from autonerves import conf
 
 
 class MockFitness:
@@ -427,8 +428,6 @@ class TestUnmetAssertion:
     draw from it would never end.
     """
 
-    LIMIT = 10_000
-
     @staticmethod
     def make_model(upper_limit=10.0):
         model = af.Model(af.ex.Gaussian)
@@ -438,10 +437,10 @@ class TestUnmetAssertion:
         return model
 
     @classmethod
-    def draw(cls, initializer, model):
+    def draw(cls, initializer, model, total_points=4, max_draws=50_000):
         """
-        Draw 4 points, with the fitness of a fit on NumPy. To draw far more than the limit
-        fails, as the code without one never ended.
+        Draw points, with the fitness of a fit on NumPy. To draw more than ``max_draws`` fails,
+        as the code without a check never ended.
         """
         generate = initializer._generate_unit_parameter_list
         n_drawn = 0
@@ -449,7 +448,7 @@ class TestUnmetAssertion:
         def count_and_generate(model):
             nonlocal n_drawn
             n_drawn += 1
-            assert n_drawn <= 5 * cls.LIMIT, "the draws do not end"
+            assert n_drawn <= max_draws, "the draws do not end"
             return generate(model)
 
         initializer._generate_unit_parameter_list = count_and_generate
@@ -459,7 +458,7 @@ class TestUnmetAssertion:
             return -float(np.sum(parameters))
 
         _, parameter_lists, _ = initializer.samples_from_model(
-            total_points=4,
+            total_points=total_points,
             model=model,
             fitness=fitness,
             paths=af.DirectoryPaths(),
@@ -482,7 +481,7 @@ class TestUnmetAssertion:
 
         with pytest.raises(
             af.exc.InvalidStartException,
-            match=f"the assertion on sigma is not met by any of the {self.LIMIT}",
+            match="the assertion on sigma is not met anywhere",
         ):
             self.draw(make_initializer(model), model)
 
@@ -518,10 +517,83 @@ class TestUnmetAssertion:
 
         assert all(parameters[2] < 4.5 for parameters in parameter_lists)
 
+    @staticmethod
+    def is_impossible(initializer, model):
+        check = initializer._rejected_draws(model=model).assertion_check
+        return check.impossible_assertion() is not None
+
+    def test__an_assertion_met_by_one_point_in_10_000_starts(self):
+        model = self.make_model()
+        model.add_assertion(model.sigma < 4.90002)
+
+        parameter_lists, n_drawn = self.draw(
+            af.Emcee().initializer, model, total_points=1, max_draws=200_000
+        )
+
+        assert n_drawn > 1_000
+        assert parameter_lists[0][2] < 4.90002
+
+    def test__an_assertion_met_by_few_points_is_not_impossible(self):
+        """
+        However few they are: each of these fits starts, after enough draws.
+        """
+        model = self.make_model()
+        model.add_assertion(model.sigma < 4.9 + 1.0e-12)
+        assert not self.is_impossible(af.Emcee().initializer, model)
+
+        model = self.make_model()
+        model.add_assertion(model.centre < 0.0002 * model.normalization)
+        bounds = af.InitializerParamBounds({model.sigma: (1.0, 2.0)})
+        assert not self.is_impossible(bounds, model)
+
+        model = self.make_model()
+        model.add_assertion(model.centre < 0.005)
+        ball = af.InitializerBall(lower_limit=0.0, upper_limit=1.0)
+        assert not self.is_impossible(ball, model)
+
+        # Met in the middle of the ball, by one point in 100,000, and not at its ends.
+        model = self.make_model()
+        model.add_assertion(abs(model.sigma - 5.0) < 1.0e-6)
+        assert not self.is_impossible(af.Emcee().initializer, model)
+
+    def test__an_assertion_at_the_end_of_the_ball_is_impossible(self):
+        model = self.make_model()
+        model.add_assertion(model.sigma < 4.9)
+        assert self.is_impossible(af.Emcee().initializer, model)
+
+    def test__an_assertion_is_checked_for_every_prior(self):
+        """
+        Each has its centre at 1.0, and the edge of the ball is close to it.
+        """
+        for prior in (
+            af.UniformPrior(lower_limit=0.0, upper_limit=2.0),
+            af.LogUniformPrior(lower_limit=0.1, upper_limit=10.0),
+            af.GaussianPrior(mean=1.0, sigma=1.0),
+            af.TruncatedGaussianPrior(
+                mean=1.0, sigma=1.0, lower_limit=0.0, upper_limit=2.0
+            ),
+            af.LogGaussianPrior(mean=0.0, sigma=1.0),
+        ):
+            for limit, is_impossible in ((0.5, True), (0.999, False)):
+                model = self.make_model()
+                model.sigma = prior
+                model.add_assertion(model.sigma < limit)
+                assert (
+                    self.is_impossible(af.Emcee().initializer, model) is is_impossible
+                ), (prior, limit)
+
+    def test__exception_override_turns_the_check_off(self, monkeypatch):
+        model = self.make_model()
+        model.add_assertion(model.sigma < 4.5)
+
+        monkeypatch.setitem(conf.instance["general"]["test"], "exception_override", True)
+
+        assert not self.is_impossible(af.Emcee().initializer, model)
+
     def test__assertions_which_are_only_rarely_met_together_go_on(self):
         """
         Seven parameters in a given order: each assertion is met by half of the points of the
-        ball, and all of them by one in 5,040, so more points than the limit are drawn.
+        ball, and all of them by one in 5,040.
         """
         model = af.Collection(
             [af.UniformPrior(lower_limit=0.0, upper_limit=1.0) for _ in range(7)]
@@ -532,5 +604,5 @@ class TestUnmetAssertion:
 
         parameter_lists, n_drawn = self.draw(af.Emcee().initializer, model)
 
-        assert n_drawn > self.LIMIT
+        assert n_drawn > 10_000
         assert all(list(p) == sorted(p) for p in parameter_lists)

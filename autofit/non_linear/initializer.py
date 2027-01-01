@@ -1,8 +1,9 @@
 import configparser
+import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
-from typing import Dict, Tuple, List, Optional
+from typing import Callable, Dict, Tuple, List, Optional
 
 import numpy as np
 
@@ -38,49 +39,66 @@ IDENTICAL_FIGURES_OF_MERIT_MESSAGE = """
                 """
 
 
-class RejectedDraws:
-    # A warning is logged each time this many points in a row are rejected.
-    warning_interval = 1000
+class AssertionCheck:
+    # An assertion is taken as impossible if none of this many random points meets it.
+    n_draws = 10_000_000
+    batch = 100_000
+
+    # An assertion on more parameters than this has too many corners, and is not checked.
+    max_priors = 12
 
     def __init__(
         self,
-        limit: Optional[int],
-        fitness=None,
-        model: Optional[AbstractPriorModel] = None,
-        unmet_assertion_limit: Optional[int] = None,
+        model: AbstractPriorModel,
+        unit_range: Callable[[Prior], Optional[Tuple[float, float]]],
     ):
         """
-        Counts the points in a row which an initializer draws and cannot use, so that a
-        fit does not wait for ever, or without a message, for a point that it can start at.
+        Finds an assertion of a model which no point that an initializer can draw meets.
+
+        Only the assertion is evaluated, and not the likelihood, on many points at once. One
+        which is rarely met is not impossible, as a fit starts after enough draws, so it is
+        looked for in two ways:
+
+        - At the corners of the range of its parameters. Comparisons of parameters, and of their
+          sums and differences, have their extremes there, so for them the answer is exact.
+        - At ``n_draws`` random points, for an assertion with its extremes elsewhere.
+
+        Each assertion is looked at alone. Many which are each easy to meet can together reject
+        nearly every point: one point in 40,000 has eight parameters in a given order.
 
         Parameters
         ----------
-        limit
-            The number of points in a row after which an ``InvalidStartException`` is raised,
-            or ``None`` for no limit.
-        fitness
-            The ``Fitness``, if there is one, which can say if a point is outside the valid models.
         model
-            The model the points are drawn for, whose assertions ``unmet_assertion_limit`` is about.
-        unmet_assertion_limit
-            The number of points after which an ``InvalidStartException`` is raised if one of the
-            assertions of the model is not met by any of them, or ``None`` for no limit. Each
-            assertion is looked at alone, as many which are easy to meet can together reject nearly
-            every point: one point in 40,000 has eight parameters in a given order.
+            The model the points are drawn for.
+        unit_range
+            The lowest and highest unit value the initializer draws for a prior, or ``None`` if
+            it is not known.
         """
-        self.limit = limit
-        self.fitness = fitness
         self.model = model
-        self.unmet_assertion_limit = unmet_assertion_limit
-        self.count = 0
-        # The assertions which no point has met so far.
-        self._unmet = (
-            self._single_assertions() if unmet_assertion_limit is not None else []
-        )
+        self.unit_range = unit_range
 
-    def accept(self):
-        self.count = 0
-        self._unmet = []
+    def impossible_assertion(self):
+        """
+        An assertion which no point meets, or ``None`` if there is none or it is not known.
+        """
+        for assertion in self._single_assertions():
+            try:
+                if not self._can_be_met(assertion):
+                    return assertion
+            except Exception as e:
+                # E.g. an assertion which only takes scalars.
+                logger.debug("an assertion was not checked: %s", e)
+        return None
+
+    def name_of(self, assertion) -> str:
+        name = getattr(assertion, "name", "")
+        if name:
+            return f"the assertion '{name}'"
+        paths = [
+            ".".join(map(str, self.model.path_for_prior(prior) or ()))
+            for prior in getattr(assertion, "priors_ordered_by_id", [])
+        ]
+        return f"the assertion on {' and '.join(filter(None, paths)) or 'the model'}"
 
     def _single_assertions(self) -> list:
         """
@@ -101,47 +119,83 @@ class RejectedDraws:
                 single.append(assertion)
         return single
 
-    def _is_unmet(self, assertion, parameter_list: List[float]) -> bool:
-        try:
-            return not self.model.assertions_satisfied_from_vector(
-                parameter_list, assertions=[assertion]
-            )
-        except Exception as e:
-            # It is not known, so the assertion is not blamed.
-            logger.debug("an assertion was not checked: %s", e)
-            return False
+    def _can_be_met(self, assertion) -> bool:
+        priors = getattr(assertion, "priors_ordered_by_id", [])
+        ranges = [self.unit_range(prior) for prior in priors]
+        if None in ranges or len(priors) > self.max_priors:
+            return True
 
-    def _name_of(self, assertion) -> str:
-        name = getattr(assertion, "name", "")
-        if name:
-            return f"the assertion '{name}'"
-        paths = [
-            ".".join(map(str, self.model.path_for_prior(prior) or ()))
-            for prior in getattr(assertion, "priors_ordered_by_id", [])
+        ends = [
+            [prior.value_for(unit) for unit in unit_range]
+            for prior, unit_range in zip(priors, ranges)
         ]
-        return f"the assertion on {' and '.join(filter(None, paths)) or 'the model'}"
+        corners = np.array(list(itertools.product(*ends)))
+        if self._is_any_met(assertion, dict(zip(priors, corners.T))):
+            return True
+
+        rng = np.random.default_rng(0)
+        for _ in range(self.n_draws // self.batch):
+            # `Prior.value_for` takes only a scalar for some priors.
+            arguments = {
+                prior: np.asarray(
+                    prior.message.value_for(rng.uniform(*unit_range, size=self.batch))
+                )
+                for prior, unit_range in zip(priors, ranges)
+            }
+            if self._is_any_met(assertion, arguments):
+                return True
+        return False
+
+    def _is_any_met(self, assertion, arguments) -> bool:
+        with np.errstate(all="ignore"):
+            return bool(
+                np.any(
+                    self.model.assertions_satisfied_for_arguments(
+                        arguments, assertions=[assertion]
+                    )
+                )
+            )
+
+
+class RejectedDraws:
+    # A warning is logged each time this many points in a row are rejected.
+    warning_interval = 1000
+
+    def __init__(
+        self,
+        limit: Optional[int],
+        fitness=None,
+        assertion_check: Optional[AssertionCheck] = None,
+    ):
+        """
+        Counts the points in a row which an initializer draws and cannot use, so that a
+        fit does not wait for ever, or without a message, for a point that it can start at.
+
+        Parameters
+        ----------
+        limit
+            The number of points in a row after which an ``InvalidStartException`` is raised,
+            or ``None`` for no limit.
+        fitness
+            The ``Fitness``, if there is one, which can say if a point is outside the valid models.
+        assertion_check
+            Used once, if the first ``warning_interval`` points are all rejected: an
+            ``InvalidStartException`` is raised if an assertion of the model cannot be met.
+        """
+        self.limit = limit
+        self.fitness = fitness
+        self.assertion_check = assertion_check
+        self.count = 0
+
+    def accept(self):
+        self.count = 0
+        self.assertion_check = None
 
     def reject(self, parameter_list: List[float]):
         self.count += 1
 
-        if self._unmet:
-            self._unmet = [
-                assertion
-                for assertion in self._unmet
-                if self._is_unmet(assertion, parameter_list)
-            ]
-            if self._unmet and self.count >= self.unmet_assertion_limit:
-                raise exc.InvalidStartException(
-                    f"The search cannot start: {self._name_of(self._unmet[0])} is not met by "
-                    f"any of the {self.count} start points drawn. The last one is "
-                    f"{[float(value) for value in parameter_list]}. The initializer draws them "
-                    "from a part of the priors: `af.InitializerBall`, the default of the MCMC "
-                    "and maximum likelihood searches, from near the centre of every prior. "
-                    "Change the priors so that their centres meet the assertion, or pass the "
-                    "search an initializer which starts where it is met: "
-                    "`af.InitializerParamBounds` with a range for each parameter, or "
-                    "`af.InitializerPrior()`, which draws from the whole of the priors."
-                )
+        if self.assertion_check is not None and self.count == self.warning_interval:
+            self._raise_if_an_assertion_is_impossible(parameter_list)
 
         if self.limit is not None and self.count >= self.limit:
             raise exc.InvalidStartException(
@@ -161,6 +215,21 @@ class RejectedDraws:
                 "check the initializer, the priors and the assertions of the model."
             )
 
+    def _raise_if_an_assertion_is_impossible(self, parameter_list: List[float]):
+        assertion = self.assertion_check.impossible_assertion()
+        if assertion is None:
+            return
+        raise exc.InvalidStartException(
+            f"The search cannot start: {self.assertion_check.name_of(assertion)} is not met "
+            "anywhere in the part of the priors that the initializer draws start points from. "
+            f"The last point is {[float(value) for value in parameter_list]}. "
+            "`af.InitializerBall`, the default of Emcee, Zeus, BlackJAXNUTS, BFGS, LBFGS and "
+            "Drawer, draws them from near the centre of every prior. Change the priors so that "
+            "their centres meet the assertion, or pass the search an initializer which starts "
+            "where it is met: `af.InitializerParamBounds` with a range for each parameter, or "
+            "`af.InitializerPrior()`, which draws from the whole of the priors."
+        )
+
     def _reason_from(self, parameter_list: List[float]) -> str:
         is_valid = getattr(self.fitness, "_is_valid", None)
         if is_valid is not None and not is_valid(parameter_list):
@@ -176,17 +245,19 @@ class AbstractInitializer(ABC):
     # limit, for the initializers which draw a new random point every time.
     max_rejected_draws: Optional[int] = None
 
-    # The number of points after which an exception is raised if an assertion of the model is not
-    # met by any of them. ``None`` is no limit, for the draws from the whole of the priors. Those
-    # from a part of it never meet an assertion which holds elsewhere.
-    max_unmet_assertion_draws: Optional[int] = None
+    def _unit_range(self, prior: Prior) -> Optional[Tuple[float, float]]:
+        """
+        The lowest and highest unit value drawn for a prior, by an initializer which draws from
+        only a part of it. An assertion which is met elsewhere is then never met. ``None`` for
+        the others, for which no assertion is checked.
+        """
+        return None
 
     def _rejected_draws(self, model: AbstractPriorModel, fitness=None) -> RejectedDraws:
         return RejectedDraws(
             limit=self.max_rejected_draws,
             fitness=fitness,
-            model=model,
-            unmet_assertion_limit=self.max_unmet_assertion_draws,
+            assertion_check=AssertionCheck(model=model, unit_range=self._unit_range),
         )
 
     @abstractmethod
@@ -428,8 +499,6 @@ class AbstractInitializer(ABC):
 
 
 class InitializerParamBounds(AbstractInitializer):
-    max_unmet_assertion_draws = 10_000
-
     def __init__(
         self,
         parameter_dict: Dict[Prior, Tuple[float, float]],
@@ -456,6 +525,12 @@ class InitializerParamBounds(AbstractInitializer):
         self.upper_limit = upper_limit
 
         self._generated_warnings = set()
+
+    def _unit_range(self, prior: Prior) -> Optional[Tuple[float, float]]:
+        if prior in self.parameter_dict:
+            lower, upper = map(prior.unit_value_for, self.parameter_dict[prior])
+            return float(lower), float(upper)
+        return self.lower_limit, self.upper_limit
 
     def _generate_unit_parameter_list(self, model: AbstractPriorModel) -> List[float]:
         """
@@ -574,6 +649,10 @@ class InitializerParamStartPoints(InitializerParamBounds):
         # `None` preserves the exact single-point behaviour above unchanged.
         self._point_dicts: Optional[List[Dict[Prior, float]]] = None
         self._point_index: int = 0
+
+    def _unit_range(self, prior: Prior) -> Optional[Tuple[float, float]]:
+        # The points are fixed, and `max_rejected_draws` is their limit.
+        return None
 
     def info_value_from(self, value : Tuple[float, float]) -> float:
         """
@@ -868,8 +947,6 @@ class InitializerPrior(Initializer):
 
 
 class InitializerBall(Initializer):
-    max_unmet_assertion_draws = 10_000
-
     def __init__(self, lower_limit: float, upper_limit: float):
         """
         The Initializer creates the initial set of samples in non-linear parameter space that can be passed into a
@@ -883,7 +960,7 @@ class InitializerBall(Initializer):
 
         If no point of the ball meets an assertion of the model (e.g. `sigma < 4.5` where the prior of `sigma` is
         uniform between 0.0 and 10.0, so that the default ball is between 4.9 and 5.1), an `InvalidStartException`
-        is raised after `max_unmet_assertion_draws` points.
+        is raised.
 
         Parameters
         ----------
@@ -895,3 +972,6 @@ class InitializerBall(Initializer):
             compact ball.
         """
         super().__init__(lower_limit=lower_limit, upper_limit=upper_limit)
+
+    def _unit_range(self, prior: Prior) -> Optional[Tuple[float, float]]:
+        return self.lower_limit, self.upper_limit
