@@ -484,7 +484,8 @@ class EPOptimiser:
         """
         Raise a ``SearchException`` if factor searches would write to a database.
 
-        All of them would share one row, so each would load the result of another one. An
+        Searches whose models have the same identifier, e.g. those of two factors with the
+        same uniform priors, would share one row and load the result of each other. An
         optimiser which is not a search (e.g. ``LaplaceOptimiser``) writes none.
         """
         from autofit.non_linear.paths.database import DatabasePaths

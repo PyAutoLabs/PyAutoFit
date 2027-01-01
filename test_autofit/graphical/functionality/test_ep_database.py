@@ -1,6 +1,6 @@
 """
-EP does not write factor searches to a database. They would share one row, so one factor
-would load the result of another.
+EP does not write factor searches to a database. Those whose models have the same
+identifier, as the two here, would share one row and load the result of each other.
 """
 
 import pytest
