@@ -458,6 +458,8 @@ class EPOptimiser:
         if paths is None:
             paths = DirectoryPaths()
 
+        self._check_paths(paths)
+
         self.paths = paths
         if self.paths:
             for optimiser in self.factor_optimisers.values():
@@ -476,6 +478,34 @@ class EPOptimiser:
 
             self.visualiser = Visualise(
                 self.ep_history, self.output_path, factor_graph=self.factor_graph
+            )
+
+    def _check_paths(self, paths: AbstractPaths):
+        """
+        Raise a ``SearchException`` if factor searches would write to a database.
+
+        All of them would share one row, so each would load the result of another one. An
+        optimiser which is not a search (e.g. ``LaplaceOptimiser``) writes none.
+        """
+        from autofit.non_linear.paths.database import DatabasePaths
+        from autofit.non_linear.search.abstract_search import NonLinearSearch
+
+        if not isinstance(paths, DatabasePaths):
+            return
+
+        searches = sorted(
+            {
+                type(optimiser).__name__
+                for optimiser in self.factor_optimisers.values()
+                if isinstance(optimiser, NonLinearSearch)
+            }
+        )
+        if searches:
+            raise exc.SearchException(
+                f"Expectation propagation cannot write its factor searches "
+                f"({', '.join(searches)}) to a database. Use an output folder, e.g. "
+                f'paths=af.DirectoryPaths(name="ep"). The finished searches in it can be '
+                f"added to a database afterwards with Aggregator.add_directory."
             )
 
     def _check_optimisers(self):
