@@ -48,7 +48,7 @@ def make_dynesty_dict():
             "unique_tag": None,
             "update_interval": None,
             "use_jax_jit": None,
-            "walks": 5,
+            "walks": 30,
         },
         "class_path": "autofit.non_linear.search.nest.dynesty.search.static.DynestyStatic",
         "type": "instance",

@@ -292,7 +292,9 @@ class Factor(AbstractFactor):
         self._vjp = vjp
         self._jacfwd = jacfwd
         if vjp or factor_vjp:
-            self._factor_vjp = factor_vjp
+            # Without a `factor_vjp` the default, `_jax_factor_vjp`, is kept.
+            if factor_vjp:
+                self._factor_vjp = factor_vjp
             self.func_jacobian = self._vjp_func_jacobian
         else:
             # This is set by default

@@ -416,7 +416,7 @@ GOLDEN = {
         },
     ),
     "DynestyStatic": Golden(
-        identifier="d75351d847c453ff56e2a64b2d071d6f",
+        identifier="d778d8e1b2ced39c044688ce0f5f1336",
         identifier_fields=(
             "nlive",
             "bound",
@@ -440,7 +440,7 @@ GOLDEN = {
         },
     ),
     "DynestyDynamic": Golden(
-        identifier="d39dcd32c65eb17c624b91343a46ee17",
+        identifier="241981e99100b502e1d19c93524c5e3b",
         identifier_fields=(
             "bound",
             "sample",

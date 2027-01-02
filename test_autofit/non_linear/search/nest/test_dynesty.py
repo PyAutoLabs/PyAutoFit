@@ -42,6 +42,7 @@ def test__explicit_params():
     search = af.DynestyStatic()
 
     assert search.nlive == 50
+    assert search.walks == 30
     assert search.dlogz is None
     assert search.number_of_cores == "auto"
 
@@ -60,6 +61,7 @@ def test__explicit_params():
 
     search = af.DynestyDynamic()
 
+    assert search.walks == 30
     assert search.facc == 0.2
     assert search.dlogz_init == 0.01
     assert search.number_of_cores == "auto"

@@ -29,7 +29,8 @@ class TaggedAnalysis(af.m.MockAnalysis):
 def _paths(**kwargs):
     paths = af.DirectoryPaths(name="analysis_tag", **kwargs)
     paths.model = af.Model(af.ex.Gaussian)
-    paths.search = af.DynestyStatic()
+    # The default when the identifiers below were pinned.
+    paths.search = af.DynestyStatic(walks=5)
     return paths
 
 

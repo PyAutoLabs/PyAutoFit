@@ -322,14 +322,14 @@ Information about Dynesty can be found at the following links:
 
 ```python
 search = af.DynestyDynamic(
-    nlive=50,
+    nlive_init=500,
     bound="multi",
     sample="auto",
     bootstrap=None,
     enlarge=None,
     update_interval=None,
-    walks=25,
-    facc=0.5,
+    walks=30,
+    facc=0.2,
     slices=5,
     fmove=0.9,
     max_move=100,
@@ -354,8 +354,8 @@ search = af.DynestyStatic(
     bootstrap=None,
     enlarge=None,
     update_interval=None,
-    walks=25,
-    facc=0.5,
+    walks=30,
+    facc=0.2,
     slices=5,
     fmove=0.9,
     max_move=100,

@@ -22,10 +22,15 @@ The cases, kept separate as the A4 witness asks:
 - **old JSON / pickle / output**: a main ``search.json`` loads and round-trips with the
   default identifier for every search, including BlackJAXNUTS and SMC, whose old JSON
   and pickles record ``seed: 42``; the aggregator keeps their output identifiers.
+
+On that main the Dynesty searches took 5 walk steps by default, and now take 30. They are
+constructed with ``walks=5`` here (``MAIN_DEFAULTS``), so the cases above also show that a
+fit which passes the old value keeps its output folder.
 """
 
 import json
 import zipfile
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +65,9 @@ HAD_UNHASHED_SEED = UNHASHED_DEFAULT_42 | {
     "MultiStartProdigy",
 }
 
+# The defaults of main 8437a3b76 which have changed since.
+MAIN_DEFAULTS = {"DynestyStatic": {"walks": 5}, "DynestyDynamic": {"walks": 5}}
+
 
 @pytest.fixture(autouse=True)
 def no_test_mode(monkeypatch):
@@ -71,7 +79,8 @@ def _cls(name):
     missing = entry.missing_requirements()
     if missing:
         pytest.skip(f"{name} cannot be constructed without {missing}")
-    return entry.resolve()
+    defaults = MAIN_DEFAULTS.get(name)
+    return partial(entry.resolve(), **defaults) if defaults else entry.resolve()
 
 
 def _path_identifier(search):
